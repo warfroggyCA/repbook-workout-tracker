@@ -9,23 +9,6 @@ export function activeSetEvidenceNeedsReview(projection: ActiveSetRowProjection)
     projection.diagnostics.contradictoryOccurrenceIds.length > 0;
 }
 
-/** Presentation only. The occurrence ledger still owns current/next work. */
-export function exerciseVisibleInWorkoutView(input: {
-  view: "focused" | "overview";
-  exerciseId: string;
-  currentExerciseId: string | null;
-  recoveryExerciseId: string | null;
-  needsEquipmentDecision: boolean;
-  needsSaveRecovery?: boolean;
-  isActiveGroupMember?: boolean;
-  ledgerProjection: ActiveSetRowProjection;
-}) {
-  return input.view === "overview" || input.currentExerciseId == null ||
-    input.exerciseId === input.currentExerciseId || input.isActiveGroupMember === true ||
-    input.exerciseId === input.recoveryExerciseId || input.needsEquipmentDecision ||
-    input.needsSaveRecovery === true || activeSetEvidenceNeedsReview(input.ledgerProjection);
-}
-
 /** Never infer paired implements, or reinterpret old loads from display names. */
 export function handheldLoadPresentation(input: {
   loadType: string;

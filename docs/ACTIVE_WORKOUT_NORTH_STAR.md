@@ -46,6 +46,13 @@ skips, substitutions, and unknowns remain distinct.
 
 The visual work must preserve these existing Repbook principles:
 
+- In Current set (Focused) and Full workout, show every exercise name in
+  workout order from the moment the workout opens. An upcoming exercise may
+  start collapsed. The athlete can expand it to inspect the plan and prepare
+  equipment while the current set stays current.
+- Verify this with two ordinary, ungrouped exercises and no equipment or save
+  warnings. Before logging the first set, the athlete can scroll to the second
+  exercise by name and open its details in Current set view.
 - The immutable occurrence ledger remains the only source of canonical current
   and next work. The UI must not invent a second sequence or progress model.
 - A locally durable command may advance the athlete-facing projection before

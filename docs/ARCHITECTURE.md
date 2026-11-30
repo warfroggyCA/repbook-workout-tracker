@@ -843,6 +843,10 @@ owner-scoped request uniqueness, UUID/SHA shape, and exact round trip.
 
 ## U01 active-workout hierarchy and ergonomics contract
 
+Current set and Full workout show every exercise heading in workout order.
+Opening an upcoming card lets the athlete inspect its plan while the occurrence
+ledger continues to identify the current set.
+
 The expanded exercise card renders one compact set ledger projected from the
 immutable occurrence sequence, acknowledged sets, retained device commands,
 and version evidence. Completed results, the current editable row, future
