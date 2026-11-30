@@ -664,7 +664,7 @@ test("keeps one ledger-driven current/next/group/rest state through retry, inter
 });
 
 
-test("preserves focused group context and member links after advancing beyond the first member", async ({ page }) => {
+test("preserves focused group context and member links after advancing beyond the first member", async ({ page, hasTouch }) => {
   await signInAndStartDayA(page);
   const focused = page.getByRole("button", { name: "Current set", exact: true });
   await waitForHydratedReactHandler(focused);
@@ -686,9 +686,11 @@ test("preserves focused group context and member links after advancing beyond th
 
   const first = page.getByRole("region", { name: "Dumbbell Lateral Raise", exact: true });
   const firstDisclosure = first.getByTestId("exercise-swipe-surface");
+  const toggleFirstDisclosure = () =>
+    hasTouch ? firstDisclosure.tap() : clickCentered(page, firstDisclosure);
   await expect(first).toBeVisible();
   await expect(firstDisclosure).toHaveAttribute("aria-expanded", "true");
-  await clickCentered(page, firstDisclosure);
+  await toggleFirstDisclosure();
   await expect(firstDisclosure).toHaveAttribute("aria-expanded", "false");
   const firstLink = group.locator("a:visible").filter({ hasText: "Dumbbell Lateral Raise" }).first();
   await expect(firstLink).toBeVisible();
@@ -696,7 +698,7 @@ test("preserves focused group context and member links after advancing beyond th
   await expect(first).toBeVisible();
   await expect(firstDisclosure).toHaveAttribute("aria-expanded", "true");
   await expect.poll(() => currentExerciseName(page)).toBe("Pallof Press");
-  await clickCentered(page, firstDisclosure);
+  await toggleFirstDisclosure();
   await expect(firstDisclosure).toHaveAttribute("aria-expanded", "false");
   await clickCentered(page, firstLink);
   await expect(firstDisclosure).toHaveAttribute("aria-expanded", "true");
