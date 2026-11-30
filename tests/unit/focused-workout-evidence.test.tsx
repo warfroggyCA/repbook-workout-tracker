@@ -13,7 +13,7 @@ import { ActiveSetLedger } from "@/components/session/active-set-ledger";
 import { projectActiveSetRows, type ActiveSetRowProjectionInput } from "@/lib/active-set-row-projection";
 import { projectSessionGuidance } from "@/lib/session-guidance";
 import { projectActiveWorkoutViewModel } from "@/lib/active-workout-view-model";
-import { activeSetEvidenceNeedsReview, exerciseVisibleInWorkoutView } from "@/lib/focused-workout";
+import { activeSetEvidenceNeedsReview } from "@/lib/focused-workout";
 import { SET_ROW_STATE_FIXTURES } from "../fixtures/active-workout-north-star";
 
 function twoExerciseWorkout(source: ActiveSetRowProjectionInput) {
@@ -47,14 +47,7 @@ function twoExerciseWorkout(source: ActiveSetRowProjectionInput) {
     exercise, occurrences, currentOccurrenceId: model.currentAction?.occurrenceId ?? null,
     versionEvidenceBySetId: exercise.versionEvidenceBySetId,
   }));
-  const visible = exercises.filter((exercise, index) => exerciseVisibleInWorkoutView({
-    view: "focused", exerciseId: exercise.id,
-    currentExerciseId: model.currentAction?.sessionExerciseId ?? null,
-    recoveryExerciseId: null, needsEquipmentDecision: false,
-    needsSaveRecovery: exercise.sets.some((set) => set.saveState != null && set.saveState !== "saved"),
-    ledgerProjection: projections[index],
-  }));
-  return { earlier, next, exercises, occurrences, before, model, guidance, projections, visible };
+  return { earlier, next, exercises, occurrences, before, model, guidance, projections };
 }
 
 function renderEarlierCard(result: ReturnType<typeof twoExerciseWorkout>, expanded: boolean) {
@@ -81,7 +74,6 @@ describe("focused workout evidence across exercise handoff", () => {
       expect(result.model.equipmentAttention).toEqual([]);
       expect(result.earlier.exercise.sets.every((set) => set.saveState == null || set.saveState === "saved")).toBe(true);
       expect(result.projections[0].rows[0].state).toBe(state);
-      expect(result.visible.map((exercise) => exercise.id)).toEqual([result.earlier.exercise.id, result.next.exercise.id]);
       expect(activeSetEvidenceNeedsReview(result.projections[0])).toBe(true);
       const html = renderToStaticMarkup(<ActiveSetLedger focused
         exerciseId={result.earlier.exercise.id} exerciseName={result.earlier.exercise.name}
@@ -110,7 +102,6 @@ describe("focused workout evidence across exercise handoff", () => {
     expect(result.model.equipmentAttention).toEqual([]);
     expect(result.projections[0].rows[0].state).toBe("saved");
     expect(result.projections[0].diagnostics.unlinkedSetIds).toEqual(["orphan-result"]);
-    expect(result.visible).toHaveLength(2);
     expect(renderEarlierCard(result, false)).toContain('data-testid="focused-evidence-review-warning"');
     expect(activeSetEvidenceNeedsReview(result.projections[0])).toBe(true);
   });
@@ -121,7 +112,6 @@ describe("focused workout evidence across exercise handoff", () => {
     const result = twoExerciseWorkout(input);
     expect(result.model.currentAction?.sessionExerciseId).toBe(result.next.exercise.id);
     expect(result.projections[0].diagnostics.duplicateSetIds).toEqual(["duplicate-result"]);
-    expect(result.visible).toHaveLength(2);
     expect(renderEarlierCard(result, false)).toContain('data-testid="focused-evidence-review-warning"');
   });
 
@@ -131,16 +121,14 @@ describe("focused workout evidence across exercise handoff", () => {
     const result = twoExerciseWorkout(input);
     expect(result.model.currentAction?.sessionExerciseId).toBe(result.next.exercise.id);
     expect(result.projections[0].diagnostics.contradictoryOccurrenceIds).toEqual([input.occurrences[0].id]);
-    expect(result.visible).toHaveLength(2);
     expect(renderEarlierCard(result, false)).toContain('data-testid="focused-evidence-review-warning"');
     expect({ exercises: result.exercises, occurrences: result.occurrences }).toEqual(result.before);
   });
 
-  it("still hides an earlier fully acknowledged exercise with no uncertain evidence", () => {
+  it("keeps an acknowledged exercise free of review warnings", () => {
     const result = twoExerciseWorkout(SET_ROW_STATE_FIXTURES.saved.input);
     expect(result.model.currentAction?.sessionExerciseId).toBe(result.next.exercise.id);
     expect(activeSetEvidenceNeedsReview(result.projections[0])).toBe(false);
-    expect(result.visible.map((exercise) => exercise.id)).toEqual([result.next.exercise.id]);
     expect(renderEarlierCard(result, false)).not.toContain('data-testid="focused-evidence-review-warning"');
   });
 });

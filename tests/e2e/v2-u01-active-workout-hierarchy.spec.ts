@@ -751,6 +751,31 @@ async function discardWorkout(page: Page) {
   await expect(page).toHaveURL(/\/today$/);
 }
 
+test("shows upcoming exercises in Current set view before the first set is logged", async ({ page }) => {
+  try {
+    await signInAndStartDayA(page);
+    await completeWarmupsToFirstWorkingSet(page);
+    const focused = page.getByRole("button", { name: "Current set", exact: true });
+    await focused.click();
+    const current = page.getByRole("region", { name: "Barbell Back Squat", exact: true });
+    const upcoming = page.getByRole("region", { name: "Dumbbell Bench Press", exact: true });
+    const disclosure = upcoming.getByTestId("exercise-swipe-surface");
+    await expect(current.getByTestId("current-set-entry")).toContainText("Set 1");
+    await expect(disclosure).toBeVisible();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await disclosure.click();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    await expect(upcoming.getByTestId("active-set-ledger")).toBeVisible();
+    await expect(current).toHaveAttribute("data-current-set", "true");
+    await expect(upcoming).toHaveAttribute("data-current-set", "false");
+    await expect(focused).toHaveAttribute("aria-pressed", "true");
+    await current.getByTestId("exercise-swipe-surface").click();
+    await expect(current.getByTestId("current-set-entry")).toContainText("Set 1");
+  } finally {
+    await discardWorkout(page);
+  }
+});
+
 test("keeps the ordinary active set current-first, unobstructed, and acknowledgement-truthful", async ({
   browserName,
   page,
