@@ -370,6 +370,9 @@ const server = spawn(
     ? [
         "--import",
         "./tests/helpers/pglite-neon-fetch.mjs",
+        ...(v2A01AnalysisPackage
+          ? ["--import", "./tests/helpers/v2-a01-server-clock.mjs"]
+          : []),
         "node_modules/next/dist/bin/next",
         "start",
         "--hostname",
