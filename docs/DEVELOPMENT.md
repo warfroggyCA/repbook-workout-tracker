@@ -1117,7 +1117,7 @@ The existing archive/restore service remains the persistence authority.
 ## Repository-local lint tooling and component styles
 
 The project uses a [local Next lint maintenance fork](../tools/next-eslint/README.md)
-derived from the MIT upstream 16.4.2 configuration and all 22 rules. It removes
+derived from the MIT upstream 16.4.5 configuration and all 22 rules. It removes
 unused glob-based root discovery; RepBook's ordinary working-directory root and
 explicit literal roots remain supported. Custom monorepo root globs fail with a
 configuration error and require separate implementation review. No lint rule or

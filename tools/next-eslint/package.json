@@ -2,7 +2,7 @@
   "name": "@repbook/next-eslint",
   "version": "0.1.0",
   "private": true,
-  "description": "RepBook-maintained Next.js 16.4.2 ESLint config and rules with literal-only root discovery.",
+  "description": "RepBook-maintained Next.js 16.4.5 ESLint config and rules with literal-only root discovery.",
   "license": "MIT",
   "main": "plugin/index.js",
   "exports": {
