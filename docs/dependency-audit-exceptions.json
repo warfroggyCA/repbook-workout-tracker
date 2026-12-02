@@ -1,24 +1,4 @@
 {
   "schemaVersion": 2,
-  "exceptions": [
-    {
-      "scope": "development",
-      "advisory": "https://github.com/advisories/GHSA-67mh-4wv8-2f99",
-      "packages": [
-        "@esbuild-kit/core-utils",
-        "@esbuild-kit/esm-loader",
-        "drizzle-kit",
-        "esbuild"
-      ],
-      "maximumSeverity": "moderate",
-      "expiresOn": "2026-10-31",
-      "reason": "The current stable Drizzle Kit still carries this deprecated loader. Repbook uses Drizzle Kit only for trusted local schema commands and never exposes esbuild's development server; npm's offered remediation is an unsafe Drizzle Kit downgrade.",
-      "reviewedNodes": {
-        "node_modules/@esbuild-kit/core-utils": "3.3.2",
-        "node_modules/@esbuild-kit/esm-loader": "2.6.5",
-        "node_modules/@esbuild-kit/core-utils/node_modules/esbuild": "0.18.20",
-        "node_modules/drizzle-kit": "0.31.10"
-      }
-    }
-  ]
+  "exceptions": []
 }

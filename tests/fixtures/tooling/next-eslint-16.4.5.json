@@ -1,5 +1,5 @@
 {
-  "provenance": "Pre-remediation effective eslint-config-next 16.4.2 configuration; normalized project paths.",
+  "provenance": "Effective eslint-config-next 16.4.5 configuration with typescript-eslint 8.73.0; normalized project paths.",
   "typescript": {
     "rules": {
       "react/display-name": [
@@ -420,7 +420,7 @@
       "parser": {
         "meta": {
           "name": "typescript-eslint/parser",
-          "version": "8.63.0"
+          "version": "8.73.0"
         }
       },
       "parserOptions": {
@@ -1949,7 +1949,7 @@
       "parser": {
         "meta": {
           "name": "typescript-eslint/parser",
-          "version": "8.63.0"
+          "version": "8.73.0"
         }
       },
       "parserOptions": {

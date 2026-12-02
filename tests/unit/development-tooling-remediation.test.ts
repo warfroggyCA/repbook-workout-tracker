@@ -12,7 +12,7 @@ const root = process.cwd();
 const vendor = resolve("tools/next-eslint");
 const { getRootDirs } = require("../../tools/next-eslint/plugin/utils/get-root-dirs.js");
 const plugin = require("../../tools/next-eslint/plugin").default;
-const baseline = JSON.parse(readFileSync("tests/fixtures/tooling/next-eslint-16.4.2.json", "utf8"));
+const baseline = JSON.parse(readFileSync("tests/fixtures/tooling/next-eslint-16.4.5.json", "utf8"));
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const cleanup: string[] = [];
 afterEach(() => { for (const directory of cleanup.splice(0)) rmSync(directory, { recursive: true, force: true }); });
@@ -34,7 +34,7 @@ describe("development dependency remediation", () => {
     expect(application.dependencies.next).toBe(provenance["@next/eslint-plugin-next"].version);
     const changed: string[] = [];
     for (const name of ["eslint-config-next", "@next/eslint-plugin-next"]) {
-      expect(provenance[name].version).toBe("16.4.2");
+      expect(provenance[name].version).toBe("16.4.5");
       expect(provenance[name].tarball).toMatch(/^https:\/\/registry\.npmjs\.org\//);
       expect(provenance[name].integrity).toMatch(/^sha512-/);
       for (const [path, digest] of Object.entries(provenance[name].files)) {

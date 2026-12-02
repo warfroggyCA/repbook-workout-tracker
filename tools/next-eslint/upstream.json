@@ -1,10 +1,10 @@
 {
   "eslint-config-next": {
-    "version": "16.4.2",
-    "registry": "https://registry.npmjs.org/eslint-config-next/16.4.2",
-    "tarball": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.4.2.tgz",
-    "integrity": "sha512-P33vjcETMXc+qBjpF77TeJHZLzk6cPcTy8KjpxLucYB3mCIFIORMcZ+cBXcAiIYjE5RM7jyknEEOwMNdnx/ADQ==",
-    "tarballSha256": "b4fcdfb48e7b72361eb1644e56b65a6d38240ad17045b8bc99f7df88b4d1ca78",
+    "version": "16.4.5",
+    "registry": "https://registry.npmjs.org/eslint-config-next/16.4.5",
+    "tarball": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.4.5.tgz",
+    "integrity": "sha512-mvh39zYLoNjpT5tVmf8xZu7i5lEOb5jN5cW6qD9OpeCp4GEEOeYta0Z2XyKiD0pYdlvm5/Td6Bi890maPRlIjg==",
+    "tarballSha256": "4d4300a3c03896dd4464147206d0f4018a7ffa1ba93b93f844a8aa359a4711be",
     "files": {
       "config/core-web-vitals.js": "c50f0df37eff59ea77f29060bb104a789c0e776d610aff2ceaeb0b83fcf0a27e",
       "config/index.js": "e8dc35deaf80ad705ef6f59ab0c121795f5280a96333cd8dd352b5cc23776ea9",
@@ -19,11 +19,11 @@
     }
   },
   "@next/eslint-plugin-next": {
-    "version": "16.4.2",
-    "registry": "https://registry.npmjs.org/@next%2feslint-plugin-next/16.4.2",
-    "tarball": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.4.2.tgz",
-    "integrity": "sha512-gCTWlw0e+Y6kajpFyKKgA195jUJCRhlzJE0lV7ufe8a+ghIsANWZ0/FiJwg6DuOG1+OvRbcZDcFBoRh3mNJx0g==",
-    "tarballSha256": "8cf391fbf324028ff23d768ea8b1987f54d38af4b5c9da58c770ba7f8691c76f",
+    "version": "16.4.5",
+    "registry": "https://registry.npmjs.org/@next%2feslint-plugin-next/16.4.5",
+    "tarball": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.4.5.tgz",
+    "integrity": "sha512-dNmc4y4En/34tWxaBFF2tG/R9GeiRwVPf7v8Az/Pqk8FcT4Uv0ePmrZKvWBL2nFy1QprPgJW+6XjfyV6jbRV3Q==",
+    "tarballSha256": "d09b4257bb9501341f996ba588e48967f26730b43f7047ee751fbe2c8b8750a1",
     "files": {
       "plugin/utils/define-rule.js": "2d490d33f3a9db380fa01452091cb1daf81dbbf0e09fbc4eefdbc379f6aba633",
       "plugin/utils/get-root-dirs.js": "886677432990a735e5ebdfb345ff1cbd40e264f9947a8432eeeb254b3a926bde",
