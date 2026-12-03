@@ -1,7 +1,7 @@
 # RepBook Next lint tooling
 
 This private, repository-local maintenance fork derives from the MIT-licensed
-eslint-config-next and @next/eslint-plugin-next 16.4.2 packages. It is not an
+eslint-config-next and @next/eslint-plugin-next 16.4.5 packages. It is not an
 upstream release or a package alias. No package is published.
 
 All 22 upstream rule implementations, recommended and Core Web Vitals severities,
