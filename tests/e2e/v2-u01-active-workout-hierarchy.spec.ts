@@ -1051,6 +1051,10 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
     await expect(page.getByTestId("active-workout-dock-primary")).toHaveCount(0);
     await expect(currentSetDockAction(page)).toHaveCount(0);
 
+    // Focus can arrive while Show current set is still scrolling past the fixed Log button.
+    await expect.poll(() => compactGeometry(page), { timeout: 5_000 }).toMatchObject({
+      inputBeforeLog: true,
+    });
     const geometry = await compactGeometry(page);
     expect(geometry, JSON.stringify(geometry)).toMatchObject({
       targetBeforeInput: true,
