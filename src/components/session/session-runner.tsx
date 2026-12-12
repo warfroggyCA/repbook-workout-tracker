@@ -1822,8 +1822,17 @@ export function SessionRunner(server: SessionRunnerProps) {
       previousOccurrence != null &&
       currentActionSequenceIdx != null &&
       currentActionSequenceIdx < previousOccurrence.sequenceIdx;
+    // A locally recorded set with zero rest advances the form before
+    // the server reply. With timed rest, the timer owns the transition
+    // even if the next form appears briefly before the timer starts.
+    const advancingWithoutRest =
+      currentActionKind === "working_set" &&
+      previousOccurrence?.kind === "working_set" &&
+      previousOccurrence.plannedRestSec === 0 &&
+      locallyRecordedOccurrenceIds.has(previousOccurrence.id);
     if (
       previousOccurrence?.outcome === "pending" &&
+      !advancingWithoutRest &&
       !restoredEarlierAction &&
       currentActionKind !== "rest"
     ) return;
@@ -1921,6 +1930,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     currentActionSessionExerciseId,
     currentActionTargetId,
     failedSetRecoverySignature,
+    locallyRecordedOccurrenceIds,
     occurrences,
     restTimerHydrated,
     restingWorkingSetTargetId,
