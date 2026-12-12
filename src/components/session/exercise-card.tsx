@@ -400,9 +400,8 @@ const entryMeasures: EntryMeasure[] = ["weight", "reps", "distanceKm", "duration
 
 function measurementError(draft: SetDraft) {
   if (draft.earlierWeight != null) return "Check the weight for this setup before logging.";
-  if (!draft.entryText) return null;
   for (const field of entryMeasures) {
-    const message = entryMeasureError(field, draft.entryText[field]);
+    const message = entryMeasureError(field, draft.entryText?.[field], draft[field]);
     if (message) return message;
   }
   return null;
@@ -3253,7 +3252,7 @@ function SetEntry({
     // disabled, but don't announce a mistake while the user types the fraction.
     if (editing === field && (field === "weight" || field === "distanceKm") &&
         text && /^\d*[.,]$/.test(text)) return null;
-    return entryMeasureError(field, text);
+    return entryMeasureError(field, text, draft[field]);
   }
   function measureProps(field: EntryMeasure) {
     const text = draft.entryText?.[field];
@@ -3283,10 +3282,11 @@ function SetEntry({
     };
   }
   const cableLine = cableGuide ? cableEntryHint(cableGuide, draft.weight) : null;
+  // Do not step from zero when the user is still correcting a number.
+  const invalidRepEdit = draft.reps == null && Boolean(draft.entryText?.reps);
   function canStepWeight(direction: 1 | -1) {
-    if (!weightStepsAvailable) return false;
+    if (!weightStepsAvailable || (draft.weight == null && draft.entryText?.weight)) return false;
     if (!cableGuide) return true;
-    if (draft.weight == null && draft.entryText?.weight) return false;
     return adjacentCableWeight(cableGuide, draft.weight, direction) != null;
   }
   const plateLine =
@@ -3591,6 +3591,7 @@ function SetEntry({
               reps: Math.max(0, (d.reps ?? 0) - 1),
               entryText: { ...d.entryText, reps: undefined },
             }))}
+            disabled={invalidRepEdit}
             aria-label="Decrease reps"
           >
             <Minus className="size-4" />
@@ -3630,6 +3631,7 @@ function SetEntry({
               reps: (d.reps ?? 0) + 1,
               entryText: { ...d.entryText, reps: undefined },
             }))}
+            disabled={invalidRepEdit}
             aria-label="Increase reps"
           >
             <Plus className="size-4" />
@@ -3675,7 +3677,15 @@ function SetEntry({
           </div>
         )}
       </div>
-      {(cableLine ?? machineLine ?? plateLine) && (
+      {entryMeasures.map((field) => {
+        const error = visibleError(field);
+        return error && (
+          <p key={field} id={`${entryErrorId}-${field}`} role="alert" className="text-sm font-medium text-destructive">
+            {error}
+          </p>
+        );
+      })}
+      {!visibleError("weight") && (cableLine ?? machineLine ?? plateLine) && (
         <p
           className={cn(
             "rounded-md bg-muted/50 px-2 text-muted-foreground [overflow-wrap:anywhere]",
@@ -3697,14 +3707,6 @@ function SetEntry({
           </select>
         </label>
       )}
-      {entryMeasures.map((field) => {
-        const error = visibleError(field);
-        return error && (
-          <p key={field} id={`${entryErrorId}-${field}`} role="alert" className="text-sm font-medium text-destructive">
-            {error}
-          </p>
-        );
-      })}
       <SetEffortInput draft={draft} setDraft={setDraft} />
       {!prioritizePerformedMeasure && (
         <div className="space-y-2">{optionalSetFields}</div>

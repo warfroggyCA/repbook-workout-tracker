@@ -680,6 +680,14 @@ export function validateSetWriterShape(input: {
       };
 }
 
+// Upper bounds for new working sets, in the units entered by the athlete.
+export const SET_MEASURE_MAX = {
+  weight: 2_000,
+  reps: 100,
+  distanceKm: 10_000,
+  durationSeconds: 604_800,
+} as const;
+
 export function buildPerformedSetMeasurement(input: {
   metricType: PerformedMetricType;
   loadSemantics?: string | null;
@@ -705,14 +713,14 @@ export function buildPerformedSetMeasurement(input: {
   const finite = [input.weight, input.distanceKm, input.durationSeconds]
     .every((value) => value == null || Number.isFinite(value));
   const repetitionsValid = input.reps == null ||
-    (Number.isInteger(input.reps) && input.reps >= 0 && input.reps <= 100);
+    (Number.isInteger(input.reps) && input.reps >= 0 && input.reps <= SET_MEASURE_MAX.reps);
   const weightValid = input.weight == null ||
-    (input.weight >= 0 && input.weight <= 2000);
+    (input.weight >= 0 && input.weight <= SET_MEASURE_MAX.weight);
   const distanceValid = input.distanceKm == null ||
-    (input.distanceKm >= 0 && input.distanceKm <= 10_000);
+    (input.distanceKm >= 0 && input.distanceKm <= SET_MEASURE_MAX.distanceKm);
   const durationValid = input.durationSeconds == null ||
     (Number.isInteger(input.durationSeconds) &&
-      input.durationSeconds >= 0 && input.durationSeconds <= 604_800);
+      input.durationSeconds >= 0 && input.durationSeconds <= SET_MEASURE_MAX.durationSeconds);
   if (!finite || !repetitionsValid || !weightValid || !distanceValid || !durationValid) {
     return {
       ok: false,

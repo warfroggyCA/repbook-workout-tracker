@@ -48,8 +48,28 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
   const targetExplanation = card.getByTestId("performed-load-prefill-source");
   await expect(targetExplanation).toContainText("Program target");
   await expect(card.getByTestId("last-comparable")).toContainText("No match");
+  // A stray digit must be easy to correct before the set can be logged.
+  await weight.fill("9135");
+  await expect(weight).toHaveValue("9135");
+  await expect(weight).toHaveAttribute("aria-invalid", "true");
+  await expect(weight).toHaveAccessibleDescription("Enter a weight of 2,000 or less.");
+  await expect(card.getByRole("button", { name: "Increase weight", exact: true })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Decrease weight", exact: true })).toBeDisabled();
+  await expect(page.getByTestId("active-log-set")).toBeDisabled();
+  await expect(card.locator('[data-set-row-state="saved"]')).toHaveCount(0);
   await weight.fill("50");
+  await expect(weight).not.toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByTestId("active-log-set")).toBeEnabled();
   await expect(card).toContainText("25 lb per side");
+  const firstReps = card.getByLabel("Reps", { exact: true });
+  const originalReps = await firstReps.inputValue();
+  await firstReps.fill("101");
+  await expect(firstReps).toHaveAccessibleDescription("Enter 100 reps or fewer.");
+  await expect(card.getByRole("button", { name: "Increase reps", exact: true })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Decrease reps", exact: true })).toBeDisabled();
+  await expect(page.getByTestId("active-log-set")).toBeDisabled();
+  await firstReps.fill(originalReps);
+  await expect(page.getByTestId("active-log-set")).toBeEnabled();
   await card.getByRole("button", { name: "Increase weight", exact: true }).click();
   await expect(weight).not.toHaveValue("50");
   await card.getByRole("button", { name: "Decrease weight", exact: true }).click();

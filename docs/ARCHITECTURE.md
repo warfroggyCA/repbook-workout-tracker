@@ -35,7 +35,9 @@ when publishing. Each load keeps its reviewed unit across profile changes.
 
 Today shows the planned working-set total only when all prescriptions have
 valid counts. Live measurement fields retain the typed text separately from
-the number used for guidance. A partial or malformed value blocks logging.
+the number used for guidance. A partial, malformed or over-limit entry blocks
+logging. The editor uses the working-set writer’s upper limits and keeps the
+original text available for correction. It never clamps an out-of-range edit.
 New manual activity times and retrospective workouts share the same local
 time resolver. A repeated hour requires a choice. A skipped hour is invalid.
 An unchanged date and minute retain the original instant and time zone.
