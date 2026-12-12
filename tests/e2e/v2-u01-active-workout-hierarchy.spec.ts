@@ -450,6 +450,25 @@ test("keeps attention continuous through warm-up, first set, and exact recovery 
         })).toBe(0);
         await context.setOffline(false);
         await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
+        // Lose the automatic ledger check, then reconnect. Neither a failed
+        // check nor a successful retry should navigate to the workout.
+        const sessionPath = new URL(page.url()).pathname;
+        const sessionId = sessionPath.split("/").at(-1)!;
+        let checks = 0;
+        let workoutReads = 0;
+        await page.route("**/session/**", async (route) => {
+          const request = route.request();
+          if (new URL(request.url()).pathname === sessionPath) {
+            if (request.method() === "GET" &&
+              (request.isNavigationRequest() || request.headers()["rsc"] === "1")) workoutReads++;
+            if (request.method() === "POST" && request.headers()["next-action"] &&
+                request.postData() === JSON.stringify([sessionId])) {
+              checks++;
+              if (checks === 1) return route.abort("internetdisconnected");
+            }
+          }
+          await route.continue();
+        });
         await page.evaluate(() => {
           const storageKey = "workout-tracker:workout-set-outbox:v1";
           const retained = sessionStorage.getItem("gauntlet:retained-set");
@@ -474,6 +493,15 @@ test("keeps attention continuous through warm-up, first set, and exact recovery 
           }).entries?.[0];
           return entry?.status === "needs_attention" && entry.orderBlocker != null;
         })).toBe(true);
+        const checkAgain = page.getByRole("button", { name: "Check workout again" });
+        await expect(checkAgain).toBeVisible();
+        await context.setOffline(true);
+        await expect(checkAgain).toBeDisabled();
+        await context.setOffline(false);
+        await expect(checkAgain).toHaveCount(0);
+        await expect.poll(() => checks).toBe(2);
+        expect(workoutReads).toBe(0);
+        await page.unroute("**/session/**");
         await page.reload({ waitUntil: "domcontentloaded" });
         await expect.poll(() => page.evaluate(() => {
           const raw = localStorage.getItem(
@@ -510,6 +538,8 @@ test("keeps attention continuous through warm-up, first set, and exact recovery 
           page.getByRole("dialog", { name: "Sets waiting to save" }),
         ).toHaveCount(0);
         const blockerEntry = page.getByTestId("current-set-entry");
+        // Focus the named set region. Enter must not operate a stepper.
+        await expect(blockerEntry).toBeFocused();
         await expect.poll(() => blockerEntry.evaluate((element) => {
           const active = document.activeElement as HTMLElement | null;
           const rect = element.getBoundingClientRect();
@@ -653,8 +683,8 @@ async function compactGeometry(page: Page) {
       cardHeight: cardElement.getBoundingClientRect().height,
       targetBeforeInput:
         firstInputRect != null && targetRect.bottom <= firstInputRect.top,
-      inputBeforePrevious:
-        firstInputRect != null && firstInputRect.bottom <= previousRect.top,
+      previousBeforeInput:
+        firstInputRect != null && previousRect.bottom <= firstInputRect.top,
       previousBeforeLog: previousRect.bottom <= logRect.top,
       inputBeforeLog:
         firstInputRect != null && firstInputRect.bottom <= logRect.top,
@@ -801,9 +831,9 @@ test("keeps the ordinary active set current-first, unobstructed, and acknowledge
     await expect(currentEntry).toBeVisible();
     await expect(currentEntry).toContainText("Set 1");
     await expect(currentEntry.getByTestId("current-set-target")).toContainText(
-      "6–8 reps · 95 lb",
+      "95 lb × 6–8 reps",
     );
-    await expect(currentEntry).toContainText("Performed measure");
+    await expect(currentEntry.getByTestId("this-set-heading")).toHaveText("This set");
     await expect(
       setLedger.locator('[data-set-row-state="planned"]'),
     ).toHaveCount(2);
@@ -823,9 +853,10 @@ test("keeps the ordinary active set current-first, unobstructed, and acknowledge
 
     const orderedVisibleContent = [
       currentEntry.getByTestId("current-set-target"),
-      currentEntry.getByText("Performed measure", { exact: true }),
-      currentEntry.getByLabel("Total load", { exact: true }),
+      currentEntry.getByTestId("last-comparable"),
       currentEntry.getByTestId("previous-comparable-set"),
+      currentEntry.getByTestId("this-set-heading"),
+      currentEntry.getByLabel("Total load", { exact: true }),
       secondaryActions,
       exerciseDetails.locator(":scope > summary"),
     ];
@@ -948,7 +979,7 @@ test("keeps the ordinary active set current-first, unobstructed, and acknowledge
       JSON.stringify(settledSetTwoGeometry),
     ).toMatchObject({
       targetBeforeInput: true,
-      inputBeforePrevious: true,
+      previousBeforeInput: true,
       inputBeforeLog: true,
       logInsideDock: true,
     });
@@ -1001,7 +1032,7 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
       }
       if (snapshot.state === "unavailable") {
         expect(snapshot.sourceCount).toBe(0);
-        expect(snapshot.text).toBe("No earlier set found for this exact exercise");
+        expect(snapshot.text).toBe("There isn’t enough information to compare an earlier set.");
         terminalComparison = { state: "unavailable" };
         return;
       }
@@ -1023,7 +1054,7 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
     const geometry = await compactGeometry(page);
     expect(geometry, JSON.stringify(geometry)).toMatchObject({
       targetBeforeInput: true,
-      inputBeforePrevious: true,
+      previousBeforeInput: true,
       inputBeforeLog: true,
       logInsideDock: true,
     });
@@ -1109,6 +1140,7 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
     await revealCurrentFromStatusBar(page);
     for (const context of [
       extraLargeEntry.getByTestId("current-set-target"),
+      extraLargeEntry.getByTestId("last-comparable"),
       extraLargeEntry.getByTestId("previous-comparable-set"),
     ]) {
       await expect(context).toBeVisible();
@@ -1125,8 +1157,7 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
     await expect(page.getByTestId("active-workout-dock-primary")).toHaveCount(0);
     await expect(currentSetDockAction(page)).toHaveCount(0);
     let extraLargeGeometry = await compactGeometry(page);
-    // At enlarged text, the current measurements and fixed Log action take
-    // priority; the closed secondary history disclosure can sit below them.
+    // At enlarged text the fields must still clear the fixed Log action.
     await expect(async () => {
       extraLargeGeometry = await compactGeometry(page);
       expect(
@@ -1134,7 +1165,7 @@ test("fits the complete primary logging action at 390x844 with keyboard disclosu
         JSON.stringify(extraLargeGeometry),
       ).toMatchObject({
         targetBeforeInput: true,
-        inputBeforePrevious: true,
+        previousBeforeInput: true,
         inputBeforeLog: true,
         logInsideDock: true,
       });

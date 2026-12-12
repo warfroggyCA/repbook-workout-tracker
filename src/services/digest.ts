@@ -1,3 +1,4 @@
+import { isSampleWorkout, sampleLabel, SAMPLE_WORKOUT_SOURCE, TEST_DATA_PREFIX } from "@/lib/sample-workout";
 import { and, eq, gte, isNotNull, isNull, lte, or } from "drizzle-orm";
 import type { Db } from "@/db";
 import {
@@ -79,6 +80,33 @@ import {
   projectReportingExerciseFamily,
   REPORTING_EXERCISE_FAMILY_RULE_VERSION,
 } from "@/lib/reporting-exercise-family";
+
+// Check the joined workout itself. Observation timestamps can fall inside
+// the report window even when the linked workout falls outside it. Only the
+// classification leaves this service, never the private source key.
+export const sampleWorkoutColumns = {
+  id: workoutSessions.id,
+  source: workoutSessions.source,
+  sourceWorkoutKey: workoutSessions.sourceWorkoutKey,
+  sourceProgramId: workoutSessions.sourceProgramId,
+  importBatchId: workoutSessions.importBatchId,
+  templateName: workoutSessions.templateName,
+};
+
+export function sampleStatusForWorkout(
+  workout: Pick<typeof workoutSessions.$inferSelect, keyof typeof sampleWorkoutColumns> | null,
+): "verified" | "uncertain" | undefined {
+  if (!workout) return undefined;
+  if (isSampleWorkout(workout)) return "verified";
+  // Older demonstrations had no marker beyond their name. A similar title
+  // alone cannot confirm that a workout was a sample.
+  if (
+    workout.source === SAMPLE_WORKOUT_SOURCE ||
+    (workout.source === "tracker" && !workout.sourceProgramId &&
+      !workout.importBatchId && workout.templateName?.startsWith(TEST_DATA_PREFIX))
+  ) return "uncertain";
+  return undefined;
+}
 
 function reportingReason(
   raw: string | null | undefined,
@@ -269,6 +297,7 @@ async function buildTrainingDigestOnce(
         .select({
           id: painLogs.id,
           sessionId: painLogs.sessionId,
+          linkedWorkout: sampleWorkoutColumns,
           exerciseId: painLogs.exerciseId,
           date: painLogs.createdAt,
           bodyPart: painLogs.bodyPart,
@@ -286,11 +315,16 @@ async function buildTrainingDigestOnce(
             isNull(painLogs.archivedAt),
             since == null ? undefined : gte(painLogs.createdAt, since),
             lte(painLogs.createdAt, now),
-            or(isNull(painLogs.sessionId), isNull(workoutSessions.archivedAt))
+            or(
+              isNull(painLogs.sessionId),
+              and(eq(workoutSessions.userId, userId), isNull(workoutSessions.archivedAt)),
+            )
           )
         ),
       db
         .select({
+          sessionId: fatigueLogs.sessionId,
+          linkedWorkout: sampleWorkoutColumns,
           createdAt: fatigueLogs.createdAt,
           severity: fatigueLogs.severity,
         })
@@ -304,7 +338,7 @@ async function buildTrainingDigestOnce(
             lte(fatigueLogs.createdAt, now),
             or(
               isNull(fatigueLogs.sessionId),
-              isNull(workoutSessions.archivedAt)
+              and(eq(workoutSessions.userId, userId), isNull(workoutSessions.archivedAt)),
             )
           )
         ),
@@ -321,7 +355,7 @@ async function buildTrainingDigestOnce(
         .select({
           createdAt: coachingInsights.createdAt,
           sessionId: workoutSessions.id,
-          sessionName: workoutSessions.templateName,
+          linkedWorkout: sampleWorkoutColumns,
           exerciseName: exercises.name,
           kind: coachingInsights.messageKind,
           inputMode: coachingInsights.inputMode,
@@ -337,6 +371,7 @@ async function buildTrainingDigestOnce(
         .where(
           and(
             eq(coachingInsights.userId, userId),
+            eq(workoutSessions.userId, userId),
             eq(coachingInsights.kind, "live_user"),
             isNull(coachingInsights.archivedAt),
             isNull(workoutSessions.archivedAt),
@@ -616,6 +651,7 @@ async function buildTrainingDigestOnce(
       .filter((se) => se.modificationType === "skipped")
       .map((se) => ({
         date: s.localDate,
+        sampleStatus: sampleStatusForWorkout(s),
         exercise: se.prescribedSemanticsVersion === 1
           ? se.prescribedExerciseName!
           : se.exercise.name,
@@ -627,6 +663,7 @@ async function buildTrainingDigestOnce(
       .filter((se) => se.modificationType === "substituted")
       .map((se) => ({
         date: s.localDate,
+        sampleStatus: sampleStatusForWorkout(s),
         from: se.substitutedForExerciseId
           ? (se.prescribedSemanticsVersion === 1
             ? se.prescribedExerciseName
@@ -1228,6 +1265,15 @@ async function buildTrainingDigestOnce(
   }
 
   const dataGaps: string[] = [];
+  if (
+    terminalSessions.some(sampleStatusForWorkout) ||
+    pain.some((entry) => sampleStatusForWorkout(entry.linkedWorkout)) ||
+    fatigue.some((entry) => sampleStatusForWorkout(entry.linkedWorkout))
+  ) {
+    dataGaps.push(
+      "This report includes confirmed or possible sample records. Exclude marked records and any totals that combine them with personal data from conclusions about performance or recovery.",
+    );
+  }
   const rpeCount = retainedWorkingSets.filter(
     (set) => set.rpe != null || set.rir != null,
   ).length;
@@ -1898,6 +1944,7 @@ async function buildTrainingDigestOnce(
         date: s.localDate,
         timezone: s.timezone,
         template: s.templateName,
+        sampleStatus: sampleStatusForWorkout(s),
         durationMin: roundedDuration,
         durationExcludedFromPeriodAnalysis: s.excludeDurationFromAnalytics,
         durationAdherence,
@@ -2177,6 +2224,7 @@ async function buildTrainingDigestOnce(
       return {
         id: p.id,
         sessionId: p.sessionId,
+        sampleStatus: sampleStatusForWorkout(p.linkedWorkout),
         date: p.date,
         bodyPart: p.bodyPart,
         severity: p.severity,
@@ -2187,7 +2235,12 @@ async function buildTrainingDigestOnce(
         note: p.note,
       };
     }),
-    fatigue: fatigue.map((f) => ({ date: f.createdAt, severity: f.severity })),
+    fatigue: fatigue.map((f) => ({
+      sessionId: f.sessionId,
+      sampleStatus: sampleStatusForWorkout(f.linkedWorkout),
+      date: f.createdAt,
+      severity: f.severity,
+    })),
     skips,
     substitutions,
     independentActivities: {
@@ -2234,7 +2287,8 @@ async function buildTrainingDigestOnce(
       messages: liveCoachMessages.map((message) => ({
         createdAt: message.createdAt,
         sessionId: message.sessionId,
-        sessionName: message.sessionName,
+        sessionName: message.linkedWorkout.templateName,
+        sampleStatus: sampleStatusForWorkout(message.linkedWorkout),
         exercise: message.exerciseName,
         kind: message.kind,
         inputMode: message.inputMode,
@@ -2514,7 +2568,7 @@ export function renderCoachingBrief(digest: TrainingDigest): string {
         ? `- Duration context — Planned range: ${durationTarget} (${durationSource}). Recorded active time: ${duration.actualMinutes == null ? "unknown" : `${duration.actualMinutes} min`}. Comparison suppressed: this frozen target materially conflicts with the athlete's approximately ${duration.targetConsistency.athletePreferenceMinutes}-minute session preference; no duration difference or percentage is calculated until the target provenance is resolved.`
         : `- Duration context — Planned range: ${durationTarget} (${durationSource}). Recorded active time: ${duration.actualMinutes == null ? "unknown" : `${duration.actualMinutes} min`}. Difference: ${variance}. Comparison to planned range: ${duration.status.replaceAll("_", " ")}. Within tolerance: ${duration.withinTolerance == null ? "unknown" : duration.withinTolerance ? "yes" : "no"}.`;
     lines.push(
-      `### ${fmtDate(session.date)} — ${session.template ?? "Workout"}`,
+      `### ${sampleLabel(session.sampleStatus)}${fmtDate(session.date)} — ${session.template ?? "Workout"}`,
       `- Session state: ${session.status.replaceAll("_", " ")}${session.completion ? `; ${session.completion.state.replaceAll("_", " ")}${session.completion.reason ? ` because ${session.completion.reason.replaceAll("_", " ")}` : ""}` : "; historical completion semantics unavailable"}.`,
       durationContext,
       ...(session.durationExcludedFromPeriodAnalysis
@@ -2636,7 +2690,7 @@ export function renderCoachingBrief(digest: TrainingDigest): string {
   if (digest.pain.length) {
     for (const p2 of digest.pain) {
       lines.push(
-        `- ${fmtDate(p2.date)}: ${formatPainEvidence(p2)}${p2.exercise ? ` on ${p2.exercise}` : ""}${p2.note ? ` — "${p2.note}"` : ""} [pain_log:${p2.id}]`
+        `- ${sampleLabel(p2.sampleStatus)}${fmtDate(p2.date)}: ${formatPainEvidence(p2)}${p2.exercise ? ` on ${p2.exercise}` : ""}${p2.note ? ` — "${p2.note}"` : ""} [pain_log:${p2.id}]`
       );
     }
   }
@@ -2655,7 +2709,7 @@ export function renderCoachingBrief(digest: TrainingDigest): string {
   }
   if (digest.fatigue.length) {
     for (const f of digest.fatigue) {
-      lines.push(`- Fatigue ${fmtDate(f.date)}: ${f.severity}/5.`);
+      lines.push(`- ${sampleLabel(f.sampleStatus)}Fatigue ${fmtDate(f.date)}: ${f.severity}/5.`);
     }
   }
   if (digest.recommendations.length) {
@@ -2669,7 +2723,7 @@ export function renderCoachingBrief(digest: TrainingDigest): string {
     lines.push(`- Rule: ${digest.liveCoachContext.rule}`);
     for (const message of digest.liveCoachContext.messages) {
       lines.push(
-        `- ${fmtDate(message.createdAt)} · ${message.sessionName ?? "Workout"}${message.exercise ? ` · ${message.exercise}` : ""} · ${message.kind ?? "message"}: "${message.content}"`
+        `- ${sampleLabel(message.sampleStatus)}${fmtDate(message.createdAt)} · ${message.sessionName ?? "Workout"}${message.exercise ? ` · ${message.exercise}` : ""} · ${message.kind ?? "message"}: "${message.content}"`
       );
     }
   }
@@ -2726,7 +2780,7 @@ export function renderCoachingBrief(digest: TrainingDigest): string {
   for (const session of digest.sessions) {
     lines.push(
       "",
-      `### Audit — ${fmtDate(session.date)} — ${session.template ?? "Workout"} [workout_session:${session.id}; history revision ${session.historyRevision}]`,
+      `### Audit — ${sampleLabel(session.sampleStatus)}${fmtDate(session.date)} — ${session.template ?? "Workout"} [workout_session:${session.id}; history revision ${session.historyRevision}]`,
       "- Occurrence outcomes:",
     );
     for (const occurrence of session.occurrences) {

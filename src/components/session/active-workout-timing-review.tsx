@@ -21,6 +21,7 @@ type Props = {
   choice: ActiveDurationChoice | null;
   ownerReportedMinutes: string;
   readOnly?: boolean;
+  retryPending?: boolean;
   onChoiceChange: (choice: ActiveDurationChoice) => void;
   onOwnerReportedMinutesChange: (value: string) => void;
 };
@@ -73,10 +74,22 @@ export function ActiveWorkoutTimingReview({
   choice,
   ownerReportedMinutes,
   readOnly = false,
+  retryPending = false,
   onChoiceChange,
   onOwnerReportedMinutesChange,
 }: Props) {
   const name = "active-workout-duration-basis";
+  if (retryPending) {
+    return (
+      <section id="active-workout-timing-review" tabIndex={-1} className="space-y-1 rounded-xl border bg-muted/30 p-3">
+        <h3 className="font-semibold">Check the previous save</h3>
+        <p className="text-sm">
+          Tap Save workout to retry the same details. If you need to review active time,
+          Repbook will ask before saving a change.
+        </p>
+      </section>
+    );
+  }
   const interruptionSelected =
     choice === "owner_reported" || choice === "interruption_unknown";
   const ownerReportedValidation = validateOwnerReportedActiveMinutes(

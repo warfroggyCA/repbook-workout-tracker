@@ -1,9 +1,12 @@
+import { watchDeviceSession } from "@/lib/device-session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { UnrecognizedActionError } from "next/dist/client/components/unrecognized-action-error";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { enqueueWorkoutSetOutboxEntry, readWorkoutSetOutbox, type WorkoutSetOutboxStorage } from "@/lib/workout-set-outbox";
 import {
   enqueueEquipmentSelectionOutboxEntry,
+  markEquipmentSelectionTransientFailure,
   readEquipmentSelectionOutbox,
   retryEquipmentSelection,
 } from "@/lib/equipment-selection-outbox";
@@ -39,18 +42,19 @@ const performedExercise = "10000000-0000-4000-8000-000000000033";
 
 describe("equipment and set command sync", () => {
   let storage: MemoryStorage;
+  let stopSession: () => void;
   let dispatched: Event[];
   beforeEach(() => {
     storage = new MemoryStorage();
     dispatched = [];
     const events = new EventTarget();
-    vi.stubGlobal("window", {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {
       localStorage: storage,
       dispatchEvent: (event: Event) => {
         dispatched.push(event);
         return events.dispatchEvent(event);
       },
-    });
+    }));
     vi.stubGlobal("navigator", {
       onLine: true,
       locks: {
@@ -67,10 +71,15 @@ describe("equipment and set command sync", () => {
     });
     actionMocks.logSet.mockReset();
     actionMocks.setSessionEquipmentSelection.mockReset();
+    vi.stubGlobal("document", new EventTarget());
+    stopSession = watchDeviceSession(10, vi.fn());
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    stopSession();
+    vi.unstubAllGlobals();
+  });
 
-  it("replays selection A, set A, then selection B without rebinding the set", async () => {
+  function queueSelectionAndSet() {
     enqueueEquipmentSelectionOutboxEntry(storage, {
       clientKey: selectionA, ownerId: owner, sessionId: session, sessionExerciseId: exercise,
       operation: "select", equipmentItemId: "10000000-0000-4000-8000-000000000031",
@@ -90,6 +99,70 @@ describe("equipment and set command sync", () => {
       equipmentSelectionClientKey: selectionA, loadEntryMeaning: "total_system",
       createdAtISO: new Date(1001).toISOString(),
     });
+  }
+
+  it("keeps the original cable revision and dependent set on a stale confirmation", async () => {
+    const choice = {
+      clientKey: selectionA, ownerId: owner, sessionId: session, sessionExerciseId: exercise,
+      operation: "select", equipmentItemId: "10000000-0000-4000-8000-000000000031",
+      attachmentItemId: null, expectedCurrentSnapshotId: snapshotA, expectedCableRevision: "a".repeat(64),
+      predecessorSelectionClientKey: null, provenance: "user_selected",
+      equipmentLabel: "Cable station", attachmentLabel: null,
+    } as const;
+    expect(enqueueEquipmentSelectionOutboxEntry(storage, choice, 1000).ok).toBe(true);
+    expect(enqueueEquipmentSelectionOutboxEntry(storage, {
+      ...choice, expectedCableRevision: "b".repeat(64),
+    }, 1001).ok).toBe(false);
+    enqueueWorkoutSetOutboxEntry(storage, {
+      clientKey: setA, ownerId: owner, sessionId: session, sessionExerciseId: exercise,
+      performedExerciseId: performedExercise, performedSemanticsVersion: 1,
+      performedLoadType: "external", performedLoadSemantics: "machine_stack",
+      exerciseName: "Cable row", setNo: 1, metricType: "weight_reps",
+      occurrenceId: occurrence, expectedOccurrenceRevision: 0,
+      weight: 135, weightUnit: "lb", reps: 10, distanceKm: null, durationSeconds: null,
+      rpe: null, note: null, equipmentSnapshotId: null,
+      equipmentSelectionClientKey: selectionA, loadEntryMeaning: "per_stack",
+      createdAtISO: new Date(1002).toISOString(),
+    });
+    actionMocks.setSessionEquipmentSelection.mockResolvedValueOnce({ outcome: "stale" });
+    await syncNextEntry(owner);
+    expect(actionMocks.setSessionEquipmentSelection).toHaveBeenCalledWith(expect.objectContaining({
+      clientKey: selectionA, expectedCableRevision: choice.expectedCableRevision,
+    }));
+    expect(readEquipmentSelectionOutbox(storage).entries).toMatchObject([{
+      status: "needs_attention", expectedCableRevision: choice.expectedCableRevision,
+    }]);
+    expect(readWorkoutSetOutbox(storage).entries).toMatchObject([{
+      equipmentSelectionClientKey: selectionA, equipmentSnapshotId: null, weight: 135, loadEntryMeaning: "per_stack",
+    }]);
+    expect(actionMocks.logSet).not.toHaveBeenCalled();
+  });
+
+  it.each([snapshotB, null])("broadcasts the live setup %s on replay without rebinding a queued set", async (currentSnapshotId) => {
+    queueSelectionAndSet();
+    actionMocks.setSessionEquipmentSelection.mockResolvedValueOnce({
+      outcome: "replayed", snapshotId: snapshotA, currentSnapshotId,
+      occurrenceStates: [{
+        id: occurrence, outcome: "pending", outcomeReason: null, outcomeNote: null,
+        revision: 3, resolvedAt: null, completedSetId: null,
+      }],
+    });
+
+    await syncNextEntry(owner);
+    expect(dispatched.map((event) => (event as CustomEvent).detail))
+      .toContainEqual(expect.objectContaining({
+        type: "saved", sessionExerciseId: exercise, snapshotId: currentSnapshotId,
+        occurrenceStates: [expect.objectContaining({ id: occurrence, revision: 3 })],
+      }));
+    expect(readWorkoutSetOutbox(storage).entries[0]).toMatchObject({
+      clientKey: setA, equipmentSnapshotId: snapshotA, equipmentSelectionClientKey: null,
+      expectedOccurrenceRevision: 0, weight: 43, reps: 10,
+    });
+    expect(readEquipmentSelectionOutbox(storage).entries).toEqual([]);
+  });
+
+  it("replays selection A, set A, then selection B without rebinding the set", async () => {
+    queueSelectionAndSet();
     enqueueEquipmentSelectionOutboxEntry(storage, {
       clientKey: selectionB, ownerId: owner, sessionId: session, sessionExerciseId: exercise,
       operation: "select", equipmentItemId: "10000000-0000-4000-8000-000000000032",
@@ -170,6 +243,35 @@ describe("equipment and set command sync", () => {
     expect(readEquipmentSelectionOutbox(storage).entries).toEqual([]);
   });
 
+  it.each([0, 5])("replays a stale-build selection after reload without spending a retry after %i failures", async (failures) => {
+    enqueueEquipmentSelectionOutboxEntry(storage, {
+      clientKey: selectionA, ownerId: owner, sessionId: session,
+      sessionExerciseId: exercise, operation: "select",
+      equipmentItemId: "10000000-0000-4000-8000-000000000031",
+      attachmentItemId: null, expectedCurrentSnapshotId: null,
+      predecessorSelectionClientKey: null, provenance: "user_selected",
+      equipmentLabel: "Olympic bar", attachmentLabel: null,
+    }, 1000);
+    for (let i = 0; i < failures; i++) {
+      markEquipmentSelectionTransientFailure(storage, selectionA, "Offline", new Date(0));
+    }
+    actionMocks.setSessionEquipmentSelection.mockRejectedValueOnce(new UnrecognizedActionError("old action"));
+    await syncNextEntry(owner);
+    expect(readEquipmentSelectionOutbox(storage).entries[0]).toMatchObject({
+      clientKey: selectionA, status: "queued", attemptCount: failures, nextAttemptAtISO: null,
+      lastError: "Repbook was updated. This equipment choice is safe on this device and will retry after you reload.",
+    });
+    expect(documentRecoveryReason()).toBe("deployment_update");
+    await syncNextEntry(owner);
+    const save = actionMocks.setSessionEquipmentSelection;
+    expect(save).toHaveBeenCalledOnce();
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
+    save.mockResolvedValueOnce({ outcome: "replayed", snapshotId: snapshotA, occurrenceStates: [] });
+    await syncNextEntry(owner);
+    expect(save.mock.calls[1]).toEqual(save.mock.calls[0]);
+    expect(readEquipmentSelectionOutbox(storage).entries).toEqual([]);
+  });
+
   it("releases a never-settling selection and replays its exact identity only in a new document", async () => {
     enqueueEquipmentSelectionOutboxEntry(storage, {
       clientKey: selectionA, ownerId: owner, sessionId: session,
@@ -207,10 +309,7 @@ describe("equipment and set command sync", () => {
     expect(actionMocks.setSessionEquipmentSelection).toHaveBeenCalledOnce();
 
     const nextEvents = new EventTarget();
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: nextEvents.dispatchEvent.bind(nextEvents),
-    });
+    vi.stubGlobal("window", Object.assign(nextEvents, { localStorage: storage }));
     actionMocks.setSessionEquipmentSelection.mockResolvedValueOnce({
       outcome: "replayed",
       snapshotId: snapshotA,
@@ -243,6 +342,7 @@ describe("equipment and set command sync", () => {
     };
 
     const html = renderToStaticMarkup(createElement(EquipmentSelectionOutboxTray, {
+      ownerId: owner,
       entries: snapshot.entries,
       quarantined: [],
       storageError: null,

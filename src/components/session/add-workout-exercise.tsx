@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Plus } from "lucide-react";
 import {
@@ -42,14 +42,14 @@ type ReviewedAddition = {
   input: AddWorkoutExerciseInput;
 };
 
-const confirmedMutationIds = new Set<string>();
+const confirmedReviews = new Set<string>();
 
-function rememberConfirmedMutation(mutationId: string) {
-  if (confirmedMutationIds.size >= 100) {
-    const oldest = confirmedMutationIds.values().next().value;
-    if (oldest) confirmedMutationIds.delete(oldest);
+function rememberConfirmedMutation(input: AddWorkoutExerciseInput) {
+  if (confirmedReviews.size >= 100) {
+    const oldest = confirmedReviews.values().next().value;
+    if (oldest) confirmedReviews.delete(oldest);
   }
-  confirmedMutationIds.add(mutationId);
+  confirmedReviews.add(JSON.stringify(input));
 }
 
 export function AddWorkoutExercise({
@@ -60,6 +60,9 @@ export function AddWorkoutExercise({
   sessionId: string;
 }) {
   const router = useRouter();
+  const retainedInput = useRef<AddWorkoutExerciseInput | null>(null);
+  const [restorePending, setRestorePending] = useState(false);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
   const [loadingOptions, setLoadingOptions] = useState(false);
   const [options, setOptions] = useState<AddExerciseOptions | null>(null);
   const [pickerOpenToken, setPickerOpenToken] = useState(0);
@@ -92,6 +95,7 @@ export function AddWorkoutExercise({
   }, [sessionId]);
 
   useEffect(() => {
+    let cancelled = false;
     const frame = requestAnimationFrame(() => {
       let stored;
       try {
@@ -104,24 +108,22 @@ export function AddWorkoutExercise({
         setStorageWarning(true);
         return;
       }
-      if (!stored) return;
-      if (confirmedMutationIds.has(stored.input.mutationId)) return;
+      retainedInput.current = stored?.input ?? null;
+      if (!stored || confirmedReviews.has(JSON.stringify(stored.input))) {
+        setRestorePending(false);
+        return;
+      }
+      setRestorePending(true);
       void loadOptions().then((loaded) => {
-        const item = loaded?.items.find(
+        if (cancelled || !loaded) return;
+        const item = loaded.items.find(
           (candidate) => candidate.id === stored.input.exerciseId,
         );
         if (!item) {
-          try {
-            clearAddWorkoutExerciseDraft(
-              window.localStorage,
-              ownerId,
-              sessionId,
-            );
-          } catch {
-            setStorageWarning(true);
-          }
+          setMessage("Your reviewed exercise isn’t in the current library. Its device copy is still here. Retry or choose another exercise to replace it.");
           return;
         }
+        setRestorePending(false);
         setReview({ item, input: stored.input });
         setReviewOpen(true);
         setMessage(
@@ -129,17 +131,22 @@ export function AddWorkoutExercise({
         );
       });
     });
-    return () => cancelAnimationFrame(frame);
-  }, [loadOptions, ownerId, sessionId]);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [loadOptions, ownerId, sessionId, restoreAttempt]);
 
   function persist(next: ReviewedAddition) {
+    setRestorePending(false);
     setReview(next);
     try {
-      writeAddWorkoutExerciseDraft(
-        window.localStorage,
-        ownerId,
-        next.input,
-      );
+      if (!writeAddWorkoutExerciseDraft(window.localStorage, ownerId, next.input, Date.now(), retainedInput.current)) {
+        setStorageWarning(true);
+        setMessage("The device copy changed elsewhere. This edit stays in this tab only. Check the other review before adding it.");
+        return;
+      }
+      retainedInput.current = next.input;
       setStorageWarning(false);
     } catch {
       setStorageWarning(true);
@@ -201,14 +208,11 @@ export function AddWorkoutExercise({
         }
         return;
       }
-      rememberConfirmedMutation(review.input.mutationId);
+      rememberConfirmedMutation(review.input);
       let draftCleared = true;
       try {
-        clearAddWorkoutExerciseDraft(
-          window.localStorage,
-          ownerId,
-          sessionId,
-        );
+        draftCleared = clearAddWorkoutExerciseDraft(window.localStorage, ownerId, review.input);
+        if (draftCleared) retainedInput.current = null;
       } catch {
         draftCleared = false;
       }
@@ -219,8 +223,9 @@ export function AddWorkoutExercise({
         `${review.item.name} added to this workout. Your Program is unchanged.`,
       );
       if (!draftCleared) {
+        setRestoreAttempt((attempt) => attempt + 1);
         toast.warning(
-          "The exercise was saved, but this browser could not clear the reviewed copy. An exact retry is safe.",
+          "Exercise added. Check the device copy before adding another exercise.",
         );
       }
     } catch {
@@ -251,15 +256,25 @@ export function AddWorkoutExercise({
           variant="outline"
           className="h-auto min-h-11 w-full whitespace-normal py-2 text-center leading-tight sm:w-auto"
           disabled={loadingOptions}
-          onClick={() => void openPicker()}
+          onClick={() => {
+            if (restorePending) setRestoreAttempt((attempt) => attempt + 1);
+            else if (review) setReviewOpen(true);
+            else void openPicker();
+          }}
         >
           <Plus className="size-4" />
           <span className="min-w-0 whitespace-normal">
-            {loadingOptions ? "Loading exercises…" : "Add exercise to this workout"}
+            {loadingOptions ? "Loading exercises…" : restorePending ? "Retry loading review"
+              : review ? "Resume exercise review" : "Add exercise to this workout"}
           </span>
         </Button>
       </div>
 
+      {restorePending && !loadingOptions && options && (
+        <Button type="button" variant="outline" size="touch" onClick={() => void openPicker()}>
+          Choose a different exercise
+        </Button>
+      )}
       {message && !reviewOpen && (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {message}
@@ -280,7 +295,9 @@ export function AddWorkoutExercise({
           selectedId={review?.item.id ?? null}
           triggerLabel="Choose a different exercise"
           title="Choose an exercise for this workout"
-          description="Choose a supported exercise that is available with your current equipment and constraints. You will review it before anything is saved."
+          description={review || restorePending
+            ? "Reviewing a different exercise replaces this device’s earlier choice. Cancel to keep it."
+            : "Choose a supported exercise that is available with your current equipment and constraints. You will review it before anything is saved."}
           confirmLabel="Review exercise"
           largeTouchTargets
           defaultOpen
@@ -315,14 +332,13 @@ export function AddWorkoutExercise({
                   <div className="min-w-0">
                     <p className="font-semibold">{review.item.name}</p>
                     <Badge variant="outline" className="mt-1">
-                      Added to this workout
+                      Workout only
                     </Badge>
                   </div>
                 </div>
                 <p className="mt-3 text-sm text-muted-foreground">
-                  Added at the end of the workout. Exact equipment setup, when
-                  required, is confirmed in the new exercise card before its
-                  first set. Unknown setup is never invented.
+                  This exercise will go at the end of the workout. Check the equipment
+                  before logging its first set.
                 </p>
               </section>
 
@@ -334,6 +350,7 @@ export function AddWorkoutExercise({
                   min={1}
                   max={10}
                   step={1}
+                  disabled={submitting}
                   value={review.input.initialSetCount}
                   onChange={(event) => {
                     const next = Number(event.target.value);
@@ -374,6 +391,12 @@ export function AddWorkoutExercise({
             </div>
           )}
           <DrawerFooter>
+            {review && (
+              <Button type="button" variant="outline" disabled={submitting} onClick={() => {
+                setReviewOpen(false);
+                void openPicker();
+              }}>Choose a different exercise</Button>
+            )}
             <Button
               type="button"
               disabled={!review || !selectionStillAllowed || submitting}
@@ -387,7 +410,7 @@ export function AddWorkoutExercise({
               disabled={submitting}
               onClick={() => setReviewOpen(false)}
             >
-              Keep for later
+              {storageWarning ? "Keep in this tab" : "Keep for later"}
             </Button>
           </DrawerFooter>
         </DrawerContent>

@@ -7,6 +7,7 @@ import type {
   ActiveSetRowProjection,
   ActiveSetVersionEvidence,
 } from "@/lib/active-set-row-projection";
+import type { TimedPrescription } from "@/lib/program-document";
 import type { PerformedMetricType } from "@/lib/set-metric-semantics";
 import { effortChoiceForLegacyRpe } from "@/lib/active-workout-language";
 import {
@@ -42,6 +43,10 @@ type Props = {
   exerciseId: string;
   exerciseName: string;
   metricType: PerformedMetricType;
+  editablePlan?: {
+    weightSuffix: string;
+    timedPrescription?: TimedPrescription | null;
+  };
   rows: readonly ActiveSetRow[];
   diagnostics: ActiveSetRowProjection["diagnostics"];
   diagnosticRows?: readonly ActiveSetLedgerDiagnosticRow[];
@@ -69,25 +74,77 @@ function formatRepetitions(reps: number) {
   return `${reps} rep${reps === 1 ? "" : "s"}`;
 }
 
-export function formatActiveSetPrescription(
-  prescription: ActiveSetFrozenPrescription,
+function prescriptionReps({ repsMin, repsMax }: ActiveSetFrozenPrescription) {
+  if (repsMin != null && repsMax != null) {
+    return repsMin === repsMax
+      ? formatRepetitions(repsMin)
+      : `${repsMin}–${repsMax} reps`;
+  }
+  if (repsMin != null) return `At least ${formatRepetitions(repsMin)}`;
+  if (repsMax != null) return `Up to ${formatRepetitions(repsMax)}`;
+  return null;
+}
+
+function prescriptionLoad(
+  { load, loadUnit, loadPercent, loadText }: ActiveSetFrozenPrescription,
+  suffix = "",
 ) {
-  const parts: string[] = [];
-  if (prescription.repsMin != null && prescription.repsMax != null) {
-    parts.push(
-      prescription.repsMin === prescription.repsMax
-        ? formatRepetitions(prescription.repsMin)
-        : `${prescription.repsMin}–${prescription.repsMax} reps`,
-    );
+  if (load != null && loadUnit != null) return `${load} ${loadUnit}${suffix}`;
+  if (loadPercent != null) return `${loadPercent}%`;
+  return loadText?.trim() || null;
+}
+
+export function formatActiveSetPrescription(prescription: ActiveSetFrozenPrescription) {
+  return [prescriptionReps(prescription), prescriptionLoad(prescription)]
+    .filter(Boolean).join(" · ") || "No numeric target";
+}
+
+function EditablePlan({
+  row,
+  metricType,
+  context,
+}: {
+  row: CurrentRow | PlannedRow;
+  metricType: PerformedMetricType;
+  context: Props["editablePlan"];
+}) {
+  const prescription = row.prescription;
+  const timed = row.membership === "planned" && metricType === "weight_duration_per_side"
+    ? context?.timedPrescription
+    : null;
+  const load = prescriptionLoad(
+    prescription,
+    metricType === "assisted_reps" ? " assistance" : context?.weightSuffix,
+  );
+  let value: string;
+  if (row.membership === "extra") {
+    // This copy may come from another setup. The editor checks a starting
+    // load separately. A copied result is never a target for an extra set.
+    value = "Not set";
+  } else if (timed) {
+    const seconds = timed.minSeconds === timed.maxSeconds
+      ? timed.minSeconds
+      : `${timed.minSeconds}–${timed.maxSeconds}`;
+    value = [load, `${seconds} sec/side`].filter(Boolean).join(" · ");
+  } else {
+    const reps = prescriptionReps(prescription);
+    const weightedReps = prescription.load != null && prescription.loadUnit != null &&
+      prescription.repsMin != null && prescription.repsMax != null;
+    value = weightedReps ? `${load} × ${reps}`
+      : [reps, load].filter(Boolean).join(" · ") || "No numeric target";
   }
-  if (prescription.load != null && prescription.loadUnit != null) {
-    parts.push(`${prescription.load} ${prescription.loadUnit}`);
-  } else if (prescription.loadPercent != null) {
-    parts.push(`${prescription.loadPercent}%`);
-  } else if (prescription.loadText?.trim()) {
-    parts.push(prescription.loadText.trim());
-  }
-  return parts.length > 0 ? parts.join(" · ") : "No numeric target";
+  const extra = row.membership === "extra" || row.membership === "workout_only";
+  return (
+    <p
+      data-testid={row.state === "current_editable" ? "current-set-target" : undefined}
+      className="flex flex-wrap items-baseline justify-between gap-x-2 rounded-t-lg border border-b-0 bg-muted/50 px-2.5 py-1.5 text-sm"
+    >
+      <span className="font-medium text-muted-foreground">{extra ? "Workout target" : "Plan"}</span>
+      <span className="ml-auto min-w-0 text-right font-semibold tabular-nums [overflow-wrap:anywhere]">
+        {value}
+      </span>
+    </p>
+  );
 }
 
 export function formatActiveSetResult(
@@ -239,13 +296,15 @@ function CompactRow({
 }) {
   const result = "result" in row && row.result != null
     ? formatActiveSetResult(row.result, metricType)
-    : "prescription" in row && row.prescription != null
+    : row.membership !== "extra" && "prescription" in row && row.prescription != null
       ? formatActiveSetPrescription(row.prescription)
       : null;
   const membership = membershipLabel(row);
 
   return (
     <li
+      id={"clientKey" in row ? `retained-set-${row.clientKey}` : undefined}
+      tabIndex={"clientKey" in row ? -1 : undefined}
       data-set-row-state={row.state}
       data-set-membership={row.membership}
       className={cn(
@@ -310,6 +369,7 @@ function renderExhaustiveRow(
     Props,
     | "exerciseName"
     | "metricType"
+    | "editablePlan"
     | "renderCurrentRow"
     | "renderPlannedRow"
     | "renderPlannedRowDetail"
@@ -342,29 +402,24 @@ function renderExhaustiveRow(
           <li
             key={row.key}
             id={`added-set-entry-${row.sessionExerciseId}-${row.occurrenceId}`}
+            data-active-workout-focus-target="true"
+            tabIndex={-1}
             data-testid="added-set-entry"
             data-set-row-state={row.state}
             data-set-membership={row.membership}
             className="bg-[var(--surface-inset)] px-2.5 py-2"
           >
-            <div className="mb-1 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 text-sm">
-              <p className="font-semibold">
-                {row.label}
-                <span className="font-normal text-muted-foreground">
-                  {" "}· Added to this workout
-                </span>
-              </p>
-              <p className="min-w-0 break-words text-muted-foreground">
-                <span className="sr-only">Prescribed: </span>
-                Target {formatActiveSetPrescription(row.prescription)}
-              </p>
-            </div>
+            <p className="mb-1 text-sm font-semibold">
+              {row.label}
+              <span className="font-normal text-muted-foreground"> · Added to this workout</span>
+            </p>
             {row.prescription.note?.trim() && (
               <details className="mb-1 text-xs text-muted-foreground">
                 <summary className="min-h-11 cursor-pointer content-center">Form and safety notes</summary>
                 <p className="whitespace-pre-line break-words pb-2">{row.prescription.note.trim()}</p>
               </details>
             )}
+            <EditablePlan row={row} metricType={props.metricType} context={props.editablePlan} />
             {plannedContent}
           </li>
         );
@@ -402,24 +457,13 @@ function renderExhaustiveRow(
             aria-label={`${props.exerciseName}, ${row.label}`}
             className="scroll-mt-24"
           >
-            <div className="mb-1 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 text-sm">
-              <p className="font-semibold text-primary">
-                <span className="sr-only">Current action · </span>
-                {row.label}
-                {currentIsExtra && (
-                  <span className="font-normal text-muted-foreground">
-                    {" "}· Added to this workout
-                  </span>
-                )}
-              </p>
-              <p
-                data-testid="current-set-target"
-                className="min-w-0 break-words text-muted-foreground"
-              >
-                <span className="sr-only">Prescribed: </span>
-                Target {formatActiveSetPrescription(row.prescription)}
-              </p>
-            </div>
+            <p className="mb-1 text-sm font-semibold text-primary">
+              <span className="sr-only">Current action · </span>
+              {row.label}
+              {currentIsExtra && (
+                <span className="font-normal text-muted-foreground"> · Added to this workout</span>
+              )}
+            </p>
             {row.prescription.note?.trim() && (
               <details className="mb-1 text-xs text-muted-foreground">
                 <summary className="min-h-11 cursor-pointer content-center">Form and safety notes</summary>
@@ -438,6 +482,7 @@ function renderExhaustiveRow(
               data-testid="active-workout-primary"
               aria-label={`${props.exerciseName}, ${row.label}`}
             >
+              <EditablePlan row={row} metricType={props.metricType} context={props.editablePlan} />
               {props.renderCurrentRow(row)}
             </div>
           </section>
@@ -579,6 +624,7 @@ export function ActiveSetLedger({
   exerciseId,
   exerciseName,
   metricType,
+  editablePlan,
   rows,
   diagnostics,
   diagnosticRows = [],
@@ -598,7 +644,7 @@ export function ActiveSetLedger({
   ) : [];
   const secondaryKeys = new Set(secondaryRows.map((row) => row.key));
   const renderRow = (row: ActiveSetRow) => renderExhaustiveRow(row, {
-    exerciseName, metricType, renderCurrentRow, renderPlannedRow,
+    exerciseName, metricType, editablePlan, renderCurrentRow, renderPlannedRow,
     renderPlannedRowDetail, renderSaveRecovery, renderOutcomeStatus, renderSavedRowAction,
   });
 

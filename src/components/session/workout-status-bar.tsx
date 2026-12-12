@@ -7,6 +7,7 @@ import {
   formatSessionGuidanceAction,
   type SessionGuidanceFocusAction,
 } from "@/lib/session-guidance";
+import { currentSetRecoveryLabel, type CurrentSetBlocker } from "@/lib/workout-recovery";
 import { cn } from "@/lib/utils";
 import type { DurableRestTimer } from "@/lib/rest-timer";
 import type { RestAlertPreference } from "@/lib/rest-alert-preference";
@@ -31,7 +32,7 @@ type Props = {
   onPrimaryAction?: () => void;
   currentWorkingSetRevealed?: boolean;
   currentSetFormId?: string | null;
-  currentSetBlockingReason?: string | null;
+  currentSetBlocker?: CurrentSetBlocker | null;
   checkingExerciseSkip?: string | null;
   recoveringSkippedExercise?: string | null;
   skippedExerciseRecoveryFailed?: boolean;
@@ -46,13 +47,13 @@ type Props = {
 };
 
 function saveStatus(exercise: SessionExerciseData | null) {
+  if (exercise?.sets.some((set) => set.saveState === "failed")) return "Failed";
   const unconfirmed = exercise?.sets.find(
     (set) => set.saveState != null && set.saveState !== "saved",
   );
   if (unconfirmed?.saveState === "pending") return "Pending";
   if (unconfirmed?.saveState === "saving") return "Saving";
   if (unconfirmed?.saveState === "retrying") return "Retrying";
-  if (unconfirmed?.saveState === "failed") return "Failed";
   return null;
 }
 
@@ -70,7 +71,7 @@ export function WorkoutStatusBar({
   onPrimaryAction,
   currentWorkingSetRevealed = true,
   currentSetFormId = null,
-  currentSetBlockingReason = null,
+  currentSetBlocker = null,
   checkingExerciseSkip = null,
   recoveringSkippedExercise = null,
   skippedExerciseRecoveryFailed = false,
@@ -149,24 +150,9 @@ export function WorkoutStatusBar({
     skipRecoveryPending && onResolveSkippedExercise != null;
   const runsPrimaryAction =
     resolvesSkippedExercise || completesCurrentWarmup;
-  const blockedCurrentSetAction = currentSetBlockingReason?.startsWith(
-    "Resolve the exercise skip",
-  )
-    ? "Resolve skipped exercise"
-    : currentSetBlockingReason?.startsWith("Complete ")
-      ? currentSetBlockingReason.startsWith("Complete equipment setup")
-        ? "Complete equipment setup"
-        : "Complete preparation"
-      : currentSetBlockingReason?.startsWith("Choose equipment")
-        ? "Choose equipment"
-        : currentSetBlockingReason?.startsWith("Equipment unavailable") ||
-            currentSetBlockingReason?.startsWith("Equipment setup incompatible")
-          ? "Replace for today"
-        : currentSetBlockingReason?.startsWith("This exercise measurement")
-          ? "Review measurement"
-          : currentSetBlockingReason
-            ? "Review save problem"
-            : "Review current set";
+  const blockedCurrentSetAction = currentSetBlocker
+    ? currentSetRecoveryLabel[currentSetBlocker.kind]
+    : "Review current set";
   const workingSetStatus = showsCurrentSet
     ? saving == null
       ? "Show current set"
@@ -323,7 +309,7 @@ export function WorkoutStatusBar({
               {blockedCurrentSetAction}
             </span>
             <span className="block break-words text-[0.6875rem] leading-tight text-muted-foreground min-[520px]:text-[0.8125rem]">
-              {currentSetBlockingReason ?? `${title} · ${setPosition?.label ?? "Current set"}`}
+              {currentSetBlocker?.reason ?? `${title} · ${setPosition?.label ?? "Current set"}`}
             </span>
           </button>
         ) : null}

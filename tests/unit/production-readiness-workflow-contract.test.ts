@@ -2,6 +2,11 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import playwrightConfig from "../../playwright.config";
+import editorConfig from "../../playwright.program-editor.config";
+import calendarConfig from "../../playwright.history-calendar.config";
+import programConfig from "../../playwright.program-editor-cross-browser.config";
+import rehearsalConfig from "../../playwright.workout-rehearsal.config";
+import browserGroups from "../../scripts/production-browser-groups.json";
 
 const require = createRequire(import.meta.url);
 const { load } = require("js-yaml") as {
@@ -46,6 +51,19 @@ type PackageJson = {
 };
 
 describe("production readiness workflow contract", () => {
+  it("isolates baseline and Program databases when their local servers start together", () => {
+    const baseURL = "http://127.0.0.1:3101";
+    expect(playwrightConfig).toMatchObject({
+      use: { baseURL },
+      webServer: {
+        command: expect.stringContaining("E2E_PORT=3101 "),
+        url: `${baseURL}/sign-in`,
+        reuseExistingServer: false,
+      },
+    });
+    expect(editorConfig.use?.baseURL).toBe("http://127.0.0.1:3100");
+  });
+
   it("runs branch pushes only for main while retaining the PR gate", async () => {
     const source = await readFile(
       ".github/workflows/production-readiness.yml",
@@ -90,6 +108,12 @@ describe("production readiness workflow contract", () => {
     const isolatedPerformance = coreSteps.find(
       (step) => step.name === "Run isolated production performance budgets",
     );
+    const buildIndex = coreSteps.findIndex((step) => step.run === "npm run build");
+    const bundleIndex = coreSteps.findIndex(
+      (step) => step.run === "npm run test:performance:bundles",
+    );
+    expect(buildIndex).toBeGreaterThanOrEqual(0);
+    expect(bundleIndex).toBeGreaterThan(buildIndex);
     const coverage = coreSteps.find(
       (step) =>
         step.name === "Run unit, database, race, failure, and coverage checks",
@@ -151,6 +175,59 @@ describe("production readiness workflow contract", () => {
     ).toBe(
       "env ACTIVE_WORKOUT_PHASE0_CONTRACT_FIXTURE=0 ACTIVE_WORKOUT_NORTH_STAR_PORT=3175 playwright test --config=playwright.active-workout-north-star.config.ts --grep-invert='equipment-decision baseline|Phase 4 equipment-unavailable decision|Phase 6 configuration-incomplete decision' && env ACTIVE_WORKOUT_PHASE0_CONTRACT_FIXTURE=1 ACTIVE_WORKOUT_NORTH_STAR_PORT=3176 playwright test --config=playwright.active-workout-north-star.config.ts --grep='equipment-decision baseline' && env ACTIVE_WORKOUT_PHASE0_CONTRACT_FIXTURE=0 ACTIVE_WORKOUT_PHASE4_EQUIPMENT_CONFLICT_FIXTURE=1 ACTIVE_WORKOUT_NORTH_STAR_PORT=3177 playwright test --config=playwright.active-workout-north-star.config.ts --grep='Phase 4 equipment-unavailable decision' && env ACTIVE_WORKOUT_PHASE0_CONTRACT_FIXTURE=0 ACTIVE_WORKOUT_PHASE6_CONFIGURATION_INCOMPLETE_FIXTURE=1 ACTIVE_WORKOUT_NORTH_STAR_PORT=3178 playwright test --config=playwright.active-workout-north-star.config.ts --grep='Phase 6 configuration-incomplete decision'",
     );
+  });
+
+  it("isolates History restores from the single progression job and from the next browser", () => {
+    const spec = "history-calendar.spec.ts";
+    expect(playwrightConfig.testIgnore).toContain(spec);
+    expect(calendarConfig.testMatch).toBe(spec);
+    const group = browserGroups.groups.find(({ name }) => name === "baseline-history");
+    expect(group?.scripts).toContain("test:e2e:history-calendar");
+    const projects = calendarConfig.projects ?? [];
+    expect(projects.map(({ name }) => name)).toEqual([
+      "history-calendar-chromium", "history-calendar-webkit",
+    ]);
+    const urls = projects.map(({ use }) => use?.baseURL);
+    expect(new Set(urls).size).toBe(2);
+    expect(calendarConfig.webServer).toEqual(urls.map((url) => expect.objectContaining({
+      url: `${url}/sign-in`,
+      reuseExistingServer: false,
+    })));
+  });
+
+  it("starts the Program cycle journey with a disposable database per browser", () => {
+    const group = browserGroups.groups.find(({ name }) => name === "program");
+    expect(group?.scripts).toContain("test:e2e:program-editor-cross-browser");
+    expect(programConfig.testMatch).toContain("program-page-repair.spec.ts");
+    const projects = programConfig.projects ?? [];
+    expect(projects.map(({ name }) => name)).toEqual(["chromium", "firefox", "webkit"]);
+    const urls = projects.map(({ use }) => new URL(use?.baseURL ?? ""));
+    expect(new Set(urls.map(({ port }) => port)).size).toBe(3);
+    expect(programConfig.webServer).toEqual(urls.map(({ origin, port }) => expect.objectContaining({
+      command: expect.stringContaining(`E2E_PORT=${port} `),
+      url: `${origin}/sign-in`,
+      reuseExistingServer: false,
+    })));
+  });
+
+  it("runs workout rehearsal only with its dedicated fixture in both protected browsers", async () => {
+    const spec = "workout-rehearsal.spec.ts";
+    const script = "test:e2e:workout-rehearsal";
+    const packageJson = JSON.parse(await readFile("package.json", "utf8")) as PackageJson;
+    const group = browserGroups.groups.find(({ name }) => name === "workout-remediation");
+
+    expect(playwrightConfig.testIgnore).toContain(spec);
+    expect(rehearsalConfig.testMatch).toBe(spec);
+    expect(rehearsalConfig.webServer).toMatchObject({
+      command: expect.stringContaining("--workout-rehearsal"),
+    });
+    expect(group?.scripts).toContain(script);
+    for (const browser of ["chromium", "webkit"]) {
+      expect(rehearsalConfig.projects).toContainEqual(expect.objectContaining({ name: browser }));
+      expect(packageJson.scripts?.[script]).toContain(
+        `playwright test --config=playwright.workout-rehearsal.config.ts --project=${browser}`,
+      );
+    }
   });
 
   it("keeps dedicated v2 browser gates out of the stateful smoke journey", () => {

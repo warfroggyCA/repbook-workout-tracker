@@ -513,7 +513,7 @@ describe("active-workout equipment presentation", () => {
       "stack 1: exact 50 lb (Left 5)",
     );
     expect(result.setup?.currentGuidanceByLoadEntryMeaning.combined_stacks).toContain(
-      "Combined exact 50 lb: stack 1 25 lb (Left 2) + stack 2 25 lb (Right 2)",
+      "One option for 50 lb combined · 25 lb on stack 1 (Left 2) + 25 lb on stack 2 (Right 2)",
     );
   });
 

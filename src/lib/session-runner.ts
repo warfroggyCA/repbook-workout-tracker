@@ -1,8 +1,10 @@
 import type {
+  SessionEquipmentSetup,
   SessionExerciseData,
   SessionOccurrenceData,
   LoggedSet,
 } from "@/components/session/types";
+import type { EquipmentSelectionOutboxEntry } from "@/lib/equipment-selection-outbox";
 import type { EquipmentSelectionOccurrenceState } from "@/services/session-equipment-selection";
 import type {
   WorkoutSetLoadEntryMeaning,
@@ -203,6 +205,52 @@ export function reconcileServerOccurrences({
   return reconciled.sort((left, right) => left.sequenceIdx - right.sequenceIdx);
 }
 
+type EquipmentOccurrenceRevision = Pick<EquipmentSelectionOccurrenceState, "id" | "revision" | "outcome">;
+
+export type EquipmentComparisonTarget = {
+  snapshotId: string | null;
+  occurrenceStates: EquipmentOccurrenceRevision[];
+};
+
+// Selecting or clearing equipment changes the revision of every pending
+// occurrence whose snapshot changes. Never compare revisions across IDs or
+// use optimistic local revisions as proof that the server has moved on.
+function strictlyLaterEquipmentState(
+  expected: EquipmentComparisonTarget,
+  observed: EquipmentOccurrenceRevision[],
+) {
+  const pending = expected.occurrenceStates.filter((row) => row.outcome === "pending");
+  if (!pending.length || new Set(pending.map((row) => row.id)).size !== pending.length) return false;
+  const revisions = new Map(observed.map((row) => [row.id, row.revision]));
+  return revisions.size === observed.length && pending.every(({ id, revision }) => {
+    const later = revisions.get(id);
+    return Number.isSafeInteger(revision) && revision >= 0 &&
+      later != null && Number.isSafeInteger(later) && later > revision;
+  });
+}
+
+export function pendingEquipmentComparison(input: {
+  sessionExerciseId: string;
+  serverSnapshotId: string | null;
+  serverOccurrences: Array<EquipmentOccurrenceRevision & { sessionExerciseId: string | null }>;
+  pending?: EquipmentComparisonTarget;
+  received?: EquipmentComparisonTarget;
+}): EquipmentComparisonTarget | undefined {
+  const server = input.serverOccurrences.filter(
+    (row) => row.sessionExerciseId === input.sessionExerciseId,
+  );
+  const waiting = (target: EquipmentComparisonTarget) =>
+    input.serverSnapshotId !== target.snapshotId && !strictlyLaterEquipmentState(target, server);
+  const pending = input.pending && waiting(input.pending) ? input.pending : undefined;
+  const { received } = input;
+  if (!received || !waiting(received)) return pending;
+  if (pending && strictlyLaterEquipmentState(received, pending.occurrenceStates)) return pending;
+  return {
+    snapshotId: received.snapshotId,
+    occurrenceStates: received.occurrenceStates.map(({ id, revision, outcome }) => ({ id, revision, outcome })),
+  };
+}
+
 export function mergeEquipmentSelectionOccurrenceStates(
   current: SessionOccurrenceData[],
   received: EquipmentSelectionOccurrenceState[],
@@ -235,10 +283,67 @@ export function restoreAcknowledgedSet(
   return [...current, restored].sort((left, right) => left.setNo - right.setNo);
 }
 
+export type EquipmentLoadChoice = {
+  snapshotId: string;
+  meaning: WorkoutSetLoadEntryMeaning;
+};
+
+// The card and the saved set must use one interpretation, even when the
+// selection was initiated in a different tab. Never borrow a previous setup's
+// meaning for an unrecognized selection or a pending clear.
+export function resolveEquipmentLoadEntry(
+  setup: Pick<SessionEquipmentSetup, "loadEntryMeaning" | "loadEntryMeaningChoices" | "currentSnapshotId" | "options"> | undefined,
+  pending?: Pick<EquipmentSelectionOutboxEntry, "status" | "operation" | "equipmentItemId" | "attachmentItemId" | "expectedCableRevision">,
+  choice?: EquipmentLoadChoice,
+): WorkoutSetLoadEntryMeaning | null {
+  if (pending) {
+    if (pending.status !== "queued" || pending.operation !== "select") return null;
+    const matches = setup?.options.filter((option) =>
+      option.equipmentItemId === pending.equipmentItemId &&
+      option.attachmentItemId === pending.attachmentItemId &&
+      pending.expectedCableRevision === option.cableRevision);
+    return matches?.length === 1 ? matches[0].loadEntryMeaning ?? null : null;
+  }
+  if (choice && setup?.currentSnapshotId === choice.snapshotId &&
+      setup.loadEntryMeaningChoices.some((meaning) => meaning === choice.meaning)) {
+    return choice.meaning;
+  }
+  return setup?.loadEntryMeaning ?? "legacy_unknown";
+}
+
+// Equipment can advance one render ahead of the local occurrence ledger.
+// Never attach the new snapshot to an older set revision at tap time.
+export function equipmentSetChanged(
+  occurrence: Pick<SessionOccurrenceData, "id" | "sessionExerciseId" | "revision"> | null,
+  observed: ReadonlyArray<EquipmentOccurrenceRevision & { sessionExerciseId: string | null }>,
+) {
+  if (!occurrence) return false;
+  const server = observed.find((row) => row.id === occurrence.id);
+  return server != null && (server.sessionExerciseId !== occurrence.sessionExerciseId ||
+    server.revision > occurrence.revision ||
+    (server.revision === occurrence.revision && server.outcome !== "pending"));
+}
+
+export function queuedSetEquipment(entry: WorkoutSetOutboxEntry) {
+  return {
+    // A pending choice can still carry the previous snapshot ID. Only its
+    // acknowledgement binds this load to the equipment actually selected.
+    equipmentSnapshotId: entry.equipmentSelectionClientKey == null
+      ? entry.equipmentSnapshotId
+      : null,
+    loadEntryMeaning: entry.loadEntryMeaning,
+  };
+}
+
 export function mergeSessionOutboxSets(
   exercises: SessionExerciseData[],
   entries: WorkoutSetOutboxEntry[],
-  runtimeSaveStates: Record<string, RuntimeSetSaveState>
+  runtimeSaveStates: Record<string, RuntimeSetSaveState>,
+  current: {
+    equipmentSetups: Record<string, SessionEquipmentSetup>;
+    loadMeanings: Record<string, WorkoutSetLoadEntryMeaning>;
+    comparisonUnavailable: Record<string, boolean>;
+  },
 ): SessionExerciseData[] {
   const queuedByExercise = new Map<string, WorkoutSetOutboxEntry[]>();
   for (const entry of entries) {
@@ -259,6 +364,7 @@ export function mergeSessionOutboxSets(
         clientKey: entry.clientKey,
         occurrenceId: entry.occurrenceId ?? null,
         setNo: entry.setNo,
+        ...queuedSetEquipment(entry),
         weight: entry.weight,
         weightUnit: entry.weightUnit,
         reps: entry.reps,
@@ -266,6 +372,10 @@ export function mergeSessionOutboxSets(
         distanceKm: entry.distanceKm,
         durationSeconds: entry.durationSeconds,
         rpe: entry.rpe,
+        rir: entry.rir,
+        pain: entry.pain,
+        limitationCause: entry.limitationCause,
+        techniqueIssue: entry.techniqueIssue,
         note: entry.note,
         saveState,
         lastError: entry.lastError,
@@ -274,7 +384,24 @@ export function mergeSessionOutboxSets(
       else sets[index] = { ...sets[index], ...queuedSet };
     }
     sets.sort((left, right) => left.setNo - right.setNo);
-    return { ...exercise, sets };
+    const setup = current.equipmentSetups[exercise.id];
+    const meaning = current.loadMeanings[exercise.id] ?? setup?.loadEntryMeaning;
+    const comparable =
+      current.comparisonUnavailable[exercise.id] === false &&
+      setup?.decisionState === "ready" &&
+      setup.currentSelectionAvailable &&
+      setup.currentSnapshotId != null &&
+      meaning != null && meaning !== "legacy_unknown" &&
+      (meaning === setup.loadEntryMeaning || setup.loadEntryMeaningChoices.some((choice) => choice === meaning));
+    return {
+      ...exercise,
+      sets: sets.map((set) => ({
+        ...set,
+        matchesCurrentSetup: comparable &&
+          set.equipmentSnapshotId === setup.currentSnapshotId &&
+          set.loadEntryMeaning === meaning,
+      })),
+    };
   });
 }
 

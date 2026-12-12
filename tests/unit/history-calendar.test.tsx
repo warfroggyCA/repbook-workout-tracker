@@ -31,6 +31,7 @@ function calendarSession(
     durationExcluded: false,
     sets: 12,
     volume: 5000,
+    hasLoadedVolume: true,
     targetOutcomes: {
       algorithmVersion: "prescription-outcome-v2",
       below: 1,
@@ -88,7 +89,103 @@ function renderCalendar(
   );
 }
 
+describe("choosing between similar records on one day", () => {
+  const render = (...records: CalendarRecord[]) => renderToStaticMarkup(
+    <HistoryDayRecordList
+      records={records}
+      range="all"
+      view="month"
+      date={records[0].calendarDateKey}
+      unit="lb"
+    />
+  );
+
+  it("distinguishes two starts in one minute without changing the records or links", () => {
+    const later = { ...calendarSession("later", "Upper body", "2026-07-08T11:05:48.000Z"), hasLoadedVolume: false };
+    const earlier = { ...calendarSession("earlier", "Upper body", "2026-07-08T11:05:13.000Z"), hasLoadedVolume: false };
+    const html = render(later, earlier);
+    const [first, second] = html.split("</a>");
+    expect(first).toContain('href="/history/later?range=all&amp;calendarView=month&amp;calendarDate=2026-07-08"');
+    expect(first).toContain("7:05:48 AM");
+    expect(second).toContain('href="/history/earlier?');
+    expect(second).toContain("7:05:13 AM");
+    expect(html).not.toContain("lb lifted");
+    expect(html).not.toContain("GMT");
+    expect(html).not.toContain("Record 1 of");
+    expect(render(later, { ...earlier, name: "Legs" })).not.toContain("7:05:48 AM");
+  });
+
+  it("keeps a repeated local hour distinct in the recorded timezone", () => {
+    const html = render(
+      calendarSession("fall-a", "Upper body", "2026-11-01T05:30:00.000Z"),
+      calendarSession("fall-b", "Upper body", "2026-11-01T06:30:00.000Z")
+    );
+    expect(html).toContain("1:30 AM GMT-04:00");
+    expect(html).toContain("1:30 AM GMT-05:00");
+    expect(html).not.toContain("1:30:00");
+  });
+
+  it("separates date-only choices without showing a stored time or implying chronology", () => {
+    const entry = { ...calendarSession("first", "Recorded later", "2026-07-08T16:00:00.000Z"),
+      source: "history_manual", performedTimePrecision: "date_only" as const };
+    const html = render(entry, { ...entry, id: "second", startedAtISO: "2026-07-08T16:00:41.000Z" });
+    expect(html.match(/Time unknown/g)).toHaveLength(2);
+    expect(html).toContain("Record 1 of 2");
+    expect(html).toContain("Record 2 of 2");
+    expect(html).not.toMatch(/12:00|GMT|Earlier|Later time/);
+  });
+
+  it("numbers only the remaining ties, including apparently identical activities", () => {
+    const walk = activityRecord("a", "Park walk");
+    const html = render(walk, { ...walk, id: "b", distanceKm: 3.5001 },
+      { ...walk, id: "c", startedAtISO: "2026-07-08T22:15:18.000Z" });
+    expect(html).toContain("6:15:18 PM");
+    expect(html).not.toContain("6:15:00 PM");
+    expect(html).toContain("Record 1 of 3");
+    expect(html).toContain("Record 2 of 3");
+    expect(html).not.toContain("Record 3");
+    expect(html).toContain('href="/activity/b?range=all&amp;calendarView=month&amp;calendarDate=2026-07-08"');
+  });
+
+  it("uses the values actually shown, including rounded weights, hidden values and badge text", () => {
+    const a = calendarSession("a", "Strength");
+    const b = { ...a, id: "b", name: "  Strength ", volume: a.volume + 0.1 };
+    expect(render(a, b)).toContain("Record 1 of 2");
+    expect(render(a, { ...b, volume: a.volume + 1 })).not.toContain("Record 1 of");
+    expect(render(a, { ...b, painEvents: 1 })).not.toContain("Record 1 of");
+    expect(render(a, { ...b, durationMin: null })).not.toContain("Record 1 of");
+    const hidden = render({ ...a, hasLoadedVolume: false }, { ...b, hasLoadedVolume: false, volume: 23 });
+    expect(hidden).toContain("Record 2 of 2");
+    expect(hidden).not.toContain("lb lifted");
+  });
+
+  it("keeps missing or invalid time evidence visible without falling back to device time", () => {
+    const html = render(
+      { ...calendarSession("one", "Workout"), timezone: "not-a-zone" },
+      { ...calendarSession("two", "Workout"), startedAtISO: "unavailable" }
+    );
+    expect(html.match(/Time unknown/g)).toHaveLength(2);
+    expect(html).not.toContain("Invalid Date");
+    expect(html).toContain("Record 2 of 2");
+  });
+});
+
 describe("HistoryCalendar date actions", () => {
+  it("omits unavailable loaded volume without hiding a known zero", () => {
+    const render = (hasLoadedVolume: boolean) => renderToStaticMarkup(
+      <HistoryDayRecordList
+        records={[{ ...calendarSession("one", "Workout"), volume: 0, hasLoadedVolume }]}
+        range="all"
+        view="month"
+        date="2026-07-08"
+        unit="lb"
+      />,
+    );
+    expect(render(false)).not.toContain("0 lb");
+    expect(render(false)).toContain("12 sets");
+    expect(render(true)).toContain("0 lb lifted");
+  });
+
   it.each([
     ["month", "2026-07-08", "2026-06-28", "2026-07-04"],
     ["week", "2026-07-08", "2026-07-05", "2026-07-11"],
@@ -99,7 +196,9 @@ describe("HistoryCalendar date actions", () => {
     const dates = [...html.matchAll(/(?:data-calendar-date|dateTime)="([0-9-]+)"/g)].map((match) => match[1]);
     expect(dates[0]).toBe(sunday);
     expect(dates[6]).toBe(saturday);
-    const headings = [...html.matchAll(/>(Sun|Mon|Tue|Wed|Thu|Fri|Sat)<\/div>/g)].map((match) => match[1]);
+    // At larger text sizes the third letter can be screen-reader only.
+    const text = html.replace(/<\/?span\b[^>]*>/g, "");
+    const headings = [...text.matchAll(/>(Sun|Mon|Tue|Wed|Thu|Fri|Sat)<\/div>/g)].map((match) => match[1]);
     expect(headings).toEqual(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]);
   });
 

@@ -77,8 +77,9 @@ describe("workout exit readiness", () => {
     );
     expect(discardSource).toContain("This ends the workout.");
     expect(discardSource).toContain(
-      "Any sets or changes for this workout still waiting to save will be permanently deleted.",
+      "Any unsaved sets or workout changes identified for this workout will be permanently deleted from this device.",
     );
+    expect(discardSource).toContain("The copy stays on this device.");
     expect(discardSource).toContain("showCloseButton={!pending}");
   });
 
@@ -245,8 +246,10 @@ describe("occurrence discard continuity", () => {
       "src/components/session/session-runner.tsx",
       "utf8",
     );
-    expect(source).toContain('type: "discarded"');
-    expect(source).not.toContain("window.location.reload");
+    expect(source).toContain('recoverDeviceSave({ kind: "set", entry }, "discard")');
+    const recovery = readFileSync("src/lib/device-save-recovery.ts", "utf8");
+    expect(recovery).toContain("publishWorkoutSetOutboxEvent");
+    expect(source + recovery).not.toContain("window.location.reload");
   });
 });
 
@@ -330,8 +333,9 @@ describe("atomic finish handoff", () => {
       "withDocumentActionDeadline(\n            completeSession(completionInput)",
     );
     expect(source).toContain("readFinishRecovery(");
-    expect(source).toContain("workout-tracker:finish-recovery:v2:");
-    expect(source).toContain("workout-tracker:finish-recovery:v1:");
+    const recovery = readFileSync("src/lib/workout-finish-recovery.ts", "utf8");
+    expect(recovery).toContain("workout-tracker:finish-recovery:v2:");
+    expect(recovery).toContain("workout-tracker:finish-recovery:v1:");
     expect(source).toContain("readLegacyFinishRecovery(");
     expect(source).toContain("!finishRecoveryHydrated ||");
     expect(source).toContain(

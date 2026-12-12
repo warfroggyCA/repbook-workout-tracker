@@ -37,17 +37,18 @@ function entry(status: OccurrenceMutationOutboxEntry["status"]) {
 }
 
 describe("occurrence mutation queue presentation", () => {
+  const ownerId = entry("queued").ownerId;
   it("stays hidden when there is nothing that could block finish", () => {
     expect(
       renderToStaticMarkup(
-        <Tray entries={[]} storageError={null} onWake={() => undefined} />,
+        <Tray ownerId={ownerId} entries={[]} storageError={null} onWake={() => undefined} />,
       ),
     ).toBe("");
   });
 
   it("shows retained and attention states with an explicit queue control", () => {
     const saving = renderToStaticMarkup(
-      <Tray entries={[entry("queued")]} storageError={null} onWake={() => undefined} />,
+      <Tray ownerId={ownerId} entries={[entry("queued")]} storageError={null} onWake={() => undefined} />,
     );
     expect(saving).toContain("Open unsaved workout changes");
     expect(saving).toContain("1 change on this device");
@@ -60,7 +61,7 @@ describe("occurrence mutation queue presentation", () => {
     );
 
     const attention = renderToStaticMarkup(
-      <Tray entries={[entry("needs_attention")]} storageError={null} onWake={() => undefined} />,
+      <Tray ownerId={ownerId} entries={[entry("needs_attention")]} storageError={null} onWake={() => undefined} />,
     );
     expect(attention).toContain("Workout changes need attention");
   });

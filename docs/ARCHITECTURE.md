@@ -21,6 +21,30 @@ These concepts must never be collapsed:
 - Coach or Review proposals and decisions
 - independent activity context
 
+After taking the owner's history revision lock, a progression job locks the
+source Program for that owner before checking input freshness. This covers
+expired, re-evaluated and new recommendations. It matches publication's lock
+order before the evidence trigger updates the account. The pending
+recommendation trigger still checks the current slot and rejects stale mappings.
+
+First-time setup merges each step into the current profile in one guarded
+write. Completed setup rejects older onboarding forms. Settings review remains
+a separate, versioned path. Activation verifies a digest of the owner and the
+displayed routine draft before safety capture, then compares the draft again
+when publishing. Each load keeps its reviewed unit across profile changes.
+
+Today shows the planned working-set total only when all prescriptions have
+valid counts. Live measurement fields retain the typed text separately from
+the number used for guidance. A partial or malformed value blocks logging.
+New manual activity times and retrospective workouts share the same local
+time resolver. A repeated hour requires a choice. A skipped hour is invalid.
+An unchanged date and minute retain the original instant and time zone.
+
+The workout runner applies acknowledged equipment changes immediately.
+It combines background refreshes and postpones them while the training note
+editor is open or the browser is offline. Start and Resume sit in the Today
+card so that a fixed action cannot cover the prescription or preview.
+
 ## Program editing and future publication
 
 The editor prepares an editable current-schema draft from the immutable active
@@ -155,6 +179,24 @@ on discard, parse failure, or successful publication. The normalized package,
 mapping decisions, parser version, AI-event references, and active Program
 version are bound by a canonical stage digest.
 
+Parsing and exercise matching use local rules by default. The browser
+allocates separate retry identities for a manual parse and an explicitly
+requested AI parse of the same paste. Editing the text invalidates pending
+responses. An older response cannot replace a newer review.
+
+If the publication reply is lost, the client checks for a receipt without
+republishing. It verifies the owner's confirmed paste, canonical reviewed
+choices and the resulting Program version's link back to that import. A missing
+receipt leaves the outcome uncertain. Retrying publication with the same
+review requires a separate owner action.
+
+In the editor, the replacement outline is tied to its base document and
+selected day. A changed draft blocks applying an older proposal. Checking
+a Program compares the in-memory draft as well as the saved revision, so
+edits made during the autosave delay also invalidate late replies. A
+publication receipt must include a positive version number and valid ID.
+An unconfirmed reply preserves the review for a same-request retry.
+
 Confirmation sends `program-input-review/1`. It must identify the exact staged
 digest and the active Program version seen when parsing began. The server
 revalidates owner scope, catalog identity, current equipment availability,
@@ -219,12 +261,22 @@ manual reschedule, or rolling-tail shift; same-day resistance compression is
 rejected.
 
 A schedule version can be replaced only before any occurrence has been started,
-completed, skipped, abandoned, manually rescheduled, or shifted. Publication
-then fails atomically and leaves the existing schedule graph untouched. This
-deliberately small Phase 1 rule prevents schedule edits from recreating
-attendance or silently discarding an overdue event; a later cutover design must
-preserve those same facts before post-use replacement can be enabled.
-Publication locks the schedule root and every current occurrence before this
+completed, skipped, abandoned, manually rescheduled, or shifted. A replacement
+of a used schedule fails atomically. A missing day or a mismatch with the
+expected schedule length or document hash also blocks publication.
+
+After every occurrence is completed, skipped or abandoned, Today offers an
+explicit next-cycle review. Confirming adds a child version to the same
+schedule with new occurrence identities. All prior outcomes and workout
+snapshots stay intact. The new cycle starts no earlier than today in the
+owner's timezone and after both the original and adjusted dates of the last
+cycle. An unused replacement or manual move cannot overlap prior attendance.
+A retry with the same request and reviewed details returns the original
+receipt. A changed request with that key fails.
+
+Next-cycle publication compares the reviewed owner revision and timezone,
+locks the owner profile before the active Program, and advances the same
+revision used by switching and Start only on success. Publication locks the schedule root and every current occurrence before this
 check. Event adjustment, non-resistance completion, and scheduled workout Start
 use the same schedule-root-first order. Workout Start first claims the shared
 owner-profile compare-and-swap revision used by Program switching, then takes
@@ -267,9 +319,13 @@ active Program, or keep that Program saved and activate a new named Program.
 The owner-facing schedule editor is deliberately narrower than the document
 contract: it authors one fixed seven-day or rolling phase with resistance,
 cardio, recovery, and rest events. Multi-phase or otherwise advanced documents
-remain executable and are shown without being flattened. Once any event is
-used or adjusted, the editor becomes read-only and Today owns the explicit
-complete, skip, reschedule, and rolling-shift actions. Today passes the exact
+can repeat with a new start date. The editor shifts all absolute phase dates
+and the target end together. It preserves relative boundaries, phase and
+event identities, notes and cardio targets. Shortening a simple rotation
+keeps hidden days in the draft and lists them for explicit confirmation
+before omission. Once any event is used or adjusted, the current version is
+read-only and Today owns complete, skip, reschedule, and rolling-shift
+actions. Today passes the exact
 scheduled occurrence identity into Start, so routine-only Start remains the
 legacy fallback only when no schedule exists; alternate routines stay
 preview-only until the scheduled event is explicitly changed. Snapshot schema
@@ -313,6 +369,22 @@ records are not rewritten.
 
 ## Active-workout orientation
 
+Without a schedule, Today rotates from the most recent completed workout
+matching a current day in the active Program. It reads the last completion
+per day and the most recent training date in one statement, with a stable
+identity tie-breaker. Quick logs count toward the training gap. They cannot
+displace a Program day, regardless of how many have been logged.
+
+Recovery controls identify each failed save by its existing local command key.
+They use a typed action to select the correct entry, heading or missing field.
+Only a current, unresolved set may receive editing focus from a fragment.
+Offline guidance and retries preserve the existing device queue.
+
+Automatic workout navigation keeps only the latest pending fragment during
+rapid set changes. Entry, saving, focus and scrolling proceed independently
+of browser history limits. Explicit links and recovery choices take priority.
+The URL cannot acknowledge a save or change which set was performed.
+
 Today keeps choosing a Program day separate from starting a workout. The
 expected next day retains the direct **Train as planned** action. Choosing a
 different current Program day opens a URL-backed preview of its planned
@@ -322,12 +394,20 @@ workout** action enters the authenticated, owner-scoped session lifecycle.
 Neither path rewrites the Program, and the existing one-active-workout and
 replay-safe start protections remain authoritative.
 
+The signed-in layout includes the normalized profile text size in the first
+HTML. The browser uses that size until the live Settings control takes over.
+A cached size from another profile cannot move Resume between press and release.
+
 While a workout is in progress, the Today resume card reads this device's
 recorded-work queues for that session before making any save claim: logged
 sets and workout changes (occurrence skips, restores, and completions).
 Equipment choices, contextual notes, and Live Coach messages are not recorded
-work and are not read. Only when both queues are readable and hold nothing for
-the session does the card say no sets or workout changes are waiting and show
+work and are not read. A separate check looks for current or older finish
+details for the exact owner and workout. Any copy, even an unreadable one,
+leads back to review. Today never shows its contents. Discard checks both
+finish copies again under the workout locks and leaves those copies in place.
+Only when both queues are readable, neither holds anything for the session,
+and no finish copy remains does the card say nothing is waiting and show
 **Up next** from the saved occurrence ledger (using the current session exercise
 name and withholding the original targets after substitution), through the same
 `nextActionableOccurrence` rule the session uses. Saving or failed copies are
@@ -362,6 +442,16 @@ The frozen occurrence order controls which action must be resolved next. A
 blocked working set names that preparation and can reveal and focus it. These views are derived from
 the immutable occurrence ledger; they never create a late warm-up or bypass the
 authored order.
+
+**Short on time?** previews the open workout in memory. One optional read
+matches reviewed intent to the exact owner, Program version, day and planned
+slots at Start. It checks restrictions and equipment against the same session.
+A failed or stale read leaves the logger available without the preview.
+Without reviewed priorities, only the remaining order and estimated timing
+are available. The estimate counts preparation, prescribed rest and current
+rest. It preserves minimums and complete rounds. Unresolved saves or limitations
+block a shorter option. Changes to the presented evidence invalidate the preview.
+It has no apply action, device writes, proposal, provider call or Program effect.
 
 Rest alerts remain device-local. The ready state is compact and visually
 distinct, while sound and vibration reporting is limited to whether an alert
@@ -423,8 +513,18 @@ visible in Insights as **Lower result observed**, with its exact exercise
 evidence and limitations, but does not create an action banner or a link to the
 Review queue. That comparison alone establishes no Program target change;
 actual recommendations and their owner decisions remain separate.
-This hierarchy changes no report calculation, source record, or recommendation
-state.
+Calendar reads follow the visible Sunday-to-Saturday grid and skip the training
+report. Coach and Insights request aggregate results without exercise rows.
+Exercises filters the owner's records before paging through 24 matching sets
+at a time. A saved set ID locates the page boundary within those filters. Local
+date, start time, workout ID, set number and set ID provide a stable order.
+A missing boundary offers a return to the newest page. Filter changes reset
+the page. Source workout links retain the page on return. Page boundaries
+never change the population used to calculate progress. Recorded loads retain
+their units. Comparisons normalize scores separately and omit incompatible
+measurements. The source workout links retain the filters and an allowlisted
+row anchor. If a correction moves a row out of the list, History offers a way
+to see all dates and exercises.
 
 Completed-workout History derives one four-question summary from retained facts:
 what happened, what changed against compatible frozen targets, what was notable,
@@ -526,11 +626,100 @@ Coach, schema or recovery boundary changes.
 
 ## Recovery and portability
 
+When device storage is inaccessible, the workout queues report that state
+and keep a stable subscription snapshot. Discarding an unreadable occurrence
+copy checks the reviewed bytes again under the write lock. A changed copy
+requires fresh review. Snapshot previews compare complete primary keys and
+reject duplicate or missing identities before reporting change counts.
+
 JSON export and encrypted snapshots cover the complete owned-data manifest.
 Restore validates schema and ownership, preserves immutable facts, and
 reconciles derived state. Applied migrations are immutable; corrections use a
 new additive migration and must prove repeatability, partial-failure safety,
 and representative existing-data behavior.
+
+A multi-query download uses one read-only, repeatable-read transaction.
+This includes set details and corrections, pain and fatigue, the report and
+its companion data, and Program version evidence. A retry starts a fresh read
+with the original request cutoff. Export receipts and operation leases use
+the outer connection. The single-capture backup and the separate freshness
+check on a reviewed analysis package have their own contracts.
+
+Recovery screens never render stored provider errors. Creation, verification,
+retention, readback and restore use bounded failure messages. If a reply is
+lost, check the saved state before retrying. Only a row still being created
+can be marked failed by the creation request.
+
+### Archive deletion
+
+Migration 0088 adds a guard to the preview that the existing delete routine
+checks under lock. A match inside Coach or recommendation text is insufficient.
+The guard requires a corresponding typed reference, valid owner and consistent
+scope. Extra matches block the whole deletion. The selection digest covers
+Archive members and the related identities enumerated by that guard. It does
+not hash every field or replace the older dependency checks. Earlier grants
+require a new preview and identity check.
+
+The application verifies the requested operation ID and the scope digest
+before offering a preview, authorizing a grant or invoking deletion. This
+also blocks a previously issued grant on an older database. The final
+database check under lock remains authoritative.
+
+A provider callback can approve only the requested Archive operation.
+Its sign-in time must match the authenticated grant when the page renders
+and when the owner confirms. The form also carries a fingerprint of the
+grant and the full displayed preview. Replacing the cookie in another tab,
+changing the selection or losing the fingerprint requires a new review.
+Check that fingerprint before creating the safety copy, which changes the
+number of retained copies. The database still checks deletion membership
+against the grant after the copy is created.
+
+Permanent deletion requires a new safety copy on every attempt. Before
+upload, the server runs the same owner and record validation used by restore
+on the exact serialized snapshot. A single additional query checks every
+workout instant, timezone and recorded date against PostgreSQL's current
+rules. Existing rows can outlive a timezone change even if a restore insert
+would fail. Preview and restore also check both copies. Disagreement keeps
+the original dates intact for investigation. Verification reads the saved bytes back
+and checks their integrity. If either step fails, leave the records and
+the grant in place. Prior copies cannot authorize a retry. Manual snapshots
+remain available when a record needs investigation. The database cannot
+validate encrypted storage, so an application rollback must preserve this
+guard or suspend permanent deletion.
+
+A history-only restore preserves Archive membership. If an item would
+enter, leave or move between Archive actions, the preview explains that
+only a full restore can make that change. The server rejects the history
+request before creating a safety copy. Full restore requires its own preview
+and confirmation. Recovered archived items remain in Archive until the
+owner explicitly restores them there.
+
+A deleted workout can leave immutable Finish and timing receipts. Retained
+receipts remain in the account and in encrypted snapshots. They never create
+workouts or count as current Finish evidence. Recovery verifies the owner,
+deleted Archive action, matching deletion receipt and membership counts.
+The number of missing timing versions cannot exceed the deletion count.
+An older Archive action can predate the scope digest.
+
+A restore can also remove the current workout while retaining its receipts
+and timing versions. In that case the restore statement writes a companion
+audit with hashes of the retained commands and version presence. The
+companion must match the restore time, owner, source, safety copy and scope.
+A failure rolls back both writes. A later restore cannot reopen an already
+finished workout or reintroduce an absent workout without its retained
+corrections. In-place timing rollbacks still append a transition. A generic
+older restore log alone cannot explain missing workouts. Keep unexplained
+evidence for investigation. A fallback release must support these checks
+or keep restore and permanent deletion unavailable.
+
+A separately archived contextual note or an external-analysis receipt that
+still needs a selected source prevents deletion. Restore remains available.
+The delete routine locks the verified safety copy associated with this owner,
+operation and purpose until it finishes. A slow or missing response offers
+a read-only status check. The check reloads the Archive page without replaying
+the deletion. Only the signed-in owner's operation with a deleted status,
+a valid deletion time and no restoration time can confirm the result. An
+unavailable preview alone cannot confirm deletion. Recovery lists saved copies.
 
 ## Public/private operations boundary
 
@@ -609,6 +798,12 @@ lifecycle and retry driver. The five existing versioned storage adapters remain
 in place so an update neither migrates nor rewrites pending payloads, timestamps,
 client keys, equipment dependencies, note hashes, rest receipts, or quarantined
 copies. Recovery/export/sign-out continue to inspect those same durable stores.
+
+The initial automatic check runs after the signed-in layout registers its
+session. A transport checks the same sign-in, connectivity and document
+version again after each lock wait and immediately before sending. A sign-out
+stops waiting sends. An exact acknowledgement for work already sent can
+still reconcile the matching device copy.
 
 Every transport reselects the next eligible command after acquiring the same
 owner-scoped Web Lock. Ordering uses retained creation time, then stable client
@@ -803,11 +998,18 @@ older build, the durable workout-set, equipment-selection, occurrence, and
 contextual-note queues retain their exact device copies, stop futile automatic
 retries in that document, and show one in-flow reload action. Reloading clears
 only the obsolete application document; local-storage identities and payloads
-remain intact and retry against the current build. An action mismatch is not
-reported as ordinary offline connectivity, and recovery UI must not cover the
-active workout controls.
+remain intact and retry against the current build. An obsolete action
+reference does not spend a connection retry, even if only one attempt
+remains. Timeouts and real connection failures keep their existing limits.
+Recovery UI must not cover the active workout controls.
 
 ## T06 preview, Start, and prescribed-meaning contract
+
+Before creating a workout, Start, standalone Quick log and acceptance of a
+reviewed workout suggestion compare the application and database calendar
+dates for the same instant and IANA timezone inside the write statement.
+Disagreement prevents creation. A retry can still recover a committed request.
+This check never reinterprets an older session or changes its timezone.
 
 Preview is a URL-backed read-only projection. Rendering, reloading, leaving,
 returning, or opening an invalid preview creates no workout. Each rendered
@@ -1248,6 +1450,12 @@ package and response digests, source bindings, and proposal-to-recommendation
 identities; the raw response, unknowns, unselected content, provider metadata,
 and model context are not retained.
 
+The Coach list and pending Review proposals check external evidence in
+owner-scoped batches of up to 20 receipts. A shared database read never
+grants another receipt authority. Each receipt must pass its own identity,
+revision, content and mutation checks. The final evidence revision check
+guards against changes during the read. Decisions still revalidate at write time.
+
 External observations remain visibly labelled external material. External
 proposals use the existing Review, durable defer, reject, owner-decision, and
 adaptation lifecycles, but their only accepted effect is an owner-approved
@@ -1365,20 +1573,125 @@ most 24 non-null recorded-rest samples from the newest eight compatible
 workouts for the pure usual-rest threshold; unsafe rows never enter that sample.
 
 When comparability is unavailable, the same owner-scoped query can also return
-the latest recorded working set for that exact exercise. The active editor
+the latest recorded working set for that exact exercise. Both paths omit
+archived sets and sets excluded from analytics. The source workout must have
+started earlier and finished between its own start and the current start.
+Hiding an intervening set never promotes an older workout to the most recent
+one for the strict override check. The active editor
 shows its original load, unit, repetitions, date, and History link separately
 from comparable evidence. This reference never supplies an automatic starting
 load, progression evidence, or rest statistics. It makes a retained legacy or
 incompatible record visible without inventing its missing measurement meaning.
 
+Current set and Full workout share one editable row. Plan shows the frozen
+prescription. Last comparable shows the original units and measurement for
+that position in the selected workout. This set holds editable values in
+the current entry unit. The disclosure keeps the source date and History
+link, any retained setup labels, corrections and limits with the comparison.
+A historical setup label is descriptive only. It cannot prove a match.
+The active page passes the exercise ID and the selected snapshot ID,
+including an explicit absence, to the owner-scoped query. If either changed
+between the session read and the comparison, the result contains no prior
+evidence. History can request a comparison without this active-page check.
 
-The performed-load draft uses one explicit precedence chain: the latest saved
-set in this workout, then the Program target, then the exact previous
-comparable set, otherwise blank. The card labels that source. A delayed
-comparable read may hydrate only an untouched load field; editing repetitions,
-effort, or a note does not block hydration across a server refresh, while any
-deliberate load edit does. Cached drafts retain that distinction instead of
-treating every unsaved field as a load decision.
+The editor and the active view model both use `resolvePreviousSetComparison`.
+A missing position stays unavailable. If that exercise has two results for
+the same position, only a unique match to the current prescription can
+disambiguate them. A result for another position is never a substitute.
+Availability for display alone does not authorize a starting weight.
+
+An untouched working set can start with the weight logged for the same set
+in the latest workout for that exercise. This takes precedence over earlier
+sets in the current workout and over a numeric Program target only when the
+owner-scoped comparison also verifies the same Program, day, slot, set
+position, prescription and known equipment configuration. It checks the
+snapshots taken at workout Start. An intervening incompatible workout,
+substitution, ambiguous match or pain or limitation on the source set prevents
+this override. A new Program version may qualify if the prescription and
+lineage still match. The Program target stays visible and unchanged.
+
+Otherwise the editor checks the previous set in this workout, the Program
+target and the previous comparable set, in that order. A prior workout
+must explicitly report no known pain or limitation on the source set before
+it can supply a weight, even when no target exists. An automatic load from
+this workout requires a compatible setup. An extra set's copy of the last
+performed load cannot bypass that check. Each amount travels with its own
+unit. Without a source, the field stays blank.
+
+Today and the active workout count appended sets separately from planned
+sets. Today labels a workout-only addition without displaying a copied
+load as a target. The editor may still start from the preceding result
+when the setup matches. This does not change the Program or the stored
+occurrence.
+
+The editor identifies the starting load's source. A change of equipment
+rechecks an automatic load even when another field has been edited.
+Typing, clearing or stepping the weight protects it from a delayed comparison.
+Editing reps, effort or a note leaves an automatic weight eligible to update.
+An exercise with no previous reps in this workout and no rep target starts
+with an empty reps field. Program cues remain separate from performed notes.
+
+The active editor keeps unsaved fields in memory for this tab, scoped by
+owner, workout, session exercise, occurrence and measurement meaning.
+Within the same exercise, metric and unit, a change in how equipment measures
+weight preserves reps, effort, notes and limitations. An explicit weight stays
+with its original meaning. A different meaning requires a fresh entry before
+saving and keeps the earlier value visible for reference. An automatic weight
+can be replaced by a comparable value for the new setup.
+Skipping a planned set leaves its fields available on an eligible undo.
+The next planned set and extra sets keep their own drafts. An acknowledgement
+can clear only the submitted draft version. A page reload clears unsubmitted
+edits. Submitted commands still use the existing durable outbox and recovery
+rules.
+
+An equipment acknowledgement binds dependent queued sets to the original
+choice. After a lost reply, the receipt can describe a different choice from
+the one now in use. The current snapshot and current occurrence revisions
+travel together for comparison. The original choice never inherits a later
+choice's revisions. The editor uses one load meaning for display and saving.
+While a selection saves, its known weight meaning stays visible. The previous
+machine's stepping controls and loading instructions are withheld. If the
+meaning is unknown during reconciliation, weight is read-only and independent
+fields stay editable. An expanded exercise keeps its equipment chooser available
+after confirmation when several setups or stack measurements are possible.
+A confirmed independent cable machine has separate comparison results for
+each stack and for both stacks combined. A second batch reads combined
+evidence only for eligible exercises. Changing the weight entry switches both
+the comparison and the automatic starting value. The two readings are never
+converted into one another. A typed value still belongs to its original mode.
+
+A confirmed cable choice refers to the reviewed setup. Changing the pin
+list, displayed unit, stack arrangement or ratio can leave the item ID
+unchanged. New device choices include a fingerprint of the displayed
+geometry. The selection service checks this before writing a new choice.
+The set writer compares the retained geometry with current settings in the
+save statement. A changed selection needs review even with a single option.
+An exact committed command can still replay. An unconfirmed earlier device
+choice without this evidence stays available for review with dependent sets.
+Earlier saved sets keep their original equipment snapshots.
+
+Cable step controls use recorded pin positions only when the confirmed machine
+and entry have the same unit. Per-stack steps use the intersection of stacks.
+Combined steps use reachable totals. The hint next to the entry follows the
+editable value, including manual loads between recorded positions. The
+equipment panel describes the Program target. A missing setting, a different
+unit or an incomplete search leaves manual logging available. Combined
+searches stop beyond 20,000 distinct totals or 100,000 attempted additions.
+An unfinished search cannot establish a nearest load or a historical pin
+position. The saved total stays available.
+
+Browsing a different option does not change instructions. For a combined
+target the loading guide prefers equal displayed weights when every stack
+has the corresponding position. A suggested combination is never recorded
+as the individual settings used. An unknown pulley ratio stays unknown.
+A tab missing the confirmed setup reads updated equipment guidance without
+navigating. A failed read keeps the workout open and offers a retry. A changed
+setup must be verified before a set can use it.
+
+When an interrupted skip is replayed or an earlier set blocks logging, the
+server returns the updated workout in the action response. A failed order
+check keeps the queued set and can retry on reconnection. Only a confirmed
+outcome releases the earlier set requirement.
 
 The mobile active-exercise card keeps the current set, previous comparable
 evidence, required inputs, save/retry state, and next action primary. After an
@@ -1407,8 +1720,7 @@ ordinary logging, while pending or failed equipment work remains visible until
 resolved. Group work uses a compact mobile summary with the
 immutable member order, preparation details, and the next member's read-only
 starting-load preview in its native disclosure. The preview uses the same
-earlier-workout-set, Program-target, then compatible-history precedence as the
-editable set. It explicitly says when no weight entry applies or when no
+starting-load rules as the editable set. It explicitly says when no weight entry applies or when no
 starting load is available, and never makes a future set editable.
 Notes, coaching, form, and replacement controls live in `More for this
 exercise`. Pending or failed writes and skipped recovery remain exposed, and
@@ -1494,11 +1806,15 @@ readable device copies that match both the authenticated owner and the exact
 session. Quarantined, unreadable, foreign-session, and foreign-owner copies stay
 in their separate review trays. Both device queues are locked and re-read at
 confirmation, so copies added while the dialog was open cannot be orphaned.
-Exact-copy removal rolls back byte-for-byte if local storage or server
-abandonment fails, so the UI never reports a discard that was only partially
-applied. The server also distinguishes an idempotent
-already-abandoned retry from a workout completed elsewhere; the latter rejects
-abandonment and restores the device copies. None of these presentation and
+Discard prepares the scoped changes in memory. Original device copies remain
+in storage until the server confirms abandonment. A rejection, lost response
+or timeout leaves them in place. A timed-out document requires a reload.
+The server distinguishes an idempotent already-abandoned retry from a workout
+completed elsewhere. The latter rejects abandonment and leaves copies intact.
+After confirmation, cleanup checks the original bytes again and will not
+overwrite concurrent changes. A write failure attempts to restore only
+unchanged writes from this operation. When cleanup cannot be confirmed, the
+workout is still closed and the app asks the owner to review device copies. None of these presentation and
 recovery rules change Program intent, stored workout ordering, completed
 History, schema, or migration boundaries.
 
@@ -1815,6 +2131,22 @@ owner to choose one cause, and the same retained finish command replays by exact
 payload identity. Planned-duration and finalized completion meaning are
 immutable outside the authorized snapshot-restore path.
 
+A finish retry keeps its original note, fatigue, reason and duration choice,
+including when the device has since crossed the three-hour timing threshold.
+The owner must choose Save again. An uncertain response keeps the exact
+request locked. An explicit timing rejection unlocks review and keeps a
+device-only flag beside the original fields so the review survives a reload.
+The flag is never sent to the writer. New and recovered notes longer than
+2,000 characters can be shortened without losing text to silent truncation.
+
+Completed History checks the current owner's single original completion
+receipt for that workout. The device hashes the same version-one canonical
+command bytes as the writer. Only a valid matching receipt can automatically
+clear the unchanged retry copy. A conflicting, missing or duplicate receipt
+leaves the device copy for review. Explicit removal compares the original
+bytes again under the workout lock. No History visit submits a Finish, edits
+a saved note or changes active time. No new database fields are required.
+
 Migration `0084_restore_finish_command_receipts` extends the existing guarded
 snapshot-restore wrapper so a schema-35 full or history restore also preserves
 the one owner-scoped `session.complete` receipt that proves the exact active
@@ -1850,6 +2182,65 @@ selecting one copies only its generic activity type and title, never prior
 duration, distance, intensity, or other measurements. A named Power Walk
 therefore remains a `walk` activity with a reusable title, not a separate
 stored activity type.
+
+Manual activity creation and its audit use one writable statement. The owner
+and the client save ID identify a retry. Its audit binds the normalized command
+to the resulting activity revision. A duplicate fingerprint alone cannot prove
+that a save succeeded. Archived records still reserve their fingerprints.
+An edit reads its fields and revision together. The revision covers the row
+including microsecond timestamps, independent of the connection timezone.
+The write locks and compares that revision before changing the activity,
+retaining the preceding values and the audit in the same statement. An
+unchanged save adds no version. An editor without a reviewed revision must
+reopen the activity.
+
+A stale form can compare the saved values with its draft. The owner reviews
+any choices in the form before another save. Measurements travel with their
+units, and a start time travels with its zone. While the form stays open,
+a retry after a missed response uses the same request and save ID. No notes
+are copied to browser storage. A receipt whose activity changed or disappeared
+cannot report the older result as current or recreate the activity.
+
+Bulk manual activity archive uses the same scope in History, preflight and
+the locked write. An owner-bound digest covers the sorted active manual IDs,
+their full revisions and short-lived PostgreSQL row versions. Equal counts
+cannot stand in for equal membership. The archive locks activities by ID,
+checks for evidence changes during the statement and records the operation,
+members and audit together. Each date uses the activity’s own timezone. A
+missing zone makes the date range unavailable.
+
+Generated sample workouts carry an explicit source and a key bound to their
+own workout ID, with no import batch. A title is never authority to archive.
+Older entries without verified provenance remain available for individual
+review. The builder uses the owner's local calendar and omits workouts that
+would finish in the future. Generation, child records and audit use one
+transaction. The sample preview includes linked records and ephemeral row
+versions. Archive checks the exact scope after acquiring the owner history
+lock and verifies the affected records before commit. PostgreSQL row versions
+serve only a short-lived confirmation and never become historical evidence.
+Both bulk actions require a verified safety snapshot.
+
+Hevy import rows request an archive preview when the owner opens the dialog.
+Before backup and again under the history lock, archive checks the counts and
+a temporary digest of the owner, batch, import event and sorted active workout
+IDs with their PostgreSQL row versions. A changed membership blocks the
+archive even at identical counts. The digest is never stored as evidence.
+Linked records are still checked by count.
+
+The transaction helper in `src/db/transaction.ts` runs grouped independent
+reads in sequence on a transaction client and concurrently on the normal
+HTTP or pooled database. Workout, set, import batch and sample archives acquire the
+owner history lock before reading the affected rows in a fresh statement.
+Session-backed notes queue behind that lock. A new note requires an active
+parent and any linked set to remain available. An existing delivery key can
+still acknowledge an earlier save after archive. Rejected device work remains
+available for review.
+
+Active samples can contribute to combined report totals. Reports mark verified
+examples and uncertainty about older records, including linked observations,
+and warn against interpreting combined results as personal evidence. Coach
+receives the same distinction. No sample identifier grants permission to edit
+a Program.
 
 Retrospective performed-set duration remains a different fact from workout
 active duration. The retrospective UI directs a standalone timed activity to
@@ -1960,6 +2351,42 @@ schema, migration, writer, runtime log,
 owner-data path, snapshot shape, or recovery-manifest version.
 
 
+## Reviewed weight changes
+
+A return from History to a specific Coach decision opens the matching
+disclosure and places keyboard focus on the decision. If the requested
+decision is no longer listed, the return announces that instead. The link
+does not change a decision or the Program.
+
+The Coach decision history reads a comparison for up to eight reviewed weight
+changes. It matches the owner, publication, decision, applied payload, exercise,
+day and slot in the two Program versions. Each side takes the closest four
+eligible completed workouts before measuring outcomes. This keeps sets below
+target in the sample. Only known, comparable total-load barbell work qualifies.
+Missing, excluded or skipped results never count as successful sets.
+The training report's coverage rule applies to both sides independently.
+This read adds no records and makes no causal or training recommendation.
+The separate exact-weight follow-up keeps its own effort and pain evidence.
+An exercise-level report cannot establish which weight caused pain.
+
+## Unfinished saves in Recovery
+
+Recovery reads the existing device queues for the signed-in owner. It never
+moves entries into a combined store. A local retry leaves the original command
+identity intact. A copy leaving the list does not prove the server saved it.
+Before retry or discard, re-read the full reviewed copy under the delivery
+and storage locks. A change, duplicate or owner mismatch prevents the action.
+Equipment acknowledgements can update dependent copies only for the same
+owner, workout and exercise. Ambiguous notes and Coach messages stay on the
+device without preventing an independent workout save.
+
+A planned-set note can refer to its occurrence before a result exists. A rest
+note requires the exact completed set. A queued note also carries its original
+owner to the save action, which rejects a different signed-in account.
+Unfinished exercise additions keep their own review if the library cannot load.
+Other drafts stay on their original screens. These safeguards do not change
+storage formats, add migrations or send anything to a provider on inspection.
+
 ## Workout decision and rest recovery
 
 Recommendation approval validates the proposed Program before making its
@@ -2047,6 +2474,13 @@ Unknown versions, changed evidence, or an earlier calendar window make a review
 historical context, available behind a disclosure. Its original text is retained.
 The evidence revision covers analytical records, not every supplemental note;
 it does not prove that all optional qualitative context is unchanged.
+
+Save and cleanup keep the original question for Q&A and the validated
+revision, algorithm versions, generation time and local window. A saved answer
+without a usable question stays readable as historical context. Archive and
+Undo preserve available evidence. Older snapshot projections can omit those
+fields, so restored summaries may remain historical until updated. No missing
+field is supplied from today's calculations.
 
 Provider input reuses the authoritative readable coaching brief and its gated
 metrics instead of duplicating raw set and occurrence projections. The brief

@@ -262,7 +262,7 @@ export const coachingInsights = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     kind: text("kind").notNull(), // "manual_review" | "qa" | "live_user" | "live_assistant"
     contentMd: text("content_md").notNull(),
-    dataDigest: jsonb("data_digest").notNull(), // exactly what the model saw
+    dataDigest: jsonb("data_digest").notNull(), // Kind-specific metadata, including minimized Coach evidence or an analysis receipt.
     model: text("model"),
 
     // Live Coach is text-first, but these nullable transport fields also fit

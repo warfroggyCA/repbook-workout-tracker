@@ -27,12 +27,12 @@ export function HistoryRangeNav({
       {options.map((option) => (
         <Link
           key={option.key}
-          href={buildHistoryHref({ ...context, range: option.key })}
+          href={buildHistoryHref({ ...context, range: option.key, evidencePage: null })}
           scroll={false}
           prefetch={false}
           aria-current={currentRange === option.key ? "page" : undefined}
           className={cn(
-            "flex min-h-10 items-center justify-center rounded-lg px-2 py-2 text-center text-xs font-medium leading-tight transition-shadow sm:px-3",
+            "flex min-h-11 min-w-0 items-center justify-center rounded-lg px-1 py-2 text-center text-xs font-medium leading-tight transition-shadow sm:px-2",
             currentRange === option.key
               ? "bg-primary text-primary-foreground shadow-sm"
               : "text-muted-foreground hover:bg-muted hover:text-foreground",

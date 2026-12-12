@@ -4,10 +4,13 @@ import {
   buildSignOutDeviceWorkSnapshot,
   describeSignOutDeviceStore,
   discardSignOutDeviceWorkWithAdapter,
+  getSignOutDeviceWorkSnapshot,
   readSignOutDeviceWorkSources,
+  subscribeToSignOutDeviceWork,
   type SignOutDeviceWorkDiscardAdapter,
   type SignOutDeviceWorkSources,
 } from "@/lib/sign-out-device-work";
+import { finishRecoveryKeys } from "@/lib/workout-finish-recovery";
 
 const OWNER_A = "10000000-0000-4000-8000-000000000001";
 const OWNER_B = "10000000-0000-4000-8000-000000000002";
@@ -33,6 +36,7 @@ function entry(
 
 function sources(ownerId = OWNER_A): SignOutDeviceWorkSources {
   return {
+    finishDetails: "none",
     workoutSets: { entries: [], quarantined: [], error: null },
     occurrenceMutations: { entries: [], error: null },
     equipmentSelections: { entries: [], quarantined: [], error: null },
@@ -82,6 +86,51 @@ function populatedSources(): SignOutDeviceWorkSources {
 }
 
 describe("sign-out device-work inventory", () => {
+  it.each([0, 1])("warns for a Finish copy alone without reading its contents (key %i)", (version) => {
+    const session = "10000000-0000-4000-8000-000000000003";
+    const key = finishRecoveryKeys(OWNER_A, session)[version];
+    const keys = [key, ...finishRecoveryKeys(OWNER_A + "0", session)];
+    const getItem = vi.fn(() => null);
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {
+      localStorage: { length: keys.length, key: (i: number) => keys[i], getItem },
+    }));
+    const snapshot = getSignOutDeviceWorkSnapshot(OWNER_A);
+    expect(snapshot).toMatchObject({
+      finishDetails: "retained", ownerEntryCount: 0, needsReview: true, canDiscardOwnerCopies: false,
+    });
+    expect(getSignOutDeviceWorkSnapshot(OWNER_B)).toMatchObject({
+      finishDetails: "none", needsReview: false, canDiscardOwnerCopies: false,
+    });
+    expect(JSON.stringify(snapshot)).not.toContain(session);
+    for (const held of keys) expect(getItem).not.toHaveBeenCalledWith(held);
+  });
+
+  it("updates the warning across tabs and stops listening after unmount", () => {
+    const tab = new EventTarget();
+    vi.stubGlobal("window", tab);
+    const changed = vi.fn();
+    const stop = subscribeToSignOutDeviceWork(OWNER_A, changed);
+    const notify = (key: string | null) => tab.dispatchEvent(Object.assign(new Event("storage"), { key }));
+    notify(finishRecoveryKeys(OWNER_B, "other")[0]);
+    expect(changed).not.toHaveBeenCalled();
+    for (const key of finishRecoveryKeys(OWNER_A, "workout")) notify(key);
+    notify(null);
+    expect(changed).toHaveBeenCalledTimes(3);
+    stop();
+    notify(finishRecoveryKeys(OWNER_A, "workout")[0]);
+    expect(changed).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps sign-out non-destructive when storage keys cannot be inspected", () => {
+    vi.stubGlobal("window", {
+      localStorage: { getItem: () => null, length: 1, key: () => { throw new Error("Denied"); } },
+    });
+    const inspected = readSignOutDeviceWorkSources(OWNER_A);
+    expect(buildSignOutDeviceWorkSnapshot(OWNER_A, {
+      ...populatedSources(), finishDetails: inspected.finishDetails,
+    })).toMatchObject({ finishDetails: "unknown", needsReview: true, canDiscardOwnerCopies: false });
+  });
+
   it("classifies all five owner-scoped stores and every actionable state", () => {
     const state = populatedSources();
     state.workoutSets.quarantined = [{ raw: "unreadable" } as never];

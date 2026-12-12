@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Archive, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
@@ -24,37 +24,60 @@ export function AIHistoryControls({
   preview: AIHistoryArchivePreview;
 }) {
   const router = useRouter();
-  const [open, setOpen] = useState(false);
+  const [reviewed, setReviewed] = useState<AIHistoryArchivePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
+  const submitting = useRef(false);
   const hasHistory = preview.coachingInsights + preview.parsingInputs > 0;
+  const changed = reviewed !== null && (
+    reviewed.membershipDigest !== preview.membershipDigest ||
+    preview.liveCoachBusy
+  );
+
+  async function restore(operationId: string) {
+    try {
+      const result = await restoreArchiveOperation(operationId);
+      if (result.ok) toast.success("Coach history restored");
+      else toast.error(result.reason);
+    } catch {
+      toast.error("Could not confirm the restore. Check Archive.");
+      router.refresh();
+    }
+  }
 
   function archiveHistory() {
+    if (!reviewed || changed || pending || submitting.current) return;
+    submitting.current = true;
     setError(null);
     startTransition(async () => {
-      const result = await archiveAIHistoryAction(preview);
-      if (!result.ok) {
-        setError(result.reason);
-        return;
+      try {
+        const result = await archiveAIHistoryAction(reviewed);
+        if (!result.ok) {
+          setError(result.reason);
+          router.refresh();
+          return;
+        }
+        setReviewed(null);
+        const operationId = result.operationId;
+        if (operationId) {
+          toast.success("AI and Coach history cleared", {
+            description: reviewed.parsingInputs
+              ? "Only Coach history can be restored. Stored AI inputs were permanently cleared."
+              : "You can restore Coach history from Archive.",
+            action: {
+              label: "Restore Coach history",
+              onClick: () => restore(operationId),
+            },
+          });
+        } else {
+          toast.success("Stored AI inputs permanently cleared");
+        }
+      } catch {
+        setError("Could not confirm the result. Check Settings and Archive before trying again.");
+        router.refresh();
+      } finally {
+        submitting.current = false;
       }
-      setOpen(false);
-      toast.success("AI and Coach history cleared", {
-        description:
-          "Coach records are in Archive. Saved AI inputs were securely cleared.",
-        action: {
-          label: "Restore Coach history",
-          onClick: async () => {
-            const restored = await restoreArchiveOperation(result.operationId);
-            if (restored.ok) {
-              toast.success("Coach history restored");
-              router.refresh();
-            } else {
-              toast.error(restored.reason);
-            }
-          },
-        },
-      });
-      router.refresh();
     });
   }
 
@@ -62,57 +85,71 @@ export function AIHistoryControls({
     <div className="flex flex-col items-start gap-2">
       <Button
         variant="outline"
-        className="h-auto min-h-8 max-w-full justify-start whitespace-normal text-left text-destructive"
-        disabled={!hasHistory}
-        onClick={() => setOpen(true)}
+        size="touch"
+        className="max-w-full justify-start text-left text-destructive"
+        disabled={!hasHistory || preview.liveCoachBusy}
+        onClick={() => setReviewed(preview)}
       >
         <Archive className="size-4" /> Clear AI and Coach history
       </Button>
-      {!hasHistory && (
+      {preview.liveCoachBusy ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          Live Coach is answering a question. Wait for the reply, then{" "}
+          <button className="underline" onClick={() => router.refresh()}>refresh Settings</button>.
+        </p>
+      ) : !hasHistory && (
         <p className="text-xs text-muted-foreground">
-          There is no active AI or Coach history to clear.
+          No Coach messages, reviews or saved AI inputs to clear.
         </p>
       )}
 
       <Dialog
-        open={open}
+        open={reviewed !== null}
         onOpenChange={(next) => {
-          if (!pending) {
-            setOpen(next);
+          if (!next && !pending && !submitting.current) {
+            setReviewed(null);
             setError(null);
           }
         }}
       >
-        <DialogContent>
+        <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain">
           <DialogHeader>
             <DialogTitle>Clear AI and Coach history?</DialogTitle>
             <DialogDescription>
-              A verified safety copy is created first. Coach messages and answers
-              move to Archive. Stored AI parsing inputs and outputs are then cleared,
-              while confirmed workouts, programs, imports, and activity history stay
-              unchanged.
+              Your workouts, activities, Program, imported analyses and Review
+              proposals will stay in place.
             </DialogDescription>
           </DialogHeader>
-          <div className="rounded-xl bg-muted/60 p-3 text-sm">
-            <p className="flex items-center gap-2 font-medium">
-              <ShieldCheck className="size-4" /> Exact scope
-            </p>
-            <p className="mt-1 text-muted-foreground">
-              {preview.coachingInsights} Coach record
-              {preview.coachingInsights === 1 ? "" : "s"} · {preview.parsingInputs}{" "}
-              saved AI input{preview.parsingInputs === 1 ? "" : "s"}
-            </p>
-          </div>
-          {error && (
-            <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
-              {error}
+          {reviewed && (
+            <div className="space-y-2 rounded-xl bg-muted/60 p-3 text-sm">
+              <p className="flex items-center gap-2 font-medium">
+                <ShieldCheck className="size-4" /> Repbook verifies a safety copy first
+              </p>
+              {reviewed.coachingInsights > 0 && (
+                <p>
+                  {reviewed.coachingInsights} Coach record{reviewed.coachingInsights === 1 ? "" : "s"}{" "}
+                  will move to Archive. You can restore messages, answers and reviews.
+                </p>
+              )}
+              {reviewed.parsingInputs > 0 && (
+                <p>
+                  {reviewed.parsingInputs} saved AI input{reviewed.parsingInputs === 1 ? "" : "s"}{" "}
+                  and the related results will be permanently cleared. The safety copy
+                  cannot restore them. Finish any unsaved Quick Log, setup or import first.
+                </p>
+              )}
+            </div>
+          )}
+          {(changed || error) && (
+            <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {changed ? "History changed. Close this window and review the new list." : error}
             </p>
           )}
           <DialogFooter>
-            <DialogClose render={<Button variant="outline" />} disabled={pending}>
+            <DialogClose render={<Button size="touch" variant="outline" />} disabled={pending}>
               Cancel
             </DialogClose>
-            <Button variant="destructive" disabled={pending} onClick={archiveHistory}>
+            <Button size="touch" variant="destructive" disabled={pending || changed} onClick={archiveHistory}>
               {pending ? "Protecting and clearing…" : "Create safety copy and clear"}
             </Button>
           </DialogFooter>

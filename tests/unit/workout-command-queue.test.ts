@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { watchDeviceSession } from "@/lib/device-session";
 import { WORKOUT_SET_OUTBOX_STORAGE_KEY } from "@/lib/workout-set-outbox";
 import {
   nextQueuedWorkoutCommand,
@@ -168,9 +169,12 @@ function retained(n: number): NewOccurrenceMutationOutboxEntry {
     createdAtISO: new Date(n * 1000).toISOString(),
   };
 }
+let stopSession: (() => void) | undefined;
 function browser(storage: MemoryStorage) {
   const tails = new Map<string, Promise<unknown>>();
-  vi.stubGlobal("window", { localStorage: storage, dispatchEvent: vi.fn() });
+  vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
+  vi.stubGlobal("document", new EventTarget());
+  stopSession = watchDeviceSession(10, vi.fn());
   vi.stubGlobal("navigator", {
     onLine: true,
     locks: {
@@ -189,7 +193,11 @@ function browser(storage: MemoryStorage) {
     },
   });
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  stopSession?.();
+  stopSession = undefined;
+  vi.unstubAllGlobals();
+});
 
 describe("shared delivery lock", () => {
   it("reselects after a competing tab acknowledges instead of delivering the same stale copy", async () => {

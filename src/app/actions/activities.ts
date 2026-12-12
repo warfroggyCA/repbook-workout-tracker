@@ -1,35 +1,33 @@
 "use server";
 
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, eq, isNull } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getDb } from "@/db";
 import { healthActivities } from "@/db/schema";
-import type { ActivityInput } from "@/lib/activities";
+import type { ActivityInput, ActivityReview } from "@/lib/activities";
 import { getCurrentUser } from "@/lib/user";
-import { audit } from "@/services/audit";
+import { createActivityWithAudit, type ActivityEdit } from "@/services/activity-writes";
 import { normalizeActivityInput } from "@/services/activities";
 import {
   archiveActivityRecord,
   archiveAllManualActivityRecords,
+  getBulkActivityArchivePreview,
+  STALE_ACTIVITY_ARCHIVE,
   type ArchiveActionResult,
+  type BulkActivityArchiveConfirmation,
 } from "@/services/archive";
 import { createAutomaticSafetySnapshot } from "@/services/snapshots";
 import { updateActivityWithVersion } from "@/services/record-versions";
 
 export type ActivityActionResult =
   | { ok: true; id: string }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; conflict?: ActivityReview; uncertain?: boolean };
 
-function friendlyActivityError(error: unknown) {
+function activityValidationError(error: unknown) {
   if (error instanceof z.ZodError) {
     return error.issues[0]?.message ?? "Check the activity details.";
-  }
-  if (
-    error instanceof Error &&
-    error.message.includes("health_activities_manual_fingerprint_uq")
-  ) {
-    return "That activity is already recorded. Open the existing record to make changes.";
   }
   if (
     error instanceof Error &&
@@ -40,7 +38,7 @@ function friendlyActivityError(error: unknown) {
   ) {
     return error.message;
   }
-  return "The activity could not be saved. Please check the details and try again.";
+  return null;
 }
 
 function revalidateActivityPages(id?: string) {
@@ -50,98 +48,53 @@ function revalidateActivityPages(id?: string) {
   if (id) revalidatePath(`/activity/${id}`);
 }
 
+function saveError(error: unknown): ActivityActionResult {
+  const reason = activityValidationError(error);
+  if (reason) {
+    return { ok: false, reason };
+  }
+  return { ok: false, uncertain: true, reason: "We couldn’t confirm the save. Retrying keeps the same details." };
+}
+
 export async function createActivity(
-  input: ActivityInput
+  input: ActivityInput,
+  clientMutationId: string = randomUUID(),
 ): Promise<ActivityActionResult> {
   try {
+    const key = z.string().uuid().parse(clientMutationId);
     const values = normalizeActivityInput(input);
     const user = await getCurrentUser();
-    const db = await getDb();
-    const duplicate = await db.query.healthActivities.findFirst({
-      where: and(
-        eq(healthActivities.userId, user.id),
-        eq(healthActivities.source, "manual"),
-        eq(healthActivities.fingerprint, values.fingerprint)
-      ),
-      columns: { id: true, archivedAt: true },
-    });
-    if (duplicate) {
-      return {
-        ok: false,
-        reason: duplicate.archivedAt
-          ? "That activity is already recorded in Archive. Restore it instead of creating a duplicate."
-          : "That activity is already recorded. Open the existing record to make changes.",
-      };
-    }
-
-    const [activity] = await db
-      .insert(healthActivities)
-      .values({ userId: user.id, ...values })
-      .returning({ id: healthActivities.id });
-    await audit(db, {
-      userId: user.id,
-      actorType: "user",
-      action: "activity.create",
-      entityType: "health_activity",
-      entityId: activity.id,
-      summary: `Recorded manual ${values.activityType} activity from ${values.startedAt.toISOString()}`,
-    });
-    revalidateActivityPages(activity.id);
-    return { ok: true, id: activity.id };
+    const result = await createActivityWithAudit(await getDb(), user.id, values, key);
+    if (!result.ok) return result;
+    revalidateActivityPages(result.id);
+    return { ok: true, id: result.id };
   } catch (error) {
-    return { ok: false, reason: friendlyActivityError(error) };
+    return saveError(error);
   }
 }
 
 export async function updateActivity(
   activityId: string,
-  input: ActivityInput
+  input: ActivityInput,
+  edit: ActivityEdit,
 ): Promise<ActivityActionResult> {
   try {
     const id = z.string().uuid().parse(activityId);
+    const request = z.object({
+      clientMutationId: z.string().uuid(),
+      expectedRevision: z.string().regex(/^[0-9a-f]{64}$/),
+    }).safeParse(edit);
+    if (!request.success) {
+      return { ok: false, reason: "Reopen this activity to check its latest details before editing." };
+    }
     const values = normalizeActivityInput(input);
     const user = await getCurrentUser();
-    const db = await getDb();
-    const existing = await db.query.healthActivities.findFirst({
-      where: and(
-        eq(healthActivities.id, id),
-        eq(healthActivities.userId, user.id),
-        isNull(healthActivities.archivedAt)
-      ),
-      columns: { id: true, source: true },
-    });
-    if (!existing) return { ok: false, reason: "Activity not found." };
-    if (existing.source !== "manual") {
-      return {
-        ok: false,
-        reason: "Imported activities must be corrected through their import review.",
-      };
-    }
-
-    const duplicate = await db.query.healthActivities.findFirst({
-      where: and(
-        eq(healthActivities.userId, user.id),
-        eq(healthActivities.source, "manual"),
-        eq(healthActivities.fingerprint, values.fingerprint),
-        ne(healthActivities.id, id)
-      ),
-      columns: { id: true, archivedAt: true },
-    });
-    if (duplicate) {
-      return {
-        ok: false,
-        reason: duplicate.archivedAt
-          ? "Those details match an activity in Archive. Restore that record instead."
-          : "Those details match another recorded activity.",
-      };
-    }
-
-    const updated = await updateActivityWithVersion(db, user.id, id, values);
-    if (!updated.ok) return updated;
+    const result = await updateActivityWithVersion(await getDb(), user.id, id, values, request.data);
+    if (!result.ok) return result;
     revalidateActivityPages(id);
     return { ok: true, id };
   } catch (error) {
-    return { ok: false, reason: friendlyActivityError(error) };
+    return saveError(error);
   }
 }
 
@@ -176,26 +129,34 @@ export async function archiveActivity(
     revalidatePath("/archive");
     return { ok: true, id, operationId: archived.operationId };
   } catch (error) {
-    return { ok: false, reason: friendlyActivityError(error) };
+    return { ok: false, reason: activityValidationError(error) ?? "Check History to see whether the activity was archived." };
   }
 }
 
 /**
- * Bulk archive of every active manual activity. The previewed count the user
- * confirmed is revalidated inside the atomic operation, and nothing is
- * archived unless a verified encrypted safety snapshot exists first.
+ * Check the reviewed activities before creating a safety snapshot and check
+ * again under row locks in case an activity changed during protection.
  */
 export async function resetActivityHistory(
-  expectedActivities: number
+  confirmation: BulkActivityArchiveConfirmation
 ): Promise<ArchiveActionResult> {
-  const expected = z.number().int().positive().parse(expectedActivities);
   const user = await getCurrentUser();
+  const expected = z.object({
+    activities: z.number().int().positive(),
+    fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  }).safeParse(confirmation);
+  if (!expected.success) return { ok: false, reason: STALE_ACTIVITY_ARCHIVE };
   const db = await getDb();
+  const preview = await getBulkActivityArchivePreview(db, user.id);
+  if (preview.activities !== expected.data.activities ||
+      preview.fingerprint !== expected.data.fingerprint) {
+    return { ok: false, reason: STALE_ACTIVITY_ARCHIVE };
+  }
   const safety = await createAutomaticSafetySnapshot(
     db,
     user.id,
     "pre_bulk_archive",
-    `Automatic protection created before archiving all ${expected} manual activities.`
+    `Automatic protection created before archiving ${preview.activities} manual activit${preview.activities === 1 ? "y" : "ies"}.`
   );
   if (!safety.ok) {
     return {
@@ -203,7 +164,7 @@ export async function resetActivityHistory(
       reason: `Nothing was archived because the safety snapshot could not be verified: ${safety.reason}`,
     };
   }
-  const result = await archiveAllManualActivityRecords(db, user.id, expected);
+  const result = await archiveAllManualActivityRecords(db, user.id, expected.data);
   if (result.ok) {
     revalidateActivityPages();
     revalidatePath("/archive");

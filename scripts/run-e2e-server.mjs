@@ -15,6 +15,7 @@ const stage7Ux = process.argv.includes("--stage7-ux");
 const phase0Start = process.argv.includes("--phase0-start");
 const phase1Foundation = process.argv.includes("--phase1-foundation");
 const baCalendar = process.argv.includes("--ba-calendar");
+const workoutRehearsal = process.argv.includes("--workout-rehearsal");
 const workoutFeedback = process.argv.includes("--workout-feedback");
 const plateMachineGuidance = process.argv.includes("--plate-machine-guidance");
 const optimizedRouteFixtures = process.argv.includes(
@@ -35,6 +36,10 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) {
   throw new Error("E2E_PORT must be an integer from 1024 through 65535.");
 }
 const hostname = resolveE2EServerHostname(process.env.E2E_HOSTNAME);
+if (workoutRehearsal && (!production ||
+  process.argv.slice(2).some((flag) => flag !== "--workout-rehearsal" && flag !== "--production"))) {
+  throw new Error("Workout rehearsal needs a dedicated optimized fixture.");
+}
 if (baCalendar) {
   const start = process.env.BA_ACCEPTANCE_START_AT ?? "";
   const finish = process.env.BA_ACCEPTANCE_FINISH_AT ?? "";
@@ -151,7 +156,10 @@ const environment = {
   AI_FAKE: "1",
   AI_FAKE_UNAVAILABLE: process.env.E2E_AI_DISABLED === "1" ? "1" : "",
   ANTHROPIC_API_KEY: "",
-  ALLOWED_EMAILS: v2GauntletBLiveWorkout
+  WORKOUT_REHEARSAL_FIXTURE: workoutRehearsal ? "1" : "",
+  ALLOWED_EMAILS: workoutRehearsal
+    ? "owner@example.com"
+    : v2GauntletBLiveWorkout
     ? "ba.iphone.e2e@example.com"
     : v2A01AnalysisPackage
     ? "v2.h01.history.e2e@example.com"
@@ -165,7 +173,7 @@ const environment = {
       ? "ba.iphone.e2e@example.com"
       : baRoutineChange
         ? "ba.routine-change.e2e@example.com"
-        : "coach-clarity.e2e@example.com,owner@example.com,second.e2e@example.com,program-page.e2e@example.com,today-empty.e2e@example.com,history-calendar.e2e@example.com,history-workspace-sparse.e2e@example.com,review-decisions.e2e@example.com,equipment-onboarding.e2e@example.com",
+        : "coach-clarity.e2e@example.com,owner@example.com,second.e2e@example.com,program-page.e2e@example.com,today-empty.e2e@example.com,history-calendar.e2e@example.com,activity-retries.e2e@example.com,history-workspace-sparse.e2e@example.com,review-decisions.e2e@example.com,equipment-onboarding.e2e@example.com",
   AUTH_SECRET: "local-e2e-secret-not-used-outside-this-process",
   AUTH_TRUST_HOST: "true",
   BA_FIXTURE_MODE: baFixture || baRoutineChange || baCalendar || v2GauntletBLiveWorkout ? "1" : "",
@@ -180,7 +188,7 @@ const environment = {
   BA_ROUTINE_CHANGE_FAILURE_MODE: baRoutineChange
     ? process.env.BA_ROUTINE_CHANGE_FAILURE_MODE ?? ""
     : "",
-  STAGE6_SIMULATION_FIXTURE: stage6Simulation ? "1" : "",
+  STAGE6_SIMULATION_FIXTURE: stage6Simulation || workoutRehearsal ? "1" : "",
   STAGE7_UX_FIXTURE: stage7Ux ? "1" : "",
   PHASE0_START_FIXTURE: phase0Start ? "1" : "",
   PHASE1_FOUNDATION_FIXTURE: phase1Foundation ? "1" : "",
@@ -212,7 +220,7 @@ const serverScriptEnvironment = {
 
 const seeded = spawnSync(
   "npm",
-  baFixture || baRoutineChange || baCalendar || v2H01History || v2H02Cadence || v2H03Evidence || v2H04Pain || v2GauntletBLiveWorkout || v2A01AnalysisPackage
+  workoutRehearsal || baFixture || baRoutineChange || baCalendar || v2H01History || v2H02Cadence || v2H03Evidence || v2H04Pain || v2GauntletBLiveWorkout || v2A01AnalysisPackage
     ? ["run", "db:seed"]
     : ["run", "db:seed", "--", "--demo"],
   {
@@ -265,6 +273,8 @@ const fixtures = v2A01AnalysisPackage
     }]
   : v2H01History
     ? [{ label: "H01 performed-first History", script: "tests/helpers/seed-v2-h01-history.ts" }]
+  : workoutRehearsal
+    ? [{ label: "Workout rehearsal", script: "tests/helpers/seed-workout-rehearsal.ts" }]
   : workoutFeedback
   ? [{ label: "Workout feedback", script: "tests/helpers/seed-workout-feedback.ts" }]
   : plateMachineGuidance

@@ -1,6 +1,13 @@
 import { timedPrescriptionSchema } from "@/lib/program-document";
 import { sql } from "drizzle-orm";
 import type { Db } from "@/db";
+import { assertSnapshotWorkoutCalendars } from "@/services/workout-calendar-guard";
+import {
+  SnapshotReceiptConflict,
+  retainedWorkoutCheck,
+  retainedHashesForRestore,
+  restoreWithRetainedWorkouts,
+} from "@/services/snapshot-retained-workouts";
 import { resultRows } from "@/db/result";
 import { canonicalJson, sha256Hex } from "@/services/snapshot-crypto";
 import {
@@ -818,7 +825,32 @@ function validateReportingSessionOutcomeSemantics(
   }
 }
 
-function validateFinishCommandReceipts(payload: CanonicalSnapshotPayload) {
+function validateWorkoutReceipts(payload: CanonicalSnapshotPayload) {
+  const retained = retainedWorkoutCheck(
+    String(rows(payload, "users")[0]?.id),
+    rows(payload, "archive_operations"),
+    rows(payload, "archive_operation_records"),
+    rows(payload, "audit_logs"),
+  );
+  validateFinishCommandReceipts(payload, retained);
+  validateWorkoutTimingVersionEvidence(payload, retained);
+}
+
+function validRetainedCompletion(cause: SnapshotRow) {
+  if (cause.completionState === "completed_with_remaining_work") {
+    return INCOMPLETE_SESSION_REASONS.includes(cause.completionReason as never);
+  }
+  return cause.completionReason === null && (
+    cause.completionState === "completed_as_prescribed" ||
+    cause.completionState === "completed_with_changes" ||
+    cause.completionState === "completed_without_prescription"
+  );
+}
+
+function validateFinishCommandReceipts(
+  payload: CanonicalSnapshotPayload,
+  retained: ReturnType<typeof retainedWorkoutCheck>,
+) {
   if (!usesCurrentSessionSemantics(payload.schemaVersion)) return;
 
   const sessionsById = new Map(
@@ -866,19 +898,19 @@ function validateFinishCommandReceipts(payload: CanonicalSnapshotPayload) {
         : null;
     if (
       receipts.length !== 1 ||
-      session == null ||
-      session.status !== "completed" ||
-      session.completion_semantics_version !==
-        SESSION_COMPLETION_SEMANTICS_VERSION ||
-      receipt?.user_id !== session.user_id ||
       receipt.actor_type !== "user" ||
       cause == null ||
       typeof cause.finishCommandHash !== "string" ||
       !FINISH_COMMAND_HASH_PATTERN.test(cause.finishCommandHash) ||
       cause.completionSemanticsVersion !==
         SESSION_COMPLETION_SEMANTICS_VERSION ||
-      cause.completionState !== session.completion_state ||
-      cause.completionReason !== session.completion_reason
+      (session == null
+        ? !retained(receipt, false) || !validRetainedCompletion(cause)
+        : session.status !== "completed" ||
+          session.completion_semantics_version !== SESSION_COMPLETION_SEMANTICS_VERSION ||
+          receipt.user_id !== session.user_id ||
+          cause.completionState !== session.completion_state ||
+          cause.completionReason !== session.completion_reason)
     ) {
       throw new Error(
         "Snapshot completed workout is missing its exact durable finish-command receipt.",
@@ -1275,6 +1307,7 @@ function hasCoherentActiveDurationTuple(row: SnapshotRow): boolean {
 
 function validateWorkoutTimingVersionEvidence(
   payload: CanonicalSnapshotPayload,
+  retained: ReturnType<typeof retainedWorkoutCheck>,
 ) {
   const workoutIds = new Set(
     rows(payload, "workout_sessions").map((session) => String(session.id)),
@@ -1289,9 +1322,18 @@ function validateWorkoutTimingVersionEvidence(
   );
   const auditsByVersionId = new Map<string, SnapshotRow[]>();
 
+  const retainedVersions = new Set<string>();
   for (const audit of timingAudits) {
     const versionId = auditVersionId(audit);
     const version = versionId == null ? undefined : allVersions.get(versionId);
+    if (!workoutIds.has(String(audit.entity_id)) && versionId !== null &&
+        retained(audit, !!version)) {
+      if (retainedVersions.has(versionId)) {
+        throw new Error("Snapshot has duplicate retained workout-timing receipts.");
+      }
+      retainedVersions.add(versionId);
+      if (!version) continue;
+    }
     if (
       versionId == null ||
       !version ||
@@ -1315,7 +1357,7 @@ function validateWorkoutTimingVersionEvidence(
     const sourceVersion = typeof version.source_version_id === "string"
       ? allVersions.get(version.source_version_id)
       : undefined;
-    if (!workoutIds.has(String(version.entity_id))) {
+    if (!workoutIds.has(String(version.entity_id)) && !retainedVersions.has(String(version.id))) {
       throw new Error(
         "Snapshot workout-timing version references a missing workout.",
       );
@@ -1687,12 +1729,11 @@ export function upgradeSnapshotPayload(
     sanitizeSnapshotPrivacy(upgraded);
     validateUnitAndCalendarIdentity(upgraded);
     validateReportingSessionOutcomeSemantics(upgraded);
-    validateFinishCommandReceipts(upgraded);
+    validateWorkoutReceipts(upgraded);
     validateStartAndPrescribedSemantics(upgraded);
     validateSessionEquipmentRequirements(upgraded);
     validateSetExceptionContext(upgraded);
     validateHistoryIdentityAndTiming(upgraded);
-    validateWorkoutTimingVersionEvidence(upgraded);
     validateReviewState(upgraded);
     validateProgramScheduleData(upgraded);
     return upgraded;
@@ -2072,12 +2113,11 @@ export function upgradeSnapshotPayload(
   );
   validateUnitAndCalendarIdentity(upgraded);
   validateReportingSessionOutcomeSemantics(upgraded);
-  validateFinishCommandReceipts(upgraded);
+  validateWorkoutReceipts(upgraded);
   validateStartAndPrescribedSemantics(upgraded);
   validateSessionEquipmentRequirements(upgraded);
   validateSetExceptionContext(upgraded);
   validateHistoryIdentityAndTiming(upgraded);
-  validateWorkoutTimingVersionEvidence(upgraded);
   validateReviewState(upgraded);
   validateProgramScheduleData(upgraded);
   return upgraded;
@@ -3680,7 +3720,7 @@ export function validateSnapshotPayload(
     );
     validateUnitAndCalendarIdentity(payload);
     validateReportingSessionOutcomeSemantics(payload);
-    validateFinishCommandReceipts(payload);
+    validateWorkoutReceipts(payload);
     validateStartAndPrescribedSemantics(payload);
     validateSessionEquipmentRequirements(payload);
     validateSetExceptionContext(payload);
@@ -3691,7 +3731,6 @@ export function validateSnapshotPayload(
     validateSessionOccurrenceData(payload);
     validateContextualNoteData(payload);
     validateHistoryIdentityAndTiming(payload);
-    validateWorkoutTimingVersionEvidence(payload);
   }
 }
 
@@ -3864,9 +3903,30 @@ function dependencyRows(
   return result;
 }
 
-function compareRows(current: SnapshotRow[], target: SnapshotRow[]) {
-  const currentById = new Map(current.map((row) => [String(row.id), row]));
-  const targetById = new Map(target.map((row) => [String(row.id), row]));
+// Use the actual primary key, including for relationships with no id column.
+const compositeKeys: Record<string, readonly string[]> = {
+  plate_loaded_machine_compatible_plates: ["machine_profile_id", "plate_inventory_id"],
+  cable_attachment_compatibilities: ["cable_profile_id", "attachment_profile_id"],
+  progression_job_input_sessions: ["job_id", "source_slot_lineage_id", "session_id"],
+};
+
+function indexRestoreRows(table: string, rows: SnapshotRow[]) {
+  const columns = compositeKeys[table] ?? ["id"];
+  const indexed = new Map<string, SnapshotRow>();
+  for (const row of rows) {
+    const values = columns.map(column => row[column]);
+    const key = JSON.stringify(values);
+    if (values.some(value => typeof value !== "string" || !value.trim()) || indexed.has(key)) {
+      throw new Error("Some records have missing or duplicate identifiers. Nothing was restored.");
+    }
+    indexed.set(key, row);
+  }
+  return indexed;
+}
+
+export function compareRestoreRows(table: string, current: SnapshotRow[], target: SnapshotRow[], merge = false) {
+  const currentById = indexRestoreRows(table, current);
+  const targetById = indexRestoreRows(table, target);
   let added = 0;
   let updated = 0;
   let removed = 0;
@@ -3880,12 +3940,7 @@ function compareRows(current: SnapshotRow[], target: SnapshotRow[]) {
   for (const id of currentById.keys()) {
     if (!targetById.has(id)) removed += 1;
   }
-  return { added, updated, removed, unchanged };
-}
-
-function compareMergedRows(current: SnapshotRow[], target: SnapshotRow[]) {
-  const compared = compareRows(current, target);
-  return { ...compared, removed: 0 };
+  return { added, updated, removed: merge ? 0 : removed, unchanged };
 }
 
 function mergeImmutableHistoryRows(
@@ -4073,6 +4128,25 @@ function reconcileHistoryCoachingRows(
   };
 }
 
+// History restore preserves the Archive membership ledger. It cannot safely
+// add or remove an archived row, or move one to a different Archive action.
+// In particular, inserting a pre-delete workout beside a still-deleted action
+// would leave the workout hidden and Undo unavailable.
+function archiveLinks(records: RestoreRows) {
+  const links: string[] = [];
+  for (const [table, entries] of Object.entries(records)) {
+    for (const row of entries) {
+      if (row.archive_operation_id != null) {
+        links.push(canonicalJson([table, row.id, row.archive_operation_id]));
+      }
+    }
+  }
+  return links.sort();
+}
+
+const historyArchiveConflict =
+  "The archived items have changed. History alone can’t restore them. Review a full restore before deciding.";
+
 function buildPlan(
   currentPayload: CanonicalSnapshotPayload,
   sourcePayload: CanonicalSnapshotPayload,
@@ -4086,6 +4160,22 @@ function buildPlan(
       ? reconcileHistoryCoachingRows(expectedCurrent, sourceDesired)
       : sourceDesired;
   const dependencies = dependencyRows(sourcePayload, userId, scope);
+  const currentLinks = archiveLinks(expectedCurrent);
+  const desiredLinks = archiveLinks(desired);
+  const archiveChanged = currentLinks.length !== desiredLinks.length ||
+    currentLinks.some((link, index) => link !== desiredLinks[index]);
+  const requiresFullRestore = scope === "history" && archiveChanged;
+  const bringsBackArchivedItems = scope === "full" && archiveChanged && desiredLinks.length > 0;
+  const retainedAuditHashes = retainedHashesForRestore({
+    owner: userId,
+    currentAudits: rows(currentPayload, "audit_logs"),
+    currentVersionIds: idSet(currentPayload, "record_versions"),
+    currentWorkoutIds: idSet(currentPayload, "workout_sessions"),
+    desiredWorkouts: desired.workout_sessions,
+    desiredAudits: desired.audit_logs,
+    versionId: auditVersionId,
+    timingActions: WORKOUT_TIMING_VERSION_ACTIONS,
+  });
   const tables = Object.keys(desired).map((table) => {
     const restoreMode = RECOVERY_MANIFEST_BY_TABLE[table]?.restore[scope];
     return {
@@ -4093,9 +4183,7 @@ function buildPlan(
       label: RECOVERY_MANIFEST_BY_TABLE[table]?.label ?? table,
       current: expectedCurrent[table].length,
       snapshot: desired[table].length,
-      ...(restoreMode === "merge"
-        ? compareMergedRows(expectedCurrent[table], desired[table])
-        : compareRows(expectedCurrent[table], desired[table])),
+      ...compareRestoreRows(table, expectedCurrent[table], desired[table], restoreMode === "merge"),
     };
   });
   const totals = tables.reduce(
@@ -4108,22 +4196,30 @@ function buildPlan(
     { added: 0, updated: 0, removed: 0, unchanged: 0 }
   );
   const fingerprint = sha256Hex(
-    Buffer.from(canonicalJson({ scope, expectedCurrent, desired }), "utf8")
+    Buffer.from(canonicalJson({
+      scope, expectedCurrent, desired,
+      ...(retainedAuditHashes.length ? { retainedAuditHashes } : {}),
+    }), "utf8")
   );
-  return { expectedCurrent, desired, dependencies, tables, totals, fingerprint };
+  return {
+    expectedCurrent, desired, dependencies, tables, totals, fingerprint,
+    retainedAuditHashes, requiresFullRestore, bringsBackArchivedItems,
+  };
 }
 
-function restoreError(error: unknown) {
-  const message =
-    error instanceof Error && error.cause instanceof Error
-      ? error.cause.message
-      : error instanceof Error
-        ? error.message
-        : "Snapshot restore failed.";
-  if (message.includes("Restore preview is stale")) {
-    return "Your data changed after this preview. Nothing was restored; refresh the preview and review it again.";
+const stalePreview =
+  "Your data changed after this preview. Nothing was restored. Refresh the preview and review it again.";
+
+function restoreError(error: unknown, submitted: boolean) {
+  if (!submitted && error instanceof SnapshotReceiptConflict) return error.message;
+  if (!submitted) {
+    return "We couldn’t verify the records for this restore. Nothing was restored. Run recovery checks.";
   }
-  return message.slice(0, 500);
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  if (cause instanceof Error && cause.message.startsWith("Restore preview is stale")) {
+    return stalePreview;
+  }
+  return "We couldn’t confirm the restore. Check your records and the safety copy in Recovery before trying again.";
 }
 
 export async function getSnapshotRestorePreview(
@@ -4152,6 +4248,7 @@ export async function getSnapshotRestorePreview(
     normalizeSnapshotProgramDrafts(structuredClone(current)),
     userId
   );
+  await assertSnapshotWorkoutCalendars(db, upgradedPayload, current);
   const plan = buildPlan(current, upgradedPayload, userId, scope);
   const consequences = analyzeHistoricalSemanticsPayload(
     upgradedPayload,
@@ -4170,6 +4267,8 @@ export async function getSnapshotRestorePreview(
     tables: plan.tables,
     totals: plan.totals,
     fingerprint: plan.fingerprint,
+    requiresFullRestore: plan.requiresFullRestore,
+    bringsBackArchivedItems: plan.bringsBackArchivedItems,
     consequences,
   };
 }
@@ -4188,6 +4287,8 @@ export async function restoreDataSnapshot(
   if (input.confirmation !== "RESTORE") {
     return { ok: false as const, reason: "Type RESTORE exactly to confirm." };
   }
+  let submitted = false;
+  let safetySnapshotId: string | undefined;
   try {
     const source = await readVerifiedDataSnapshot(db, userId, input.snapshotId, dependencies);
     const sourcePayload = upgradeSnapshotPayload(source.payload);
@@ -4203,17 +4304,20 @@ export async function restoreDataSnapshot(
       normalizeSnapshotProgramDrafts(structuredClone(currentBeforeSafety)),
       userId
     );
+    await assertSnapshotWorkoutCalendars(db, sourcePayload, currentBeforeSafety);
     const previewPlan = buildPlan(
       currentBeforeSafety,
       sourcePayload,
       userId,
       input.scope
     );
+    if (previewPlan.requiresFullRestore) {
+      return { ok: false as const, reason: historyArchiveConflict };
+    }
     if (previewPlan.fingerprint !== input.previewFingerprint) {
       return {
         ok: false as const,
-        reason:
-          "Your data changed after this preview. Nothing was restored; refresh the preview and review it again.",
+        reason: stalePreview,
       };
     }
 
@@ -4227,10 +4331,11 @@ export async function restoreDataSnapshot(
     if (!safety.ok) {
       return {
         ok: false as const,
-        reason: `Nothing was restored because the safety snapshot could not be verified: ${safety.reason}`,
+        reason: `Nothing was restored because the safety snapshot could not be verified. ${safety.reason}`,
       };
     }
 
+    safetySnapshotId = safety.snapshotId;
     const current = await captureUserSnapshot(
       db,
       userId,
@@ -4242,12 +4347,13 @@ export async function restoreDataSnapshot(
       normalizeSnapshotProgramDrafts(structuredClone(current)),
       userId
     );
+    await assertSnapshotWorkoutCalendars(db, current);
     const plan = buildPlan(current, sourcePayload, userId, input.scope);
-    if (plan.fingerprint !== input.previewFingerprint) {
+    if (plan.requiresFullRestore || plan.fingerprint !== input.previewFingerprint) {
       return {
         ok: false as const,
         reason:
-          "Your data changed while the safety copy was being created. Nothing was restored; refresh the preview and review it again.",
+          "Your data changed while the safety copy was being created. Nothing was restored. Refresh the preview and review it again.",
         safetySnapshotId: safety.snapshotId,
       };
     }
@@ -4259,16 +4365,25 @@ export async function restoreDataSnapshot(
         ${JSON.stringify(plan.expectedCurrent)}::jsonb,
         ${JSON.stringify(plan.desired)}::jsonb,
         ${JSON.stringify(plan.dependencies)}::jsonb,
-        ${input.snapshotId}::uuid,
+        ${source.snapshot.id}::uuid,
         ${safety.snapshotId}::uuid,
         ${dependencies.failAfterTable ?? null}::text
       ) AS result
     `;
-    const row = resultRows(await db.execute(query))[0];
+    submitted = true;
+    const row = resultRows(await db.execute(restoreWithRetainedWorkouts(
+      query, userId, input.scope, source.snapshot.id, safety.snapshotId, plan.retainedAuditHashes,
+    )))[0];
     const result = row?.result as
       | { scope: SnapshotRestoreScope; restoredRecords: number }
       | undefined;
-    if (!result) throw new Error("Database did not confirm the snapshot restore.");
+    if (
+      result?.scope !== input.scope ||
+      !Number.isSafeInteger(result.restoredRecords) ||
+      result.restoredRecords < 0
+    ) {
+      throw new Error("Database did not confirm the snapshot restore.");
+    }
     return {
       ok: true as const,
       scope: result.scope,
@@ -4276,6 +4391,6 @@ export async function restoreDataSnapshot(
       safetySnapshotId: safety.snapshotId,
     };
   } catch (error) {
-    return { ok: false as const, reason: restoreError(error) };
+    return { ok: false as const, reason: restoreError(error, submitted), safetySnapshotId };
   }
 }

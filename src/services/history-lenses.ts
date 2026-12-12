@@ -1,3 +1,4 @@
+import { formatHistoryComparison } from "@/lib/history-set-measurement";
 import type { LoadUnit } from "@/lib/units";
 
 export type HistoryLensKey =
@@ -47,6 +48,8 @@ export type HistoryExerciseProgressEvidence = {
     sourceSessionId?: string;
     localDate?: string;
     weight: number | null;
+    weightUnit?: string | null;
+    setMetric?: string;
     reps: number;
     estimatedStrength: number | null;
   };
@@ -54,6 +57,8 @@ export type HistoryExerciseProgressEvidence = {
     sourceSessionId?: string;
     localDate?: string;
     weight: number | null;
+    weightUnit?: string | null;
+    setMetric?: string;
     reps: number;
     estimatedStrength: number | null;
   };
@@ -111,6 +116,8 @@ export type HistoryRecordEvidence = {
   sessions: number;
   localDate: string;
   metric: "estimated_strength" | "reps";
+  weightUnit?: string | null;
+  setMetric?: string;
   weight: number | null;
   reps: number;
   estimatedStrength: number | null;
@@ -127,6 +134,7 @@ export type BuildHistoryLensesInput = {
     sessions: number;
     sets: number;
     volume: number;
+    hasLoadedVolume?: boolean;
     durationMinutes?: number;
     durationSessions?: number;
   }>;
@@ -146,15 +154,6 @@ function titleCase(value: string) {
   return value
     .replaceAll("_", " ")
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
-}
-
-function formatPerformance(
-  performance: { weight: number | null; reps: number },
-  unit: LoadUnit,
-) {
-  return performance.weight == null
-    ? plural(performance.reps, "rep")
-    : `${number.format(performance.weight)} ${unit} × ${number.format(performance.reps)}`;
 }
 
 function formatReasons(reasons: Array<{ reason: string; count: number }>) {
@@ -237,7 +236,7 @@ function buildProgressLens(input: BuildHistoryLensesInput): HistoryLens {
 
   const evidence = featured.slice(0, 4).map((exercise) => ({
     label: exercise.exercise,
-    value: `${formatPerformance(exercise.first, input.unit)} → ${formatPerformance(exercise.latest, input.unit)}`,
+    value: `${formatHistoryComparison(exercise.first, input.unit)} → ${formatHistoryComparison(exercise.latest, input.unit)}`,
     detail:
       exercise.changePercent == null
         ? `${plural(exercise.sessions, "session")} · needs two matching results`
@@ -452,12 +451,13 @@ function workloadComparison(weekly: BuildHistoryLensesInput["weekly"]) {
       : availableWeeks.length - 1;
   const comparisonWeeks = availableWeeks.slice(-evenWeekCount);
   const midpoint = Math.floor(comparisonWeeks.length / 2);
-  const priorVolume = comparisonWeeks
-    .slice(0, midpoint)
-    .reduce((total, week) => total + week.volume, 0);
-  const recentVolume = comparisonWeeks
-    .slice(midpoint)
-    .reduce((total, week) => total + week.volume, 0);
+  function loadedVolume(weeks: BuildHistoryLensesInput["weekly"]) {
+    return weeks.some((week) => week.hasLoadedVolume ?? (week.volume > 0))
+      ? weeks.reduce((total, week) => total + week.volume, 0)
+      : null;
+  }
+  const priorVolume = loadedVolume(comparisonWeeks.slice(0, midpoint));
+  const recentVolume = loadedVolume(comparisonWeeks.slice(midpoint));
   const priorSets = comparisonWeeks
     .slice(0, midpoint)
     .reduce((total, week) => total + week.sets, 0);
@@ -487,7 +487,7 @@ function workloadComparison(weekly: BuildHistoryLensesInput["weekly"]) {
     priorVolume,
     recentVolume,
     volumeChangePercent:
-      priorVolume > 0
+      priorVolume != null && priorVolume > 0 && recentVolume != null
         ? Math.round(((recentVolume - priorVolume) / priorVolume) * 100)
         : null,
     priorSets,
@@ -569,12 +569,14 @@ function buildWorkCapacityLens(input: BuildHistoryLensesInput): HistoryLens {
     },
   ];
   if (comparison) {
+    const formatVolume = (value: number | null) =>
+      value == null ? "Not available" : `${number.format(value)} ${input.unit}`;
     evidence.push({
       label: "Loaded workload · latest half vs prior half",
-      value: `${number.format(comparison.recentVolume)} ${input.unit} vs ${number.format(comparison.priorVolume)} ${input.unit}`,
+      value: `${formatVolume(comparison.recentVolume)} vs ${formatVolume(comparison.priorVolume)}`,
       detail:
         comparison.volumeChangePercent == null
-          ? "No non-zero prior loaded workload is available for comparison."
+          ? "Both periods need a recorded weight total, and the earlier total must be above zero."
           : `${comparison.volumeChangePercent >= 0 ? "+" : ""}${comparison.volumeChangePercent}% across the available ${comparison.weeks}-week comparison.`,
     });
     evidence.push({
@@ -640,7 +642,7 @@ function buildRecordsLens(input: BuildHistoryLensesInput): HistoryLens {
   const evidence: HistoryLensEvidenceItem[] = displayedRecords.map(
     (record) => ({
       label: record.exercise,
-      value: formatPerformance(record, input.unit),
+      value: formatHistoryComparison(record, input.unit),
       detail:
         record.metric === "estimated_strength"
           ? `${record.localDate} · ${number.format(record.estimatedStrength ?? 0)} ${input.unit} estimated strength · ${plural(record.sessions, "session")}`

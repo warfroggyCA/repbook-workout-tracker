@@ -287,6 +287,13 @@ export function parseContextualNoteOutbox(
       error: "The saved note outbox could not be read. It was left unchanged.",
     };
   }
+  // Removing the last note leaves the previous owner's empty envelope
+  // under the shared key. Only accept exactly what the v1 writer emits.
+  // Comparing bytes also rejects duplicate keys that could hide earlier rows.
+  if (
+    isRecord(value) && value.ownerId !== ownerId && isUuid(value.ownerId) &&
+    raw === JSON.stringify({ version: 1, ownerId: value.ownerId, entries: [] })
+  ) return emptySnapshot(ownerId);
   if (
     !isRecord(value) ||
     !hasExactKeys(value, ["version", "ownerId", "entries"]) ||
@@ -500,6 +507,23 @@ export function markContextualNoteOutboxSyncing(
 export function contextualNoteRetryDelayMs(attemptCount: number) {
   const delays = [1_000, 3_000, 10_000, 30_000, 120_000, 300_000];
   return delays[Math.min(Math.max(attemptCount - 1, 0), delays.length - 1)];
+}
+
+export function deferContextualNoteForUpdate(
+  storage: ContextualNoteOutboxStorage,
+  ownerId: string,
+  clientKey: string,
+  expectedPayloadHash: string,
+  reason: string,
+) {
+  // Undo the syncing marker without resetting or spending any retries.
+  return replaceEntry(storage, ownerId, clientKey, expectedPayloadHash, (entry) => ({
+    ...entry,
+    status: "queued",
+    syncStartedAtISO: null,
+    nextAttemptAtISO: null,
+    lastError: reason.slice(0, 500),
+  }));
 }
 
 export function markContextualNoteOutboxTransientFailure(
@@ -766,14 +790,26 @@ export function discardContextualNoteQuarantined(
   );
 }
 
+const unavailableSnapshots = new WeakMap<ContextualNoteOutboxSnapshot, ContextualNoteOutboxSnapshot>();
+
+function unavailableSnapshot(ownerId: string) {
+  const empty = getContextualNoteOutboxServerSnapshot(ownerId);
+  const existing = unavailableSnapshots.get(empty);
+  if (existing) return existing;
+  const snapshot = { ...empty, error: "This browser would not open the note outbox." };
+  unavailableSnapshots.set(empty, snapshot);
+  return snapshot;
+}
+
 export function getContextualNoteOutboxSnapshot(ownerId: string) {
+  if (typeof window === "undefined") return getContextualNoteOutboxServerSnapshot(ownerId);
   const storage = browserStorage();
-  if (!storage) return emptySnapshot(ownerId);
+  if (!storage) return unavailableSnapshot(ownerId);
   let raw: string | null;
   try {
     raw = storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY);
   } catch {
-    return { ...emptySnapshot(ownerId), error: "This browser would not open the note outbox." };
+    return unavailableSnapshot(ownerId);
   }
   if (cachedOwnerId === ownerId && cachedRaw === raw && cachedSnapshot) return cachedSnapshot;
   cachedOwnerId = ownerId;

@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import {
   workoutSessions,
@@ -17,6 +17,7 @@ import { getCurrentUser } from "@/lib/user";
 import { formatRecordedLocalDate } from "@/lib/dates";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { WorkoutFinishCopy } from "@/components/history/workout-finish-copy";
 import { WorkoutArchiveButton } from "@/components/history/workout-archive-button";
 import { LiveCoachHistory } from "@/components/history/live-coach-history";
 import { ArrowLeft } from "lucide-react";
@@ -27,8 +28,10 @@ import {
   parseHistoryCalendarView,
   parseHistoryInsightLens,
   parseHistoryExerciseEvidenceTier,
+  parseHistoryEvidencePage,
   parseHistoryExerciseId,
   parseHistoryView,
+  reviewDecisionAnchor,
 } from "@/lib/history-navigation";
 import { parseHistoryRange } from "@/services/history-report";
 import { getWorkoutArchivePreview } from "@/services/archive";
@@ -54,10 +57,9 @@ import {
 import {
   classifyReportingTargetOutcome,
   deriveMeasurementKind,
-  formatNonLoadQuantity,
   resolveFrozenCountingBasis,
-  type CountingBasis,
 } from "@/lib/training-report";
+import { formatHistorySetMeasurement } from "@/lib/history-set-measurement";
 import { workingSetDisplayPosition } from "@/lib/session-occurrences";
 import {
   INCOMPLETE_SESSION_REASON_LABELS,
@@ -88,7 +90,7 @@ import {
   historyTerminalLabel,
   performedWorkingSetIds,
 } from "@/lib/history-workout-evidence";
-import { buildWorkoutSummaryViewModel } from "@/lib/workout-summary";
+import { buildWorkoutSummaryViewModel, describePlannedWork } from "@/lib/workout-summary";
 import {
   buildPostWorkoutSessionResultInsight,
   type ExactComparableWorkoutEvidence,
@@ -152,9 +154,6 @@ function completedDurationSummary(input: {
   return `Active time unavailable · wall clock ${wallClock}${legacy}`;
 }
 
-const REVIEW_RECOMMENDATION_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 export default async function SessionDetailPage(
   props: PageProps<"/history/[id]">
 ) {
@@ -170,14 +169,10 @@ export default async function SessionDetailPage(
   const evidenceTier = parseHistoryExerciseEvidenceTier(
     searchParams.evidenceTier,
   );
-  const reviewRecommendationId = firstSearchParam(
-    searchParams.recommendationId,
-  );
-  const reviewReturnHref =
-    firstSearchParam(searchParams.returnTo) === "review" &&
-    REVIEW_RECOMMENDATION_ID.test(reviewRecommendationId ?? "")
-      ? `/coach#recommendation-${reviewRecommendationId}`
-      : null;
+  const reviewAnchor = firstSearchParam(searchParams.returnTo) === "review"
+    ? reviewDecisionAnchor(firstSearchParam(searchParams.recommendationId))
+    : null;
+  const reviewReturnHref = reviewAnchor ? "/coach#" + reviewAnchor : null;
   const historyHref = buildHistoryHref(
     {
       range: historyRange,
@@ -187,14 +182,27 @@ export default async function SessionDetailPage(
       calendarDate,
       exerciseId,
       evidenceTier,
+      evidencePage: parseHistoryEvidencePage(searchParams.evidencePage),
     },
-    { focusCalendar: historyView === "calendar" }
+    { focusCalendar: historyView === "calendar", returnRow: searchParams.returnRow }
   );
 
   const user = await getCurrentUser();
   const db = await getDb();
 
   const session = await db.query.workoutSessions.findFirst({
+    // The original receipt survives note edits and timing corrections. A
+    // duplicate, missing or malformed receipt cannot confirm a device copy.
+    extras: {
+      finishReceipt: sql<string | null>`(
+        SELECT CASE WHEN count(*) = 1 THEN min(a.cause_ref->>'finishCommandHash') END
+          FROM audit_logs a
+         WHERE a.user_id = ${user.id}::uuid
+           AND a.entity_id = ${id.toLowerCase()}
+           AND a.entity_type = 'workout_session'
+           AND a.action = 'session.complete'
+      )`.as("finish_receipt"),
+    },
     where: and(
       eq(workoutSessions.id, id),
       eq(workoutSessions.userId, user.id),
@@ -409,10 +417,7 @@ export default async function SessionDetailPage(
       reason: session.completionReason,
     },
   );
-  const provenanceFacet = classifyHistoryProvenance({
-    source: session.source,
-    importBatchId: session.importBatchId,
-  });
+  const provenanceFacet = classifyHistoryProvenance(session);
 
   const activeSetIds = new Set(visibleSetIds);
   const performedWorkingSetIdSet = performedWorkingSetIds(
@@ -730,6 +735,11 @@ export default async function SessionDetailPage(
     terminalLabel: historyTerminalLabel(terminalState),
     performedExerciseCount,
     workingSetCount: totalSets,
+    plannedWork: describePlannedWork(
+      session.occurrences,
+      performedWorkingSetIdSet,
+      targetOutcomes.unknown,
+    ),
     warmupCount: performedWarmups.length,
     durationSummary,
     durationExcluded,
@@ -739,6 +749,7 @@ export default async function SessionDetailPage(
     setExceptionEvidenceCount,
     explicitNoIssueEvidenceCount,
     painEvidenceUnknown,
+    hasUnclearPainEntry: painEvidenceUnknown && classifiedPainEvidence.length > 0,
     correctionLabel: HISTORY_CORRECTION_LABELS[workoutCorrectionFacet],
     hasCorrections: workoutCorrectionFacet !== "original",
     provenanceLabel: HISTORY_PROVENANCE_LABELS[provenanceFacet],
@@ -792,6 +803,15 @@ export default async function SessionDetailPage(
       data-ui-core-surface="post-workout"
       className="athlete-workflow mx-auto flex max-w-5xl flex-col gap-4 p-4 sm:p-6 lg:p-8"
     >
+      {session.status === "completed" && (
+        <WorkoutFinishCopy
+          key={session.id}
+          ownerId={user.id}
+          sessionId={session.id}
+          receipt={session.finishReceipt && /^[a-f0-9]{64}$/.test(session.finishReceipt)
+            ? session.finishReceipt : null}
+        />
+      )}
       <ContextualNoteScope
         value={{
           scopeId: `history-workout:${session.id}`,
@@ -1095,14 +1115,14 @@ export default async function SessionDetailPage(
                         key={s.id}
                         id={`performed-set-${s.id}`}
                         data-ui-surface="inset"
-                        className="ui-surface px-3 py-2.5"
+                        className="ui-surface scroll-mt-6 px-3 py-2.5"
                       >
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                           <span className="font-medium text-muted-foreground">
                             {setPosition?.label ?? `Set ${s.setNo}`}
                           </span>
                           <span className="ml-auto flex items-center gap-1.5 font-semibold text-foreground" data-ui-essential="true">
-                            {formatSetMetric(s, {
+                            {formatHistorySetMeasurement(s, {
                               countingBasis: displayCountingBasis,
                               loadSemantics:
                                 s.performedSemanticsVersion === 1
@@ -1121,7 +1141,12 @@ export default async function SessionDetailPage(
                             )}
                             {targetOutcome != null ? (
                               <Badge variant="outline">
-                                Planned target: {targetOutcome}
+                                {{
+                                  below: "Below target",
+                                  at: "At target",
+                                  above: "Above target",
+                                  unknown: "Target comparison unavailable",
+                                }[targetOutcome]}
                               </Badge>
                             ) : null}
                           </span>
@@ -1679,7 +1704,7 @@ export default async function SessionDetailPage(
                   {exercise.exercise.name} · source set {set.setNo}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {formatSetMetric(set, {
+                  {formatHistorySetMeasurement(set, {
                     countingBasis: resolveFrozenCountingBasis({
                       semanticsVersion:
                         exercise.prescribedSemanticsVersion === 1 &&
@@ -1777,61 +1802,6 @@ export default async function SessionDetailPage(
       </TechnicalRecordDetails>
     </main>
   );
-}
-
-function formatSetMetric(set: {
-    weight: number | null;
-    weightUnit: "lb" | "kg" | null;
-    reps: number | null;
-    distanceKm: number | null;
-    durationSeconds: number | null;
-    metricType: string;
-}, options: {
-  countingBasis: CountingBasis;
-  loadSemantics: string | null;
-} = { countingBasis: "unknown", loadSemantics: null }) {
-  const parts: string[] = [];
-  if (set.distanceKm != null) parts.push(`${set.distanceKm} km`);
-  if (set.metricType === "weight_duration_per_side") {
-    parts.push(`${set.weight ?? "Load unknown"} ${set.weightUnit ?? ""} · ${set.durationSeconds ?? "Time unknown"} sec/side (both sides)`);
-  } else if (set.durationSeconds != null && set.metricType === "duration") {
-    parts.push(formatNonLoadQuantity({
-      measurementKind: "duration",
-      value: set.durationSeconds,
-      countingBasis: options.countingBasis,
-    }));
-  } else if (set.durationSeconds != null) {
-    const minutes = Math.floor(set.durationSeconds / 60);
-    const seconds = set.durationSeconds % 60;
-    parts.push(`${minutes}:${String(seconds).padStart(2, "0")}`);
-  }
-  if (set.reps != null) {
-    const repetitionBasisSuffix = options.countingBasis === "unknown"
-      ? " (repetition counting basis unknown)"
-      : "";
-    const reps = `${set.reps} rep${set.reps === 1 ? "" : "s"}${repetitionBasisSuffix}`;
-    parts.push(
-      set.metricType === "assisted_reps" && set.weight != null
-        ? `Assistance: ${set.weight} ${requiredWeightUnit(set.weightUnit)} · ${reps}`
-        : set.weight != null
-        ? `${set.weight} ${requiredWeightUnit(set.weightUnit)} × ${reps}`
-        : formatNonLoadQuantity({
-            measurementKind:
-              options.loadSemantics === "bodyweight"
-                ? "bodyweight_repetitions"
-                : "repetitions",
-            value: set.reps,
-            countingBasis: options.countingBasis,
-          })
-    );
-  }
-  if (!parts.length) return set.metricType === "activity" ? "Completed" : "No numeric metric";
-  return parts.join(" · ");
-}
-
-function requiredWeightUnit(unit: "lb" | "kg" | null): "lb" | "kg" {
-  if (!unit) throw new Error("A weighted set is missing its recorded unit.");
-  return unit;
 }
 
 function occurrenceOutcomeLabel(outcome: string) {

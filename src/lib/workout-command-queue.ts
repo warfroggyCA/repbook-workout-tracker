@@ -27,6 +27,7 @@ import {
   type LiveCoachOutboxEntry,
 } from "@/lib/live-coach-outbox";
 import { deploymentRecoveryRequired } from "@/lib/deployment-recovery";
+import { captureDeviceSession } from "@/lib/device-session";
 
 /** One delivery queue over the existing durable, versioned storage adapters.
  * Reading this union never migrates, rewrites or discards a retained command.
@@ -35,8 +36,8 @@ export type WorkoutCommand =
   | { kind: "set"; entry: WorkoutSetOutboxEntry }
   | { kind: "selection"; entry: EquipmentSelectionOutboxEntry }
   | { kind: "occurrence"; entry: OccurrenceMutationOutboxEntry }
-  | { kind: "note"; entry: ContextualNoteOutboxEntry }
-  | { kind: "coach"; entry: LiveCoachOutboxEntry };
+  | { kind: "note"; entry: ContextualNoteOutboxEntry; ambiguous?: true }
+  | { kind: "coach"; entry: LiveCoachOutboxEntry; ambiguous?: true };
 
 function compare(a: WorkoutCommand, b: WorkoutCommand) {
   return (
@@ -46,7 +47,32 @@ function compare(a: WorkoutCommand, b: WorkoutCommand) {
   );
 }
 
+// A parser can retain the first copy and quarantine a duplicate. Keep both
+// available for review without blocking independent work behind either copy.
+function ambiguousObservationKeys(snapshot: {
+  entries: readonly { clientKey: string }[];
+  quarantined: readonly { raw: unknown }[];
+}) {
+  const ambiguous = new Set<string>();
+  const seen = new Set<string>();
+  for (const entry of snapshot.entries) {
+    const key = entry.clientKey.toLowerCase();
+    if (seen.has(key)) ambiguous.add(key);
+    seen.add(key);
+  }
+  for (const { raw } of snapshot.quarantined) {
+    if (raw && typeof raw === "object" && "clientKey" in raw && typeof raw.clientKey === "string") {
+      ambiguous.add(raw.clientKey.toLowerCase());
+    }
+  }
+  return ambiguous;
+}
+
 export function readWorkoutCommandQueue(ownerId: string): WorkoutCommand[] {
+  const notes = getContextualNoteOutboxSnapshot(ownerId);
+  const coach = getLiveCoachOutboxSnapshot();
+  const ambiguousNotes = ambiguousObservationKeys(notes);
+  const ambiguousMessages = ambiguousObservationKeys(coach);
   return [
     ...getWorkoutSetOutboxSnapshot().entries.map((entry) => ({
       kind: "set" as const,
@@ -60,13 +86,15 @@ export function readWorkoutCommandQueue(ownerId: string): WorkoutCommand[] {
       kind: "occurrence" as const,
       entry,
     })),
-    ...getContextualNoteOutboxSnapshot(ownerId).entries.map((entry) => ({
+    ...notes.entries.map((entry) => ({
       kind: "note" as const,
       entry,
+      ...(ambiguousNotes.has(entry.clientKey.toLowerCase()) ? { ambiguous: true as const } : {}),
     })),
-    ...getLiveCoachOutboxSnapshot().entries.map((entry) => ({
+    ...coach.entries.map((entry) => ({
       kind: "coach" as const,
       entry,
+      ...(ambiguousMessages.has(entry.clientKey.toLowerCase()) ? { ambiguous: true as const } : {}),
     })),
   ]
     .filter((command) => command.entry.ownerId === ownerId)
@@ -74,6 +102,7 @@ export function readWorkoutCommandQueue(ownerId: string): WorkoutCommand[] {
 }
 
 function ready(command: WorkoutCommand, now: number) {
+  if ("ambiguous" in command && command.ambiguous) return false;
   return (
     command.entry.status !== "needs_attention" &&
     (command.entry.status === "syncing" ||
@@ -202,34 +231,30 @@ export function workoutCommandQueuePauseReason(ownerId: string): string | null {
   return null;
 }
 
-/** Called by every transport, including direct retry callers. The candidate is
- * re-read after acquiring the real cross-tab lock, never from a React snapshot.
- */
+/** A transport can wait on a second storage lock. Check the original sign-in
+ * after each wait and immediately before sending. A request already sent must
+ * still process its exact receipt, even if sign-out happened in the meantime. */
 export async function deliverNextWorkoutCommand<T>(
   ownerId: string,
   accepts: (command: WorkoutCommand) => boolean,
-  deliver: (command: WorkoutCommand) => Promise<T>,
+  deliver: (command: WorkoutCommand, canDispatch: () => boolean) => Promise<T>,
 ): Promise<T | null> {
+  const stillCurrent = captureDeviceSession();
+  const canDispatch = () => stillCurrent() && !deploymentRecoveryRequired() && navigator.onLine;
   if (
     !workoutCommandDeliveryLockSupported() ||
-    deploymentRecoveryRequired() ||
-    !navigator.onLine ||
+    !canDispatch() ||
     workoutCommandQueuePauseReason(ownerId)
   )
     return null;
   return withWorkoutCommandDeliveryLock(ownerId, async () => {
-    if (
-      deploymentRecoveryRequired() ||
-      !navigator.onLine ||
-      workoutCommandQueuePauseReason(ownerId)
-    )
-      return null;
+    if (!canDispatch() || workoutCommandQueuePauseReason(ownerId)) return null;
     const command = nextQueuedWorkoutCommand(
       ownerId,
       readWorkoutCommandQueue(ownerId),
     );
     if (!command || !accepts(command)) return null;
-    return deliver(command);
+    return deliver(command, canDispatch);
   });
 }
 

@@ -1,3 +1,5 @@
+import { canReviewQuarantinedCopy } from "@/lib/outbox-quarantine";
+import { captureDeviceSession, changedDeviceSession } from "@/lib/device-session";
 import {
   PERFORMED_LOAD_SEMANTICS,
   SUPPORTED_SET_WRITER_METRICS,
@@ -50,6 +52,19 @@ export type EquipmentSelectionAcknowledgement = {
   occurrenceStates?: Array<{ id: string; revision: number }>;
   acknowledgedAtISO: string;
 };
+
+type EquipmentSelectionScope = Pick<
+  EquipmentSelectionAcknowledgement, "ownerId" | "sessionId" | "sessionExerciseId"
+>;
+
+export function sameEquipmentSelectionScope(
+  left: EquipmentSelectionScope,
+  right: EquipmentSelectionScope,
+) {
+  return left.ownerId === right.ownerId &&
+    left.sessionId === right.sessionId &&
+    left.sessionExerciseId === right.sessionExerciseId;
+}
 
 /**
  * The latest acknowledged explicit rest decision for one workout. Retained
@@ -383,7 +398,9 @@ function resolveAcknowledgedEquipmentDependency(
       const parsed: unknown = raw == null ? null : JSON.parse(raw);
       const live = isRecord(parsed) && Array.isArray(parsed.entries) &&
         parsed.entries.some(
-          (entry) => isRecord(entry) && entry.clientKey === dependency,
+          (entry) => isRecord(entry) && entry.clientKey === dependency &&
+            entry.ownerId === input.ownerId && entry.sessionId === input.sessionId &&
+            entry.sessionExerciseId === input.sessionExerciseId,
         );
       if (live) return input;
     } catch {
@@ -394,11 +411,7 @@ function resolveAcknowledgedEquipmentDependency(
         "The equipment choice changed before this set could be retained. Review the current setup and log the set again.",
     };
   }
-  if (
-    acknowledgement.ownerId !== input.ownerId ||
-    acknowledgement.sessionId !== input.sessionId ||
-    acknowledgement.sessionExerciseId !== input.sessionExerciseId
-  ) {
+  if (!sameEquipmentSelectionScope(acknowledgement, input)) {
     return { reason: "The acknowledged equipment choice belongs to different workout values." };
   }
   if (acknowledgement.snapshotId == null) {
@@ -1457,14 +1470,16 @@ export function removeWorkoutSetOutboxEntriesForOwner(
 export function discardQuarantinedWorkoutSetOutboxEntry(
   storage: WorkoutSetOutboxStorage,
   quarantineKey: string,
-  expectedRaw: unknown
+  expectedRaw: unknown,
+  ownerId: string,
 ): MutationResult {
   const current = readWorkoutSetOutbox(storage);
   if (current.error) return { ok: false, reason: current.error };
   const selected = current.quarantined.find(
     (item) => item.quarantineKey === quarantineKey
   );
-  if (!selected || !hasSameRawValue(selected.raw, expectedRaw)) {
+  if (!selected || !canReviewQuarantinedCopy(selected.raw, ownerId) ||
+      !hasSameRawValue(selected.raw, expectedRaw)) {
     return {
       ok: false,
       reason: "The quarantined saved set changed before it could be discarded.",
@@ -1522,14 +1537,14 @@ export function nextWorkoutSetOutboxEntry(
  * selection command. The caller holds the shared browser outbox lock.
  */
 export function bindWorkoutSetsToEquipmentSelectionUnlocked(
-  selectionClientKey: string,
+  selection: EquipmentSelectionScope & { clientKey: string },
   snapshotId: string | null,
   occurrenceStates: ReadonlyArray<{ id: string; revision: number }> = [],
 ) {
   return unlockedBrowserMutation((storage) =>
     bindWorkoutSetEntriesToEquipmentSelection(
       storage,
-      selectionClientKey,
+      selection,
       snapshotId,
       occurrenceStates,
     )
@@ -1538,15 +1553,16 @@ export function bindWorkoutSetsToEquipmentSelectionUnlocked(
 
 export function bindWorkoutSetEntriesToEquipmentSelection(
   storage: WorkoutSetOutboxStorage,
-  selectionClientKey: string,
+  selection: EquipmentSelectionScope & { clientKey: string },
   snapshotId: string | null,
   occurrenceStates: ReadonlyArray<{ id: string; revision: number }> = [],
 ) {
     const current = readWorkoutSetOutbox(storage);
     if (current.error) return { ok: false as const, reason: current.error };
-    const dependents = current.entries.filter(
-      (entry) => entry.equipmentSelectionClientKey === selectionClientKey,
-    );
+    const dependsOnSelection = (entry: WorkoutSetOutboxEntry) =>
+      entry.equipmentSelectionClientKey === selection.clientKey &&
+      sameEquipmentSelectionScope(entry, selection);
+    const dependents = current.entries.filter(dependsOnSelection);
     if (dependents.length === 0) return { ok: true as const, entry: null };
     if (snapshotId == null) {
       return {
@@ -1561,7 +1577,7 @@ export function bindWorkoutSetEntriesToEquipmentSelection(
       writeWorkoutSetOutbox(
         storage,
         current.entries.map((entry) =>
-          entry.equipmentSelectionClientKey === selectionClientKey
+          dependsOnSelection(entry)
             ? {
                 ...entry,
                 equipmentSelectionClientKey: null,
@@ -1718,6 +1734,16 @@ export function recordWorkoutSetTransientFailure(clientKey: string, reason: stri
   );
 }
 
+// A stale Server Action was never dispatched. Keep the connection failure
+// count intact and let a fresh document replay the already queued command.
+export function deferWorkoutSetForUpdateUnlocked(clientKey: string, reason: string) {
+  return unlockedBrowserMutation((storage) =>
+    replaceEntry(storage, clientKey, (entry) => ({
+      ...entry, nextAttemptAtISO: null, lastError: reason.slice(0, 500),
+    })),
+  );
+}
+
 export function recordWorkoutSetTransientFailureUnlocked(
   clientKey: string,
   reason: string
@@ -1753,6 +1779,10 @@ export function recordWorkoutSetNeedsAttentionUnlocked(
 
 export function retryWorkoutSet(clientKey: string) {
   return browserMutation((storage) => retryWorkoutSetOutboxEntry(storage, clientKey));
+}
+
+export function retryWorkoutSetUnlocked(clientKey: string) {
+  return unlockedBrowserMutation((storage) => retryWorkoutSetOutboxEntry(storage, clientKey));
 }
 
 export function releaseWorkoutSetOrderBlocker(
@@ -1805,27 +1835,39 @@ export function removeWorkoutSet(clientKey: string) {
 const DISCARD_TIMER_FAILURE =
   "Repbook could not safely clear this set's rest timer. The set is still retained on this device; try again.";
 
-export async function discardWorkoutSetDeviceCopy(
+export async function discardWorkoutSetDeviceCopyUnlocked(
   storage: WorkoutSetOutboxStorage & RestTimerStorage,
   entry: Pick<
     WorkoutSetOutboxEntry,
     "clientKey" | "ownerId" | "sessionId"
   >,
+  stillCurrent?: () => boolean,
 ) {
-  return withOutboxLock(async () => {
-    const cleared = await clearRestTimerForExactSourceClientKey(
-      storage,
-      { ownerId: entry.ownerId, sessionId: entry.sessionId },
-      entry.clientKey,
-    );
-    if (cleared === "storage_error") {
-      return { ok: false, reason: DISCARD_TIMER_FAILURE } as const;
-    }
-    return applyBrowserMutation(
-      storage,
-      (current) => removeWorkoutSetOutboxEntry(current, entry.clientKey),
-    );
-  });
+  const cleared = await clearRestTimerForExactSourceClientKey(
+    storage,
+    { ownerId: entry.ownerId, sessionId: entry.sessionId },
+    entry.clientKey,
+    stillCurrent,
+  );
+  if (cleared === "cancelled" || (stillCurrent && !stillCurrent())) {
+    return { ok: false, reason: "The review changed. Check the current device copy." } as const;
+  }
+  if (cleared === "storage_error") {
+    return { ok: false, reason: DISCARD_TIMER_FAILURE } as const;
+  }
+  return applyBrowserMutation(
+    storage,
+    (current) => removeWorkoutSetOutboxEntryForSession(
+      current, entry.ownerId, entry.sessionId, entry.clientKey,
+    ),
+  );
+}
+
+export function discardWorkoutSetDeviceCopy(
+  storage: WorkoutSetOutboxStorage & RestTimerStorage,
+  entry: Pick<WorkoutSetOutboxEntry, "clientKey" | "ownerId" | "sessionId">,
+) {
+  return withOutboxLock(() => discardWorkoutSetDeviceCopyUnlocked(storage, entry));
 }
 
 export function removeWorkoutSetForOwner(ownerId: string, clientKey: string) {
@@ -1848,29 +1890,34 @@ export function removeWorkoutSetsForOwner(ownerId: string) {
 
 export function discardQuarantinedWorkoutSet(
   quarantineKey: string,
-  expectedRaw: unknown
+  expectedRaw: unknown,
+  ownerId: string,
 ) {
-  return browserMutation((storage) =>
+  const stillCurrent = captureDeviceSession();
+  return browserMutation((storage) => !stillCurrent() ? changedDeviceSession :
     discardQuarantinedWorkoutSetOutboxEntry(
       storage,
       quarantineKey,
-      expectedRaw
+      expectedRaw,
+      ownerId,
     )
   );
 }
 
+const STORAGE_UNAVAILABLE: WorkoutSetOutboxSnapshot = {
+  ...EMPTY_SNAPSHOT,
+  error: "This browser would not open the saved set queue.",
+};
+
 export function getWorkoutSetOutboxSnapshot(): WorkoutSetOutboxSnapshot {
+  if (typeof window === "undefined") return EMPTY_SNAPSHOT;
   const storage = browserStorage();
-  if (!storage) return EMPTY_SNAPSHOT;
+  if (!storage) return STORAGE_UNAVAILABLE;
   let raw: string | null;
   try {
     raw = storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY);
   } catch {
-    return {
-      entries: [],
-      quarantined: [],
-      error: "This browser would not open the saved set queue.",
-    };
+    return STORAGE_UNAVAILABLE;
   }
   if (raw === cachedRaw) return cachedSnapshot;
   cachedRaw = raw;

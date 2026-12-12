@@ -1,6 +1,14 @@
 "use client";
 
-import { deliverNextWorkoutCommand, wakeWorkoutCommandQueue } from "@/lib/workout-command-queue";
+import { matchesDeviceSave, recoverDeviceSave } from "@/lib/device-save-recovery";
+import { canReviewQuarantinedCopy } from "@/lib/outbox-quarantine";
+import {
+  deliverNextWorkoutCommand,
+  nextQueuedWorkoutCommand,
+  readWorkoutCommandQueue,
+  wakeWorkoutCommandQueue,
+  workoutCommandQueuePauseReason,
+} from "@/lib/workout-command-queue";
 
 import {
   useEffect,
@@ -34,15 +42,14 @@ import {
   getWorkoutSetOutboxServerSnapshot,
   getWorkoutSetOutboxSnapshot,
   laterWorkoutSetRestIntentClientKeys,
-  discardWorkoutSetDeviceCopy,
   discardQuarantinedWorkoutSet,
+  deferWorkoutSetForUpdateUnlocked,
   publishWorkoutSetOutboxEvent,
   recordWorkoutSetNeedsAttentionUnlocked,
   recordWorkoutRestIntentReceipt,
   recordWorkoutSetTransientFailureUnlocked,
   releaseWorkoutSetOrderBlockerOutboxEntry,
   removeWorkoutSetUnlocked,
-  retryWorkoutSet,
   subscribeToWorkoutSetOutbox,
   WORKOUT_SET_OUTBOX_CHANGE_EVENT,
   withOutboxLock,
@@ -55,15 +62,13 @@ import {
 } from "@/lib/workout-set-outbox";
 import {
   acknowledgeEquipmentSelectionUnlocked,
+  deferEquipmentSelectionForUpdateUnlocked,
   discardQuarantinedEquipmentSelection,
   getEquipmentSelectionOutboxServerSnapshot,
   getEquipmentSelectionOutboxSnapshot,
   markEquipmentSelectionNeedsAttentionUnlocked,
   markEquipmentSelectionTransientFailureUnlocked,
-  nextWorkoutCommand,
   publishEquipmentSelectionOutboxEvent,
-  removeEquipmentSelection,
-  retryEquipmentSelection,
   subscribeToEquipmentSelectionOutbox,
   type EquipmentSelectionOutboxEntry,
   type QuarantinedEquipmentSelection,
@@ -74,13 +79,8 @@ import {
   createRestTimer,
   writeRestTimer,
 } from "@/lib/rest-timer";
-import { effortChoiceForLegacyRpe } from "@/lib/active-workout-language";
+import { formatRetainedContext, formatRetainedMeasurement, REVIEW_WORKOUT_SET_COPY } from "@/lib/workout-recovery";
 import { WORKOUT_SET_OUTBOX_OFFSET_CLASS_NAME } from "@/lib/active-workout-layout";
-import {
-  LIMITATION_CAUSE_LABELS,
-  TECHNIQUE_ISSUE_LABELS,
-} from "@/lib/set-exception-context";
-import { formatPainEvidence } from "@/lib/pain-evidence";
 import {
   DOCUMENT_ACTION_DEADLINE_MS,
   deploymentRecoveryRequired,
@@ -146,48 +146,8 @@ export async function reconcileRetainedWorkoutRestIntents(ownerId: string) {
   });
 }
 
-function formatRetainedContext(entry: WorkoutSetOutboxEntry) {
-  const context: string[] = [];
-  if (entry.rir != null) context.push(`RIR ${entry.rir}`);
-  if (entry.rpe != null) {
-    const category = effortChoiceForLegacyRpe(entry.rpe);
-    context.push(category
-      ? `${category.label} (RPE ${entry.rpe})`
-      : `RPE ${entry.rpe}`);
-  }
-  if (entry.techniqueIssue != null) {
-    context.push(`Technique: ${TECHNIQUE_ISSUE_LABELS[entry.techniqueIssue]}`);
-  }
-  if (entry.limitationCause != null) {
-    context.push(`Limited by: ${LIMITATION_CAUSE_LABELS[entry.limitationCause]}`);
-  }
-  if (entry.pain != null) {
-    context.push(formatPainEvidence({ ...entry.pain, source: "set_exception" }));
-  }
-  return context.length === 0 ? "" : ` · ${context.join(" · ")}`;
-}
-
 function formatRetainedWorkout(entry: WorkoutSetOutboxEntry) {
   return entry.workoutName ?? `Workout ${entry.sessionId.slice(0, 8)}`;
-}
-
-function formatRetainedMeasurement(entry: WorkoutSetOutboxEntry) {
-  if (entry.metricType === "weight_duration_per_side") return `${entry.weight} ${entry.weightUnit} · ${entry.durationSeconds} sec/side`;
-  if (entry.metricType === "duration") {
-    return `${entry.durationSeconds} sec`;
-  }
-  if (entry.metricType === "distance_duration") {
-    return entry.durationSeconds == null
-      ? `${entry.distanceKm} km`
-      : `${entry.distanceKm} km · ${entry.durationSeconds} sec`;
-  }
-  const repetitions = `${entry.reps} reps`;
-  if (entry.metricType === "assisted_reps") {
-    return `Assistance: ${entry.weight} ${entry.weightUnit} · ${repetitions}`;
-  }
-  return entry.weight == null
-    ? repetitions
-    : `${entry.weight} ${entry.weightUnit} × ${repetitions}`;
 }
 
 function serverSetCommand(entry: WorkoutSetOutboxEntry): LogSetInput {
@@ -249,15 +209,16 @@ export async function syncNextEntry(
   let attempted = false;
   let queuedDrainReady: boolean | undefined;
   try {
-    await deliverNextWorkoutCommand(ownerId, command => command.kind === "set" || command.kind === "selection", async (queued) => {
+    await deliverNextWorkoutCommand(ownerId, command => command.kind === "set" || command.kind === "selection", async (queued, canDispatch) => {
       const command = await withOutboxLock(() => {
-        const selected = nextWorkoutCommand(
-          ownerId,
-          getWorkoutSetOutboxSnapshot().entries,
-          getEquipmentSelectionOutboxSnapshot().entries,
-        );
+        // Recheck the same cross-queue barriers after waiting for the write
+        // lock. A blocked set in another session must not starve this one.
+        if (!canDispatch() || workoutCommandQueuePauseReason(ownerId)) return null;
+        const selected = nextQueuedWorkoutCommand(ownerId, readWorkoutCommandQueue(ownerId));
         if (
-          !selected || selected.kind !== queued.kind || selected.entry.clientKey !== queued.entry.clientKey ||
+          !selected || (selected.kind !== "set" && selected.kind !== "selection") ||
+          selected.kind !== queued.kind || selected.entry.clientKey !== queued.entry.clientKey ||
+          !matchesDeviceSave(queued) ||
           (typeof navigator !== "undefined" && !navigator.onLine)
         ) {
           return null;
@@ -284,7 +245,7 @@ export async function syncNextEntry(
         }
         return selected;
       });
-      if (!command) return;
+      if (!command || !canDispatch()) return;
 
       if (command.kind === "selection") {
         const entry = command.entry;
@@ -297,6 +258,7 @@ export async function syncNextEntry(
                     sessionExerciseId: entry.sessionExerciseId,
                     equipmentItemId: entry.equipmentItemId!,
                     attachmentItemId: entry.attachmentItemId,
+                    ...(entry.expectedCableRevision && { expectedCableRevision: entry.expectedCableRevision }),
                     expectedCurrentSnapshotId:
                       entry.expectedCurrentSnapshotId,
                     clientKey: entry.clientKey,
@@ -313,15 +275,22 @@ export async function syncNextEntry(
             actionDeadlineMs,
           );
           await withOutboxLock(() => {
+            if (!matchesDeviceSave(command)) return;
             if (
               result.outcome === "applied" ||
               result.outcome === "no_change" ||
               result.outcome === "replayed"
             ) {
+              // A replay may report a newer selection (including a clear).
+              // Its revisions cannot authorize sets queued for the old setup.
+              const currentSnapshotId = result.currentSnapshotId === undefined
+                ? result.snapshotId
+                : result.currentSnapshotId;
+              const boundStates = currentSnapshotId === result.snapshotId ? result.occurrenceStates : [];
               const bound = bindWorkoutSetsToEquipmentSelectionUnlocked(
-                entry.clientKey,
+                entry,
                 result.snapshotId,
-                result.occurrenceStates,
+                boundStates,
               );
               if (!bound.ok) {
                 markEquipmentSelectionNeedsAttentionUnlocked(
@@ -338,7 +307,7 @@ export async function syncNextEntry(
               const acknowledged = acknowledgeEquipmentSelectionUnlocked(
                 entry.clientKey,
                 result.snapshotId,
-                result.occurrenceStates,
+                boundStates,
               );
               if (!acknowledged.ok) {
                 markEquipmentSelectionNeedsAttentionUnlocked(
@@ -351,13 +320,13 @@ export async function syncNextEntry(
                 type: "saved",
                 clientKey: entry.clientKey,
                 sessionExerciseId: entry.sessionExerciseId,
-                snapshotId: result.snapshotId,
+                snapshotId: currentSnapshotId,
                 occurrenceStates: result.occurrenceStates,
               });
               return;
             }
             const reason = result.outcome === "stale"
-              ? "The equipment setup changed elsewhere. Refresh before retrying this choice."
+              ? "Check your unsaved sets, then refresh and choose the equipment again."
               : result.outcome === "not_active"
                 ? "This workout is no longer active."
                 : result.outcome === "conflict"
@@ -378,14 +347,17 @@ export async function syncNextEntry(
           if (timedOut) reportDocumentActionTimeout();
           const deploymentMismatch = !timedOut && reportDeploymentMismatch(error);
           await withOutboxLock(() => {
-            markEquipmentSelectionTransientFailureUnlocked(
-              entry.clientKey,
-              timedOut
-                ? TIMED_OUT_EQUIPMENT_FAILURE
-                : deploymentMismatch
-                  ? UPDATED_EQUIPMENT_FAILURE
+            if (!matchesDeviceSave(command)) return;
+            if (deploymentMismatch) {
+              deferEquipmentSelectionForUpdateUnlocked(entry.clientKey, UPDATED_EQUIPMENT_FAILURE);
+            } else {
+              markEquipmentSelectionTransientFailureUnlocked(
+                entry.clientKey,
+                timedOut
+                  ? TIMED_OUT_EQUIPMENT_FAILURE
                   : "The server could not be reached. This equipment choice will retry automatically.",
-            );
+              );
+            }
             publishEquipmentSelectionOutboxEvent({
               type: "failed",
               clientKey: entry.clientKey,
@@ -403,6 +375,7 @@ export async function syncNextEntry(
         );
         if (result.outcome !== "saved") {
           await withOutboxLock(() => {
+            if (!matchesDeviceSave(command)) return;
             const orderBlocker = result.outcome === "set_order_conflict"
               ? result.blocker
               : null;
@@ -466,6 +439,7 @@ export async function syncNextEntry(
           return;
         }
         await withOutboxLock(async () => {
+          if (!matchesDeviceSave(command)) return;
           let restPersisted = true;
           const retainedEntries = getWorkoutSetOutboxSnapshot().entries;
           let restIntentReceipt: WorkoutRestIntentReceipt | null = null;
@@ -576,6 +550,7 @@ export async function syncNextEntry(
             });
             return;
           }
+          if (!matchesDeviceSave(command)) return;
           const removed = removeWorkoutSetUnlocked(entry.clientKey);
           if (!removed.ok) {
             recordWorkoutSetNeedsAttentionUnlocked(
@@ -586,6 +561,7 @@ export async function syncNextEntry(
           }
           for (const blockedEntry of getWorkoutSetOutboxSnapshot().entries) {
             if (
+              blockedEntry.ownerId !== ownerId || blockedEntry.sessionId !== entry.sessionId ||
               blockedEntry.orderBlocker?.occurrenceId !== result.occurrenceId
             ) {
               continue;
@@ -611,14 +587,15 @@ export async function syncNextEntry(
         if (timedOut) reportDocumentActionTimeout();
         const deploymentMismatch = !timedOut && reportDeploymentMismatch(error);
         await withOutboxLock(() => {
-          recordWorkoutSetTransientFailureUnlocked(
-            entry.clientKey,
-            timedOut
-              ? TIMED_OUT_SET_FAILURE
-              : deploymentMismatch
-                ? UPDATED_SET_FAILURE
-                : TRANSIENT_SET_FAILURE,
-          );
+          if (!matchesDeviceSave(command)) return;
+          if (deploymentMismatch) {
+            deferWorkoutSetForUpdateUnlocked(entry.clientKey, UPDATED_SET_FAILURE);
+          } else {
+            recordWorkoutSetTransientFailureUnlocked(
+              entry.clientKey,
+              timedOut ? TIMED_OUT_SET_FAILURE : TRANSIENT_SET_FAILURE,
+            );
+          }
           publishWorkoutSetOutboxEvent({
             type: "failed",
             clientKey: entry.clientKey,
@@ -678,11 +655,17 @@ export function WorkoutSetOutboxSync({ ownerId }: { ownerId: string }) {
     void reconcileRetainedWorkoutRestIntents(ownerId);
   }, [entries, ownerId]);
 
+  const quarantinedSets = snapshot.quarantined.filter(
+    ({ raw }) => canReviewQuarantinedCopy(raw, ownerId),
+  );
+  const quarantinedEquipment = equipmentSnapshot.quarantined.filter(
+    ({ raw }) => canReviewQuarantinedCopy(raw, ownerId),
+  );
   const hasWorkoutStatus =
-    entries.length > 0 || snapshot.quarantined.length > 0 || Boolean(snapshot.error);
+    entries.length > 0 || quarantinedSets.length > 0 || Boolean(snapshot.error);
   const hasEquipmentStatus =
     equipmentEntries.length > 0 ||
-    equipmentSnapshot.quarantined.length > 0 ||
+    quarantinedEquipment.length > 0 ||
     Boolean(equipmentSnapshot.error);
 
   if (!hasWorkoutStatus && !hasEquipmentStatus) return null;
@@ -694,15 +677,17 @@ export function WorkoutSetOutboxSync({ ownerId }: { ownerId: string }) {
       className={WORKOUT_DEVICE_STATUS_CLASS_NAME}
     >
       <WorkoutSetOutboxTray
+        ownerId={ownerId}
         entries={entries}
-        quarantined={snapshot.quarantined}
+        quarantined={quarantinedSets}
         storageError={snapshot.error}
         deliverySupported={deliverySupported}
         onWake={wake}
       />
       <EquipmentSelectionOutboxTray
+        ownerId={ownerId}
         entries={equipmentEntries}
-        quarantined={equipmentSnapshot.quarantined}
+        quarantined={quarantinedEquipment}
         storageError={equipmentSnapshot.error}
         deliverySupported={deliverySupported}
         onWake={wake}
@@ -712,12 +697,14 @@ export function WorkoutSetOutboxSync({ ownerId }: { ownerId: string }) {
 }
 
 export function EquipmentSelectionOutboxTray({
+  ownerId,
   entries,
   quarantined,
   storageError,
   deliverySupported = true,
   onWake,
 }: {
+  ownerId: string;
   entries: EquipmentSelectionOutboxEntry[];
   quarantined: QuarantinedEquipmentSelection[];
   storageError: string | null;
@@ -725,7 +712,7 @@ export function EquipmentSelectionOutboxTray({
   onWake: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<(typeof entries)[number] | null>(null);
   const [confirmQuarantine, setConfirmQuarantine] =
     useState<QuarantinedEquipmentSelection | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -736,7 +723,7 @@ export function EquipmentSelectionOutboxTray({
 
   async function discard(entry: EquipmentSelectionOutboxEntry) {
     setActionError(null);
-    const removed = await removeEquipmentSelection(entry.clientKey);
+    const removed = await recoverDeviceSave({ kind: "selection", entry }, "discard");
     if (!removed.ok) {
       setActionError(removed.reason);
       return;
@@ -750,6 +737,7 @@ export function EquipmentSelectionOutboxTray({
     const removed = await discardQuarantinedEquipmentSelection(
       entry.quarantineKey,
       entry.raw,
+      ownerId,
     );
     if (!removed.ok) {
       setActionError(removed.reason);
@@ -870,12 +858,13 @@ export function EquipmentSelectionOutboxTray({
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
                     <Button type="button" size="sm" variant="outline" disabled={!deliverySupported} onClick={async () => {
-                      await retryEquipmentSelection(entry.clientKey);
-                      onWake();
+                      const result = await recoverDeviceSave({ kind: "selection", entry }, "retry");
+                      if (!result.ok) setActionError(result.reason);
+                      else onWake();
                     }}>
                       <RotateCcw className="size-3.5" /> Try now
                     </Button>
-                    {confirmRemove === entry.clientKey ? (
+                    {confirmRemove === entry ? (
                       <>
                         <Button type="button" size="sm" variant="destructive" onClick={() => void discard(entry)}>
                           Discard choice
@@ -885,7 +874,7 @@ export function EquipmentSelectionOutboxTray({
                         </Button>
                       </>
                     ) : (
-                      <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmRemove(entry.clientKey)}>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmRemove(entry)}>
                         <Trash2 className="size-3.5" /> Remove
                       </Button>
                     )}
@@ -900,12 +889,14 @@ export function EquipmentSelectionOutboxTray({
 }
 
 export function WorkoutSetOutboxTray({
+  ownerId,
   entries,
   quarantined,
   storageError,
   deliverySupported = true,
   onWake,
 }: {
+  ownerId: string;
   entries: WorkoutSetOutboxEntry[];
   quarantined: QuarantinedWorkoutSetOutboxEntry[];
   storageError: string | null;
@@ -913,7 +904,7 @@ export function WorkoutSetOutboxTray({
   onWake: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<(typeof entries)[number] | null>(null);
   const [confirmQuarantine, setConfirmQuarantine] =
     useState<QuarantinedWorkoutSetOutboxEntry | null>(null);
   const [quarantineError, setQuarantineError] = useState<string | null>(null);
@@ -946,19 +937,11 @@ export function WorkoutSetOutboxTray({
 
   async function discard(entry: WorkoutSetOutboxEntry) {
     setActionError(null);
-    const removed = await discardWorkoutSetDeviceCopy(
-      window.localStorage,
-      entry,
-    );
+    const removed = await recoverDeviceSave({ kind: "set", entry }, "discard");
     if (!removed.ok) {
       setActionError(removed.reason);
       return;
     }
-    publishWorkoutSetOutboxEvent({
-      type: "discarded",
-      clientKey: entry.clientKey,
-      sessionId: entry.sessionId,
-    });
     setConfirmRemove(null);
   }
 
@@ -966,7 +949,8 @@ export function WorkoutSetOutboxTray({
     setQuarantineError(null);
     const removed = await discardQuarantinedWorkoutSet(
       entry.quarantineKey,
-      entry.raw
+      entry.raw,
+      ownerId,
     );
     if (!removed.ok) {
       setQuarantineError(removed.reason);
@@ -1003,6 +987,7 @@ export function WorkoutSetOutboxTray({
             }
             className="max-w-full shadow-sm"
             aria-label="Open sets waiting to save"
+            id="review-workout-set-copies"
           />
         }
       >
@@ -1176,13 +1161,11 @@ export function WorkoutSetOutboxTray({
                             entry.orderBlocker.kind === "exercise_warmup"
                           ? `/session/${entry.sessionId}#warmup-occurrence-${entry.orderBlocker.occurrenceId}`
                           : `/session/${entry.sessionId}#${entry.orderBlocker.isAddedSet ? "added-set-entry" : "set-entry"}-${entry.orderBlocker.sessionExerciseId}-${entry.orderBlocker.occurrenceId}`
-                        : `/session/${entry.sessionId}#exercise-${entry.sessionExerciseId}`}
+                        : `/session/${entry.sessionId}#retained-set-${entry.clientKey}`}
                       onClick={(event) => {
                         const drawer = event.currentTarget.closest('[role="dialog"]');
-                        if (
-                          entry.orderBlocker &&
-                          window.location.pathname === `/session/${entry.sessionId}`
-                        ) {
+                        const sameWorkout = window.location.pathname === `/session/${entry.sessionId}`;
+                        if (sameWorkout) {
                           event.preventDefault();
                           window.history.replaceState(
                             window.history.state,
@@ -1192,7 +1175,7 @@ export function WorkoutSetOutboxTray({
                           );
                         }
                         handleOpenChange(false);
-                        if (entry.orderBlocker) {
+                        if (sameWorkout) {
                           let remainingFrames = 120;
                           const revealAfterDrawerCloses = () => {
                             if (drawer?.isConnected && remainingFrames > 0) {
@@ -1200,7 +1183,10 @@ export function WorkoutSetOutboxTray({
                               window.requestAnimationFrame(revealAfterDrawerCloses);
                               return;
                             }
-                            window.dispatchEvent(new Event("hashchange"));
+                            if (window.location.pathname !== `/session/${entry.sessionId}`) return;
+                            window.dispatchEvent(entry.orderBlocker
+                              ? new Event("hashchange")
+                              : new CustomEvent(REVIEW_WORKOUT_SET_COPY, { detail: entry.clientKey }));
                           };
                           window.requestAnimationFrame(revealAfterDrawerCloses);
                         }
@@ -1229,14 +1215,15 @@ export function WorkoutSetOutboxTray({
                         variant="outline"
                         disabled={!deliverySupported}
                         onClick={async () => {
-                          await retryWorkoutSet(entry.clientKey);
-                          onWake();
+                          const result = await recoverDeviceSave({ kind: "set", entry }, "retry");
+                          if (!result.ok) setActionError(result.reason);
+                          else onWake();
                         }}
                       >
                         <RotateCcw className="size-3.5" /> Retry save
                       </Button>
                     )}
-                    {confirmRemove === entry.clientKey ? (
+                    {confirmRemove === entry ? (
                       <Button
                         type="button"
                         size="touch"
@@ -1250,13 +1237,13 @@ export function WorkoutSetOutboxTray({
                         type="button"
                         size="touch"
                         variant="ghost"
-                        onClick={() => setConfirmRemove(entry.clientKey)}
+                        onClick={() => setConfirmRemove(entry)}
                       >
                         <Trash2 className="size-3.5" /> Discard device copy
                       </Button>
                     )}
                   </div>
-                  {confirmRemove === entry.clientKey && (
+                  {confirmRemove === entry && (
                     <p className="mt-2 text-xs text-destructive">
                       If your connection dropped, try again first. Discarding
                       removes this unsaved copy from this device. If it had

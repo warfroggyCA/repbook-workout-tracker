@@ -12,7 +12,6 @@ import { EquipmentInventory } from "@/components/equipment/equipment-inventory";
 import { FontSizeControl } from "@/components/settings/font-size-control";
 import { RestAlertPreferenceControl } from "@/components/settings/rest-alert-preference-control";
 import { TestDataControls } from "@/components/history/test-data-controls";
-import { getWorkoutTestDataCount } from "@/services/workout-test-data";
 import { getSampleHistoryArchivePreview } from "@/services/archive";
 import { normalizeFontSize } from "@/lib/font-size";
 import { TimezoneControl } from "@/components/settings/timezone-control";
@@ -39,7 +38,6 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
     equipment,
     plates,
     bars,
-    testSessionCount,
     samplePreview,
     aiHistoryPreview,
   ] = await Promise.all([
@@ -70,7 +68,6 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
     db.query.barbellConfigs.findMany({
       where: eq(barbellConfigs.userId, user.id),
     }),
-    getWorkoutTestDataCount(db, user.id),
     getSampleHistoryArchivePreview(db, user.id),
     getAIHistoryArchivePreview(db, user.id),
   ]);
@@ -90,9 +87,14 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
         <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">
           Settings
         </h1>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-          Control how your record is shown, protected, and managed.
-        </p>
+        <nav aria-label="Settings shortcuts" className="mt-1 flex flex-wrap gap-x-5 text-sm font-medium text-primary">
+          <a href="#settings-equipment-heading" className="inline-flex min-h-11 items-center underline-offset-4 hover:underline">
+            Equipment
+          </a>
+          <a href="#settings-data-heading" className="inline-flex min-h-11 items-center underline-offset-4 hover:underline">
+            Privacy and recovery
+          </a>
+        </nav>
       </header>
 
       <section className="rounded-xl border bg-card p-4 shadow-[var(--shadow-soft)]">
@@ -147,7 +149,7 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
           <h2
             id="settings-equipment-heading"
             tabIndex={-1}
-            className="text-sm font-medium outline-none"
+            className="scroll-mt-6 text-sm font-medium"
           >
             Equipment
           </h2>
@@ -171,7 +173,12 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
       </section>
 
       <section className="rounded-xl border bg-card p-4 shadow-[var(--shadow-soft)]">
-        <h2 className="text-sm font-medium">Data management</h2>
+        <h2 id="settings-data-heading" tabIndex={-1} className="scroll-mt-6 text-sm font-medium">
+          Data management
+        </h2>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+          Manage what Coach keeps, back up your workouts or restore a saved copy.
+        </p>
         <div className="mt-3 divide-y rounded-lg border">
           <div className="flex flex-wrap items-center justify-between gap-3 p-3">
             <span className="text-sm">AI and Coach history</span>
@@ -180,7 +187,7 @@ export default async function SettingsPage(props: PageProps<"/settings">) {
           <div className="flex flex-wrap items-center justify-between gap-3 p-3">
             <span className="text-sm">Test data</span>
             <TestDataControls
-              testSessionCount={testSessionCount}
+              testSessionCount={samplePreview.workouts}
               samplePreview={samplePreview.workouts > 0 ? samplePreview : null}
             />
           </div>

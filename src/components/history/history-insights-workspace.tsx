@@ -106,6 +106,9 @@ function WeeklyWorkload({
                 month: "short",
                 day: "numeric",
               });
+              const loadLabel = week.hasLoadedVolume
+                ? `${number.format(week.volume)} ${unit} weight lifted`
+                : "weight total unavailable";
               const height = week.volume === 0
                 ? 0
                 : Math.max(
@@ -116,9 +119,9 @@ function WeeklyWorkload({
                 <div
                   key={week.weekStartISO}
                   role="img"
-                  aria-label={`Week of ${label}: ${week.sessions} completed workout${week.sessions === 1 ? "" : "s"}, ${week.sets} working sets, ${number.format(week.volume)} ${unit} weight lifted`}
+                  aria-label={`Week of ${label}: ${week.sessions} completed workout${week.sessions === 1 ? "" : "s"}, ${week.sets} working sets, ${loadLabel}`}
                   className="relative flex min-w-0 flex-1 flex-col items-center justify-end"
-                  title={`Week of ${label}: ${week.sessions} workout${week.sessions === 1 ? "" : "s"}, ${week.sets} sets, ${number.format(week.volume)} ${unit}`}
+                  title={`Week of ${label}: ${week.sessions} workout${week.sessions === 1 ? "" : "s"}, ${week.sets} sets, ${loadLabel}`}
                 >
                   <span
                     aria-hidden="true"
@@ -164,6 +167,12 @@ function InsightsOverview({
   context: HistoryContext;
   unit: string;
 }) {
+  const performedTotals = [
+    report.overview.totalReps ? `${number.format(report.overview.totalReps)} total reps` : null,
+    report.overview.timedActivitySeconds ? `${number.format(report.overview.timedActivitySeconds)} sec` : null,
+    report.overview.timedPerSideSeconds ? `${number.format(report.overview.timedPerSideSeconds)} sec per side` : null,
+    report.overview.distanceKm ? `${report.overview.distanceKm} km` : null,
+  ].filter(Boolean).join(" · ");
   const targetCoverageTotal =
     report.overview.targetOutcomes.supported +
     report.overview.targetOutcomes.unknown;
@@ -273,7 +282,7 @@ function InsightsOverview({
           <MetricCard
             label="Working sets"
             value={number.format(report.overview.workingSets)}
-            detail={`${number.format(report.overview.totalReps)} total reps`}
+            detail={performedTotals || "No totals available"}
             icon={Dumbbell}
           />
           <MetricCard
@@ -456,7 +465,8 @@ function InsightsOverview({
               Timed workout activity
             </dt>
             <dd className="mt-1 font-medium tabular-nums">
-              {number.format(report.overview.timedActivityMinutes)} min
+              {number.format(report.overview.timedActivitySeconds)} sec
+              {report.overview.timedPerSideSeconds > 0 && ` · ${number.format(report.overview.timedPerSideSeconds)} sec per side`}
             </dd>
           </div>
           <div>

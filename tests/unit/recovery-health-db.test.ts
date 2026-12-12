@@ -910,6 +910,16 @@ describe("recovery health", () => {
       })
     ).toMatchObject({ status: "passed" });
     expect(await db.select().from(recoveryRuns)).toHaveLength(1);
+
+    const marker = "synthetic-private-provider-error";
+    store.get = async () => { throw new Error(marker); };
+    const failed = await runSnapshotIntegrityCheck(db, userId, { store, keyring });
+    expect(failed.findings).toContainEqual(expect.objectContaining({
+      checkKey: "snapshot.object_readback",
+      details: {},
+    }));
+    expect(JSON.stringify(failed)).not.toContain(marker);
+    expect(JSON.stringify(await db.select().from(integrityFindings))).not.toContain(marker);
   }, 30_000);
 
   it("surfaces stale creation and failed retention tombstones", async () => {
@@ -971,6 +981,7 @@ describe("recovery health", () => {
           checkKey: "snapshot.deletion_failed",
           severity: "error",
           entityId: failedId,
+          details: expect.not.objectContaining({ reason: expect.anything() }),
         }),
       ])
     );

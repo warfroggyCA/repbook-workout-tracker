@@ -79,11 +79,13 @@ export function CoachReview({
 export function CoachAnswerCard({
   answer,
   question,
+  historical,
   createdAt,
   timezone,
 }: {
   answer: CoachingAnswer;
-  question: string;
+  question: string | null;
+  historical: boolean;
   createdAt: Date;
   timezone: string;
 }) {
@@ -93,9 +95,9 @@ export function CoachAnswerCard({
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="mb-1 text-xs font-medium uppercase tracking-wide text-primary">
-              You asked
+              {question ? "You asked" : "Saved answer"}
             </p>
-            <CardTitle>{question}</CardTitle>
+            <CardTitle>{question ?? "The original question is unavailable."}</CardTitle>
           </div>
           <span className="shrink-0 text-xs text-muted-foreground">
             {formatRelativeDay(createdAt, timezone)}
@@ -103,6 +105,11 @@ export function CoachAnswerCard({
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
+        {(historical || question === null) && (
+          <p className="text-sm text-muted-foreground">
+            This saved answer may be out of date. Ask again for an answer based on your current records.
+          </p>
+        )}
         <p className="whitespace-pre-wrap text-sm leading-relaxed">
           {answer.answer}
         </p>

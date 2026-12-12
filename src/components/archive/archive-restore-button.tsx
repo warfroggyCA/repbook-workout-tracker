@@ -1,14 +1,12 @@
 "use client";
 
 import { useTransition } from "react";
-import { useRouter } from "next/navigation";
 import { RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { restoreArchiveOperation } from "@/app/actions/archive";
 import { Button } from "@/components/ui/button";
 
 export function ArchiveRestoreButton({ operationId }: { operationId: string }) {
-  const router = useRouter();
   const [pending, startTransition] = useTransition();
   return (
     <Button
@@ -17,7 +15,10 @@ export function ArchiveRestoreButton({ operationId }: { operationId: string }) {
       disabled={pending}
       onClick={() =>
         startTransition(async () => {
-          const result = await restoreArchiveOperation(operationId);
+          const result = await restoreArchiveOperation(operationId).catch(() => ({
+            ok: false as const,
+            reason: "We couldn’t confirm the restore. Check Archive before trying again.",
+          }));
           if (!result.ok) {
             toast.error(result.reason);
             return;
@@ -25,7 +26,6 @@ export function ArchiveRestoreButton({ operationId }: { operationId: string }) {
           toast.success("Record restored", {
             description: "It is back in its original date and context.",
           });
-          router.refresh();
         })
       }
     >

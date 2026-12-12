@@ -12,6 +12,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@/db";
+import { readIndependentQueries } from "@/db/transaction";
 import { resultRows } from "@/db/result";
 import {
   workoutSessions,
@@ -481,13 +482,13 @@ export async function evaluateSessionProgression(
     rawExposures,
     recommendationState,
     alternatives,
-  ] = await Promise.all([
-    db.query.barbellConfigs.findMany({ where: eq(barbellConfigs.userId, userId) }),
-    db.query.plateInventory.findMany({ where: eq(plateInventory.userId, userId) }),
-    db.query.equipmentItems.findMany({ where: eq(equipmentItems.userId, userId) }),
-    db.query.constraints.findMany({ where: eq(constraintsTable.userId, userId) }),
-    db.query.userProfiles.findFirst({ where: eq(userProfiles.userId, userId) }),
-    db
+  ] = await readIndependentQueries(db, [
+    () => db.query.barbellConfigs.findMany({ where: eq(barbellConfigs.userId, userId) }),
+    () => db.query.plateInventory.findMany({ where: eq(plateInventory.userId, userId) }),
+    () => db.query.equipmentItems.findMany({ where: eq(equipmentItems.userId, userId) }),
+    () => db.query.constraints.findMany({ where: eq(constraintsTable.userId, userId) }),
+    () => db.query.userProfiles.findFirst({ where: eq(userProfiles.userId, userId) }),
+    () => db
       .select({
         id: painLogs.id,
         severity: painLogs.severity,
@@ -517,13 +518,13 @@ export async function evaluateSessionProgression(
         )
       )
       .orderBy(desc(painLogs.createdAt), desc(painLogs.id)),
-    db.query.exercisePrescriptions.findMany({
+    () => db.query.exercisePrescriptions.findMany({
       where: and(
         inArray(exercisePrescriptions.templateExerciseId, slotIds),
         isNull(exercisePrescriptions.supersededById)
       ),
     }),
-    db.execute(sql`
+    () => db.execute(sql`
       WITH requested_slots AS MATERIALIZED (
         SELECT
           current_slot.id AS current_slot_id,
@@ -604,7 +605,7 @@ export async function evaluateSessionProgression(
       WHERE exposure_rank <= 4
       ORDER BY slot_id, exposure_rank, set_no
     `),
-    db.query.recommendations.findMany({
+    () => db.query.recommendations.findMany({
       where: and(
         eq(recommendations.userId, userId),
         isNull(recommendations.archivedAt),
@@ -616,7 +617,7 @@ export async function evaluateSessionProgression(
       ),
       orderBy: desc(recommendations.createdAt),
     }),
-    db.query.exercises.findMany({
+    () => db.query.exercises.findMany({
       where: inArray(exercises.movementPattern, movementPatterns),
       with: { equipmentRequirements: true },
     }),

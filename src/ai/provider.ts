@@ -392,6 +392,7 @@ class FakeProvider implements AIProvider {
           included?: boolean;
           sessionCount?: number;
           realSessionCount?: number;
+          unverifiedSessionCount?: number;
         };
         trainingDigest?: {
           cadence?: {
@@ -439,7 +440,9 @@ class FakeProvider implements AIProvider {
       const realCount = context.sampleData?.realSessionCount ?? 0;
       const fixture = {
         summary:
-          sampleCount > 0
+          (context.sampleData?.unverifiedSessionCount ?? 0) > 0 || (context.sampleData?.included && !sampleCount)
+            ? "Some workouts may be older samples. Check their source in History before using this review to judge your progress."
+            : sampleCount > 0
             ? `This is a demonstration review of ${sampleCount} labelled sample workouts${realCount > 0 ? ` alongside ${realCount} real workouts` : ""}. The pattern is useful for exploring Coach, but sample results are not treated as your performance.`
             : sessionCount > 0
               ? `You logged ${sessionCount} workouts in the last 12 weeks. Open the details below to see what those records show.`
@@ -508,7 +511,7 @@ class FakeProvider implements AIProvider {
           } | null;
         };
         context?: {
-          sampleData?: { sessionCount?: number; realSessionCount?: number };
+          sampleData?: { included?: boolean; sessionCount?: number; realSessionCount?: number; unverifiedSessionCount?: number };
           trainingDigest?: {
             cadence?: { completedSessions?: number };
             targetOutcomes?: { atOrAboveRate?: number | null };
@@ -529,7 +532,7 @@ class FakeProvider implements AIProvider {
       };
       const sessionCount =
         input.context?.trainingDigest?.cadence?.completedSessions ?? 0;
-      const sampleCount = input.context?.sampleData?.sessionCount ?? 0;
+      const hasSamples = input.context?.sampleData?.included || (input.context?.sampleData?.sessionCount ?? 0) > 0;
       const targetAttainment =
         input.context?.trainingDigest?.reporting?.targetAttainment;
       const targetCoverage = targetAttainment?.coverage;
@@ -564,7 +567,7 @@ class FakeProvider implements AIProvider {
       const fixture = {
         answer:
           sessionCount > 0
-            ? `Based on the logged history, the safest answer is to keep the next step small and judge it against clean reps, effort, and recovery. ${sampleCount > 0 ? "The current view includes labelled sample workouts, so this answer is a demonstration rather than a conclusion about your real training." : "Coach has not changed your program; any adjustment still needs your approval."}`
+            ? `Based on the logged history, the safest answer is to keep the next step small and judge it against clean reps, effort, and recovery. ${hasSamples ? "This view may include sample workouts. Treat this answer as an example until you check History." : "Coach has not changed your program; any adjustment still needs your approval."}`
             : "There are not enough completed workouts to answer that from your own training yet. Log a few exposures with sets and effort, then ask again for a grounded comparison.",
         evidence: [
           `${sessionCount} completed workout${sessionCount === 1 ? "" : "s"} in the current review window`,

@@ -162,7 +162,11 @@ describe("returning-user setup review persistence", () => {
     expect(afterNoop.audits).toHaveLength(1);
     expect(afterNoop.versions).toHaveLength(2);
 
-    // Onboarding mode still marks the step and audits every save.
+    // A stale onboarding tab cannot delete constraints after setup closed.
+    expect(await saveConstraintsWithVersions(db, userId, [])).toMatchObject({ ok: false });
+    expect(await history()).toEqual(afterNoop);
+    // While onboarding is open it still records the step and audits every save.
+    await db.update(userProfiles).set({ setupCompletedAt: null }).where(eq(userProfiles.userId, userId));
     const onboarding = await saveConstraintsWithVersions(db, userId, regions);
     expect(onboarding).toMatchObject({ ok: true, changed: false });
     const afterOnboarding = await history();

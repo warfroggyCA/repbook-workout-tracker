@@ -13,7 +13,7 @@ import {
 } from "@/db/schema";
 import { parseRecommendationReviewEvidence } from "@/lib/review-evidence";
 import { recommendationEvidenceEligibleForAction } from "@/services/recommendation-evidence-eligibility";
-import { externalAnalysisRecommendationIsCurrent } from "@/services/external-analysis-review";
+import { currentExternalAnalysisRecommendationIds } from "@/services/external-analysis-review";
 
 export type ReviewEvidenceState =
   | "supported"
@@ -71,8 +71,25 @@ function evidenceHref(
 export async function resolveReviewEvidenceBatch<T extends ReviewCandidate>(
   db: Db,
   userId: string,
-  candidates: T[],
+  rows: T[],
 ): Promise<Map<string, ReviewEvidenceAssessment>> {
+  // Each assessment and receipt match is keyed by recommendation ID. Never let
+  // one row supply proof for another row with the same ID, in either order.
+  const assessments = new Map<string, ReviewEvidenceAssessment>();
+  const seen = new Set<string>();
+  for (const { id } of rows) {
+    if (seen.has(id)) {
+      assessments.set(id, {
+        state: "unsupported",
+        actionable: false,
+        explanation: "This suggestion appears more than once. Refresh before trying again.",
+        metadata: null,
+        links: [],
+      });
+    }
+    seen.add(id);
+  }
+  const candidates = rows.filter((row) => !assessments.has(row.id));
   const sessionIds = unique(candidates.flatMap((item) => item.evidence.sessionIds ?? []));
   const setIds = unique(candidates.flatMap((item) => item.evidence.setIds ?? []));
   const painIds = unique(candidates.flatMap((item) => item.evidence.painLogIds ?? []));
@@ -137,16 +154,9 @@ export async function resolveReviewEvidenceBatch<T extends ReviewCandidate>(
   const sessions = new Map(sessionRows.map((row) => [row.id, row]));
   const sets = new Map(setRows.map((row) => [row.id, row]));
   const pains = new Map(painRows.map((row) => [row.id, row]));
-  const assessments = new Map<string, ReviewEvidenceAssessment>();
-  const externalCurrent = new Map(
-    await Promise.all(
-      candidates.map(async (recommendation) => [
-        recommendation.id,
-        recommendation.evidence.review?.producer === "external_analysis"
-          ? await externalAnalysisRecommendationIsCurrent(db, userId, recommendation)
-          : false,
-      ] as const),
-    ),
+  const externalCurrent = await currentExternalAnalysisRecommendationIds(
+    db, userId,
+    candidates.filter((item) => item.evidence.review?.producer === "external_analysis"),
   );
   const eligibility = new Map(await Promise.all(candidates.map(async (recommendation) => {
     const expectedSessions = unique(recommendation.evidence.sessionIds);
@@ -179,8 +189,8 @@ export async function resolveReviewEvidenceBatch<T extends ReviewCandidate>(
       expectedSessions.length + expectedSets.length + expectedPains.length > 0;
     const parsed = parseRecommendationReviewEvidence(recommendation.evidence);
     const baseEligible = eligibility.get(recommendation.id) ?? false;
-    const externalEvidenceCount =
-      recommendation.evidence.externalAnalysis?.citedEvidenceIds.length ?? 0;
+    const citations = recommendation.evidence.externalAnalysis?.citedEvidenceIds;
+    const externalEvidenceCount = Array.isArray(citations) ? citations.length : 0;
     const isExternal = parsed.success && parsed.data.producer === "external_analysis";
 
     let state: ReviewEvidenceState;
@@ -191,7 +201,7 @@ export async function resolveReviewEvidenceBatch<T extends ReviewCandidate>(
     } else if (!parsed.success || (!hasEvidence && (!isExternal || externalEvidenceCount === 0))) {
       state = "unsupported";
       explanation = "This older suggestion is missing details needed to check it. You can view it, but cannot apply it.";
-    } else if (isExternal && !externalCurrent.get(recommendation.id)) {
+    } else if (isExternal && !externalCurrent.has(recommendation.id)) {
       state = "stale";
       explanation = "The response, training records, or plan has changed since import. Export a fresh copy before accepting this suggestion.";
     } else if (isExternal) {

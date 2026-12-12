@@ -1,4 +1,40 @@
 {
+  "src/app/actions/ai-privacy.ts": [
+    "A cleanup or revalidation failure may follow a commit. Keep the dialog open and ask the owner to verify Settings and Archive."
+  ],
+  "src/app/actions/recovery.ts": [
+    "A failed integrity run returns a retry instruction without reporting database errors."
+  ],
+  "src/app/actions/sessions.ts": [
+    "An interrupted order check leaves the device copy in place and offers a retry without disclosing the workout, owner or database error."
+  ],
+  "src/app/api/session/equipment/route.ts": [
+    "A failed private equipment read returns a non-cacheable 503. The editor keeps the current set and never receives a raw server error."
+  ],
+  "src/app/actions/snapshots.ts": [
+    "Creation can lose the final reply after writing. Ask the owner to check Recovery.",
+    "Metadata changes can lose the final reply. Keep the edits visible for comparison.",
+    "A lost restore reply does not prove rollback. Require verification before retry."
+  ],
+  "src/services/recovery-health.ts": [
+    "Readback failures produce an actionable finding without storing provider details."
+  ],
+  "src/services/schedule-progress.ts": [
+    "A malformed schedule or unverified digest suppresses the next-cycle option. Preserve the saved schedule and keep its contents out of diagnostics."
+  ],
+  "src/services/snapshots.ts": [
+    "Invalid snapshot names and notes return only their length rules.",
+    "Configuration failures report setup help without configuration values.",
+    "Capture failures return the capture code without database content.",
+    "Serialization failures return the serialization code without record content.",
+    "An unverifiable permanent deletion safety copy stops before upload or deletion. Restore validation details can include private records and stay out of the response.",
+    "Byte encoding or count failures return the serialization code without record content.",
+    "Encryption failures return the encryption code without key information.",
+    "Metadata insertion may have committed and returns a status check instruction.",
+    "Object or verification failures only store closed messages for rows still being created.",
+    "Failure to save verification status returns an uncertain outcome for lifecycle reconciliation.",
+    "Invalid edits return only the metadata length rules."
+  ],
   "src/app/actions/import.ts": [
     "A failed immediate privacy discard is converted to persistence-safe user copy and a bounded parse-failure diagnostic.",
     "A failed import-event insert cannot retain the paste and is returned as a sanitized staging failure.",
@@ -25,6 +61,9 @@
   ],
   "src/services/export.ts": [
     "Malformed stored assistant JSON exports with empty structured answer columns while preserving the durable raw row fields."
+  ],
+  "src/services/workout-calendar-guard.ts": [
+    "A failed calendar query blocks restore or deletion with WorkoutCalendarError. The database error can include private dates and query parameters and must stay out of diagnostics and responses."
   ],
   "src/services/live-coaching.ts": [
     "Malformed completed-answer JSON yields no structured answer while the durable message remains available for status display."

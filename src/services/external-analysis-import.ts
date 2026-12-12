@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
 import {
@@ -85,22 +85,25 @@ function bindingFromDigest(
   };
 }
 
-export async function getOwnedExternalAnalysisImport(
+export async function getOwnedExternalAnalysisImports(
   db: Db,
   userId: string,
-  importId: string,
+  importIds: string[],
 ) {
-  const row = await db.query.coachingInsights.findFirst({
+  if (!importIds.length) return [];
+  const rows = await db.query.coachingInsights.findMany({
+    columns: { id: true, dataDigest: true },
     where: and(
-      eq(coachingInsights.id, importId),
+      inArray(coachingInsights.id, importIds),
       eq(coachingInsights.userId, userId),
       eq(coachingInsights.kind, "external_analysis_import"),
       isNull(coachingInsights.archivedAt),
     ),
   });
-  if (!row) return null;
-  const parsed = externalAnalysisImportDigestSchema.safeParse(row.dataDigest);
-  return parsed.success ? { row, digest: parsed.data } : null;
+  return rows.flatMap((row) => {
+    const parsed = externalAnalysisImportDigestSchema.safeParse(row.dataDigest);
+    return parsed.success ? [{ id: row.id, digest: parsed.data }] : [];
+  });
 }
 
 async function findImportByResponse(

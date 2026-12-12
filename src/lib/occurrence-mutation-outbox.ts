@@ -1,4 +1,5 @@
 import { nextWorkoutCommandCreatedAt, withOutboxLock } from "@/lib/workout-set-outbox";
+import { captureDeviceSession } from "@/lib/device-session";
 import {
   INCOMPLETE_SESSION_REASONS,
   type IncompleteSessionReason,
@@ -610,6 +611,14 @@ export function enqueueOccurrenceMutation(
   }));
 }
 
+export function deferOccurrenceMutationForUpdateUnlocked(clientKey: string, reason: string) {
+  return mutateBrowserUnlocked((storage) =>
+    replaceEntry(storage, clientKey, (entry) => ({
+      ...entry, nextAttemptAtISO: null, lastError: reason.slice(0, 500),
+    })),
+  );
+}
+
 export function markOccurrenceMutationTransientFailureUnlocked(
   clientKey: string,
   reason: string,
@@ -630,6 +639,12 @@ export function markOccurrenceMutationNeedsAttentionUnlocked(
 
 export function retryOccurrenceMutation(clientKey: string) {
   return mutateBrowser((storage) =>
+    retryOccurrenceMutationOutboxEntry(storage, clientKey),
+  );
+}
+
+export function retryOccurrenceMutationUnlocked(clientKey: string) {
+  return mutateBrowserUnlocked((storage) =>
     retryOccurrenceMutationOutboxEntry(storage, clientKey),
   );
 }
@@ -661,31 +676,72 @@ export function releaseOccurrenceMutationBackoff(ownerId: string) {
   );
 }
 
-export function discardUnreadableOccurrenceMutationOutbox() {
+const STORAGE_UNAVAILABLE: OccurrenceMutationOutboxSnapshot = {
+  entries: [],
+  error: "This browser could not read the workout changes. Allow device storage and try again.",
+};
+
+// This storage key spans owners. The normal parser stops at the first bad
+// row, so check every owner, including rows after the error, before removal.
+function ownedUnreadableCount(raw: string, ownerId: string) {
+  if (!UUID_PATTERN.test(ownerId) || !parseOccurrenceMutationOutbox(raw).error) return 0;
+  const value: unknown = JSON.parse(raw);
+  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.entries) ||
+      !value.entries.every((entry) => isRecord(entry) && entry.ownerId === ownerId)) return 0;
+  // The v1 writer uses JSON.stringify. Reject ambiguous duplicate JSON keys.
+  return JSON.stringify(value) === raw ? value.entries.length : 0;
+}
+
+// Keep the reviewed bytes private to the callback. A failed read is never
+// evidence that the stored data is corrupt or safe to discard.
+export function reviewUnreadableOccurrenceMutationOutbox(ownerId: string) {
   const storage = browserStorage();
-  if (!storage) {
-    return { ok: false as const, reason: "This browser could not open the queue." };
-  }
+  if (!storage || typeof navigator === "undefined" || !navigator.locks) return null;
   try {
-    storage.removeItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY);
-    notifyChange();
-    return { ok: true as const };
+    const reviewed = storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY);
+    if (!reviewed) return null;
+    const count = ownedUnreadableCount(reviewed, ownerId);
+    if (!count) return null;
+    return {
+      count,
+      discard: (signal?: AbortSignal) => discardUnreadableOccurrenceMutationOutbox(reviewed, ownerId, signal),
+    };
   } catch {
-    return { ok: false as const, reason: "This browser could not discard the queue." };
+    return null;
+  }
+}
+
+async function discardUnreadableOccurrenceMutationOutbox(
+  reviewed: string,
+  ownerId: string,
+  signal?: AbortSignal,
+) {
+  if (typeof navigator === "undefined" || !navigator.locks) return false;
+  const stillCurrent = captureDeviceSession();
+  try {
+    return await withOccurrenceMutationOutboxLock(() => {
+      const storage = browserStorage();
+      if (!storage) return false;
+      const current = storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY);
+      if (signal?.aborted || current !== reviewed || !ownedUnreadableCount(current, ownerId) || !stillCurrent()) return false;
+      storage.removeItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY);
+      notifyChange();
+      return true;
+    });
+  } catch {
+    return false;
   }
 }
 
 export function getOccurrenceMutationOutboxSnapshot() {
+  if (typeof window === "undefined") return EMPTY_SNAPSHOT;
   const storage = browserStorage();
-  if (!storage) return EMPTY_SNAPSHOT;
+  if (!storage) return STORAGE_UNAVAILABLE;
   let raw: string | null;
   try {
     raw = storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY);
   } catch {
-    return {
-      entries: [],
-      error: "This browser would not open the saved workout-item queue.",
-    };
+    return STORAGE_UNAVAILABLE;
   }
   if (raw === cachedRaw) return cachedSnapshot;
   cachedRaw = raw;

@@ -3,6 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import type { PgliteDatabase } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
+import { eq } from "drizzle-orm";
 import * as schema from "@/db/schema";
 import {
   completedSets,
@@ -31,10 +32,16 @@ import {
   restoreArchiveOperation,
 } from "@/services/archive";
 import { getActivityReport } from "@/services/activity-report";
+import { getHistoryPageMaintenance } from "@/services/history-page";
 import { activateProgramAtomically } from "@/services/program-activation";
 import { getHistoryReport } from "@/services/history-report";
 import { buildActivitiesCsv, buildSetsCsv } from "@/services/export";
-import { TEST_DATA_PREFIX } from "@/services/workout-test-data";
+import { getWorkoutTestDataCount } from "@/services/workout-test-data";
+import {
+  SAMPLE_WORKOUT_KEY_PREFIX,
+  SAMPLE_WORKOUT_SOURCE,
+  TEST_DATA_PREFIX,
+} from "@/lib/sample-workout";
 
 const NOW = new Date("2026-07-08T00:00:00.000Z");
 
@@ -74,7 +81,8 @@ describe("bulk archive database lifecycle", () => {
   let currentProgramSlotId: string;
   let currentProgramSlotLineageId: string;
 
-  async function insertWorkout(templateName: string, note: string) {
+  async function insertWorkout(templateName: string, note: string, sample = false) {
+    const id = crypto.randomUUID();
     const [exercise] = await db
       .insert(exercises)
       .values({
@@ -87,7 +95,10 @@ describe("bulk archive database lifecycle", () => {
     const [session] = await db
       .insert(workoutSessions)
       .values({
+        id,
         userId,
+        source: sample ? SAMPLE_WORKOUT_SOURCE : "tracker",
+        sourceWorkoutKey: sample ? SAMPLE_WORKOUT_KEY_PREFIX + id : null,
         templateName,
         status: "completed",
         startedAt: new Date("2026-07-01T14:00:00.000Z"),
@@ -282,10 +293,10 @@ describe("bulk archive database lifecycle", () => {
     preArchivedOperationId = preArchived.operationId;
 
     sampleSessionIds = [
-      await insertWorkout(`${TEST_DATA_PREFIX}Day 1 — Sample`, "sample-set-marker-1"),
-      await insertWorkout(`${TEST_DATA_PREFIX}Day 2 — Sample`, "sample-set-marker-2"),
+      await insertWorkout(`${TEST_DATA_PREFIX}Day 1 — Sample`, "sample-set-marker-1", true),
+      await insertWorkout("Renamed sample", "sample-set-marker-2", true),
     ];
-    realSessionId = await insertWorkout("Real training day", "real-set-marker");
+    realSessionId = await insertWorkout(`${TEST_DATA_PREFIX}Day 1 — Sample`, "real-set-marker");
     sampleRecommendationId = await insertRecommendation(
       sampleSessionIds[0],
       "sample-recommendation-marker"
@@ -309,7 +320,7 @@ describe("bulk archive database lifecycle", () => {
     const archived = await archiveAllManualActivityRecords(
       db,
       userId,
-      preview.activities
+      preview
     );
     expect(archived).toMatchObject({ ok: true, counts: { activities: 2 } });
     if (!archived.ok) throw new Error(archived.reason);
@@ -376,18 +387,91 @@ describe("bulk archive database lifecycle", () => {
   });
 
   it("refuses a stale activity confirmation and an empty scope without changes", async () => {
-    const stale = await archiveAllManualActivityRecords(db, userId, 3);
+    const preview = await getBulkActivityArchivePreview(db, userId);
+    const stale = await archiveAllManualActivityRecords(db, userId, { ...preview, activities: 3 });
     expect(stale.ok).toBe(false);
-    const zero = await archiveAllManualActivityRecords(db, userId, 0);
+    const zero = await archiveAllManualActivityRecords(db, userId, { ...preview, activities: 0 });
     expect(zero.ok).toBe(false);
     const report = await getActivityReport(db, userId, "all", NOW);
     expect(report.overview.totalActivities).toBe(3);
     expect(await getArchiveList(db, userId, ["activity_history"])).toHaveLength(0);
   });
 
+  it("rejects a same-count swap, restored rows and edited details without claiming another archive", async () => {
+    const initial = await getBulkActivityArchivePreview(db, userId);
+    const single = await archiveActivityRecord(db, userId, manualIds[0]);
+    if (!single.ok) throw new Error(single.reason);
+    expect((await restoreArchiveOperation(db, userId, preArchivedOperationId)).ok).toBe(true);
+    const swapped = await getBulkActivityArchivePreview(db, userId);
+    expect(swapped.activities).toBe(initial.activities);
+    expect(swapped.fingerprint).not.toBe(initial.fingerprint);
+    expect((await archiveAllManualActivityRecords(db, userId, initial)).ok).toBe(false);
+    expect((await restoreArchiveOperation(db, userId, single.operationId)).ok).toBe(true);
+    expect((await archiveActivityRecord(db, userId, preArchivedActivityId)).ok).toBe(true);
+    expect((await archiveAllManualActivityRecords(db, userId, initial)).ok).toBe(false);
+    const beforeEdit = await getBulkActivityArchivePreview(db, userId);
+    await db.update(healthActivities).set({ notes: "More detail" })
+      .where(eq(healthActivities.id, manualIds[1]));
+    expect((await archiveAllManualActivityRecords(db, userId, beforeEdit)).ok).toBe(false);
+    expect(await getArchiveList(db, userId, ["activity_history"])).toEqual([]);
+    expect((await getBulkActivityArchivePreview(db, userId)).activities).toBe(2);
+    expect(await db.query.auditLogs.findMany({
+      where: (log, { eq }) => eq(log.action, "activity_history.archive"),
+    })).toEqual([]);
+  });
+
+  it("uses each saved local date for both previews and archive summaries, independent of connection timezone", async () => {
+    await db.update(healthActivities).set({
+      startedAt: new Date("2026-07-02T02:00:00Z"), timezone: "America/Toronto",
+    }).where(eq(healthActivities.id, manualIds[0]));
+    await db.update(healthActivities).set({
+      startedAt: new Date("2026-07-03T18:00:00Z"), timezone: "Asia/Tokyo",
+    }).where(eq(healthActivities.id, manualIds[1]));
+    const preview = await getBulkActivityArchivePreview(db, userId);
+    expect(preview).toMatchObject({
+      activities: 2, earliest: "2026-07-01", latest: "2026-07-04",
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    await client.exec("SET TIME ZONE 'Pacific/Honolulu'");
+    expect((await getHistoryPageMaintenance(db, userId)).activityArchivePreview).toEqual(preview);
+    const archived = await archiveAllManualActivityRecords(db, userId, preview);
+    if (!archived.ok) throw new Error(archived.reason);
+    expect(archived.summary).toContain("2026-07-01 to 2026-07-04");
+    expect((await archiveActivityRecord(db, userId, manualIds[1])).ok).toBe(false);
+    expect((await restoreArchiveOperation(db, userId, archived.operationId)).ok).toBe(true);
+    const single = await archiveActivityRecord(db, userId, manualIds[1]);
+    expect(single).toMatchObject({ ok: true, summary: expect.stringContaining("2026-07-04") });
+  });
+
+  it("keeps unknown local dates explicit without guessing a range or crashing History", async () => {
+    await db.update(healthActivities).set({ timezone: "Missing/Zone" })
+      .where(eq(healthActivities.id, manualIds[0]));
+    const preview = (await getHistoryPageMaintenance(db, userId)).activityArchivePreview;
+    expect(preview).toMatchObject({ activities: 2, earliest: null, latest: null });
+    expect(await archiveAllManualActivityRecords(db, userId, preview))
+      .toMatchObject({ ok: true, summary: expect.stringContaining("local dates unavailable") });
+  });
+
+  it("rejects a changed sample note with identical counts", async () => {
+    const preview = await getSampleHistoryArchivePreview(db, userId);
+    expect((await getHistoryPageMaintenance(db, userId)).samplePreview).toEqual(preview);
+    expect(await getWorkoutTestDataCount(db, userId)).toBe(2);
+    await db.update(sessionNotes).set({ text: "Changed after review" })
+      .where(eq(sessionNotes.sessionId, sampleSessionIds[0]));
+    const updated = await getSampleHistoryArchivePreview(db, userId);
+    expect(updated).toEqual({ ...preview, membershipDigest: expect.any(String) });
+    expect(updated.membershipDigest).not.toBe(preview.membershipDigest);
+    expect((await archiveSampleHistoryRecords(db, userId, preview)).ok).toBe(false);
+    expect(await getArchiveList(db, userId, ["sample_history"])).toHaveLength(0);
+    expect(await getWorkoutTestDataCount(db, userId)).toBe(2);
+  });
+
   it("bulk-archives the sample history exactly and leaves real records alone", async () => {
     const preview = await getSampleHistoryArchivePreview(db, userId);
     expect(preview).toEqual({
+      membershipDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      sessionEquipmentSnapshots: 0,
+      sessionEquipmentSelectionReceipts: 0,
       workouts: 2,
       sessionExerciseGroups: 2,
       exerciseOccurrences: 2,

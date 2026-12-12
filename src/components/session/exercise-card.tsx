@@ -1,10 +1,13 @@
 "use client";
+import { setDraftKey, useSetDraft, type SetDraft } from "./active-set-drafts";
 import { FroggyFormDemoEntry } from "@/components/exercises/froggy-form-demo";
 import { hasFroggyFormDemo } from "@/lib/froggy-form-demo";
+import { entryMeasureError, parseEntryMeasure, type EntryMeasure } from "@/lib/set-entry-number";
 
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useTransition,
@@ -64,7 +67,7 @@ import type {
   UserSelectedAlternativeReason,
 } from "@/lib/exercise-alternatives";
 import { ALTERNATIVE_REASONS } from "@/lib/exercise-alternatives";
-import { convertWeight, type LoadUnit } from "@/lib/units";
+import type { LoadUnit } from "@/lib/units";
 import {
   Check,
   ChevronDown,
@@ -83,6 +86,13 @@ import type {
 } from "./types";
 import type { ExerciseProgressProjection } from "@/lib/session-guidance";
 import type { MachineLoadConfig } from "@/engine/machine-load-math";
+import type { CableLoadConfig } from "@/engine/cable-load-selection";
+import {
+  adjacentCableWeight,
+  buildCableEntryGuide,
+  cableEntryHint,
+  type CableEntryGuide,
+} from "@/lib/cable-load-guidance";
 import {
   formatMachineLoadGuidance,
   machineLoadEntryLabel,
@@ -156,7 +166,9 @@ import {
   type AthleteInsightCandidate,
 } from "@/lib/athlete-insights";
 import {
+  resolvePreviousSetComparison,
   resolveSetStartingLoad,
+  resolveSetStartingReps,
   setStartingLoadPreviewText,
 } from "@/lib/set-starting-load";
 import type { OccurrenceMutationOutboxEntry } from "@/lib/occurrence-mutation-outbox";
@@ -169,10 +181,7 @@ import {
   PAIN_BODY_PARTS,
   TECHNIQUE_ISSUES,
   TECHNIQUE_ISSUE_LABELS,
-  type LimitationCause,
-  type PainBodyPart,
   type SetPainContext,
-  type TechniqueIssue,
 } from "@/lib/set-exception-context";
 
 const RPE_CHIPS = EFFORT_CHOICES.map((choice) => ({
@@ -284,11 +293,7 @@ function PendingSetSaveStatus({
   onDiscard: (clientKey: string) => Promise<void>;
 }) {
   if (set.saveState !== "failed") return null;
-  const orderConflict =
-    (orderBlocker != null ||
-      set.lastError?.toLowerCase().includes("earlier set") === true ||
-      set.lastError?.toLowerCase().includes("set order") === true ||
-      set.lastError?.toLowerCase().includes("workout order") === true);
+  const orderConflict = orderBlocker != null;
   const blockerDescription = orderBlocker == null
     ? null
     : [orderBlocker.blockerExerciseName, orderBlocker.blockerLabel]
@@ -308,7 +313,7 @@ function PendingSetSaveStatus({
             ? `${blockerDescription} comes first. This ${rowLabel.toLowerCase()} is still safe on this device.`
             : orderConflict
               ? "Workout order changed. Refresh to find the exact set that comes first."
-              : `This device copy still owns ${rowLabel}. Retry the save, or discard the device copy to enter or skip ${rowLabel} again.`}
+              : `${rowLabel} is saved only on this device. Retry the save. Discard this copy only if you want to enter or skip the set again.`}
         </p>
         {set.lastError && !orderConflict && (
           <p className="mt-2 text-sm text-foreground">{set.lastError}</p>
@@ -327,7 +332,7 @@ function PendingSetSaveStatus({
             >
               Go to {orderBlocker.blockerLabel}
             </Button>
-          ) : orderConflict && onRefreshWorkout ? (
+          ) : onRefreshWorkout ? (
             <Button type="button" onClick={onRefreshWorkout}>
               Refresh workout
             </Button>
@@ -374,42 +379,6 @@ const SUBSTITUTION_REASON_LABELS: Record<ExerciseAlternativeReason, string> = {
   other: "Another reason",
 };
 
-type SetPainDraft = {
-  bodyPart: PainBodyPart | null;
-  severity: number | null;
-  note: string | null;
-};
-
-type ActiveSetDraftCacheEntry = {
-  identity: string;
-  draft: SetDraft;
-  weightEdited: boolean;
-};
-
-// A server refresh can replace the active SessionRunner when its history
-// revision advances (for example, after an automatic equipment selection is
-// acknowledged). Keep an unsaved set draft alive across that remount, but only
-// while the performed exercise and its measurement semantics are unchanged.
-// Session-exercise IDs are unique, so drafts from different workout rows never
-// share an entry.
-const serverActiveSetDraftCache = new Map<string, ActiveSetDraftCacheEntry>();
-
-function getActiveSetDraftCache() {
-  if (typeof window === "undefined") return serverActiveSetDraftCache;
-  const cacheOwner = window as typeof window & {
-    __repbookActiveSetDraftCache?: Map<string, ActiveSetDraftCacheEntry>;
-  };
-  cacheOwner.__repbookActiveSetDraftCache ??= new Map();
-  return cacheOwner.__repbookActiveSetDraftCache;
-}
-
-function copySetDraft(draft: SetDraft): SetDraft {
-  return {
-    ...draft,
-    pain: draft.pain == null ? null : { ...draft.pain },
-  };
-}
-
 export function parseFiniteDraftNumber(
   rawValue: string,
   currentValue: number | null,
@@ -419,52 +388,31 @@ export function parseFiniteDraftNumber(
   return Number.isFinite(parsed) ? parsed : currentValue;
 }
 
-export function cachedDraftProtectsPreviousWeight(
-  cached: Pick<ActiveSetDraftCacheEntry, "weightEdited"> | null,
-) {
-  return cached?.weightEdited === true;
-}
-
-type SetDraft = {
-  weight: number | null;
-  weightUnit: LoadUnit | null;
-  reps: number | null;
-  distanceKm: number | null;
-  durationSeconds: number | null;
-  rpe: number | null;
-  rir: number | null;
-  techniqueIssue: TechniqueIssue | null;
-  limitationCause: LimitationCause | null;
-  pain: SetPainDraft | null;
-  note: string;
-};
-
-export function hydratePreviousComparableWeight(input: {
-  draft: SetDraft;
-  weight: number | null;
-  unit: LoadUnit;
-  source: string | null;
-  protectedDraft: boolean;
-  edited: boolean;
-}) {
-  if (
-    input.weight == null ||
-    input.source !== "Previous comparable set" ||
-    input.protectedDraft ||
-    input.edited ||
-    input.draft.weight != null ||
-    input.draft.weightUnit != null
-  ) {
-    return input.draft;
-  }
+function editMeasure(draft: SetDraft, field: EntryMeasure, text: string): SetDraft {
   return {
-    ...input.draft,
-    weight: input.weight,
-    weightUnit: input.unit,
+    ...draft,
+    [field]: parseEntryMeasure(field, text),
+    entryText: { ...draft.entryText, [field]: text },
   };
 }
 
+const entryMeasures: EntryMeasure[] = ["weight", "reps", "distanceKm", "durationSeconds"];
+
+function measurementError(draft: SetDraft) {
+  if (draft.earlierWeight != null) return "Check the weight for this setup before logging.";
+  if (!draft.entryText) return null;
+  for (const field of entryMeasures) {
+    const message = entryMeasureError(field, draft.entryText[field]);
+    if (message) return message;
+  }
+  return null;
+}
+
+export { hydratePreviousComparableWeight } from "./active-set-drafts";
+
 type Props = {
+  draftScope?: string;
+  onRestoreSkippedSet?: (occurrence: SessionOccurrenceData) => Promise<boolean>;
   focused?: boolean;
   exercise: SessionExerciseData;
   historyRevision: number;
@@ -477,6 +425,8 @@ type Props = {
   equipmentReasonAvailable?: boolean;
   plateConfigs: Record<string, PlateMathConfig>;
   machineLoadConfig?: MachineLoadConfig | null;
+  cableLoadConfig?: CableLoadConfig | null;
+  weightSetup?: "ready" | "pending" | "checking";
   incrementals: Record<string, IncrementalLoadConfig>;
   unit: LoadUnit;
   loadEntryMeaning?: SetLoadEntryMeaning | null;
@@ -736,6 +686,8 @@ function useWorkoutExerciseOptions<T>({
 }
 
 export function ExerciseCard({
+  draftScope,
+  onRestoreSkippedSet,
   focused = false,
   exercise,
   historyRevision,
@@ -747,7 +699,9 @@ export function ExerciseCard({
   warmupPending = false,
   equipmentReasonAvailable = false,
   plateConfigs,
-  machineLoadConfig = null,
+  machineLoadConfig: confirmedMachine = null,
+  cableLoadConfig = null,
+  weightSetup = "ready",
   incrementals,
   unit,
   loadEntryMeaning = null,
@@ -797,25 +751,47 @@ export function ExerciseCard({
   const [removeSwipeRevealed, setRemoveSwipeRevealed] = useState(false);
   const removeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const [removeSwipeOffset, setRemoveSwipeOffset] = useState(0);
-  const plateConfig = plateConfigs[exercise.id];
-  const incremental = incrementals[exercise.loadType];
-  const weightStepsAvailable = machineLoadConfig
-    ? machineLoadStepsAvailable(machineLoadConfig)
-    : plateConfig != null ||
-    (incremental != null && incrementalLoads(incremental).length > 0);
+  // Until the acknowledged setup arrives, a different machine's geometry
+  // cannot label this field, calculate a plate combination or step its load.
+  const machineLoadConfig = weightSetup === "ready" ? confirmedMachine : null;
+  const plateConfig = weightSetup === "ready" ? plateConfigs[exercise.id] : undefined;
+  const incremental = weightSetup === "ready" ? incrementals[exercise.loadType] : undefined;
   const usesTotalBarLoad = exerciseUsesTotalBarLoad({
     loadType: exercise.loadType,
     loadSemantics: exercise.loadSemantics,
     plateConfig,
   });
   const handheldLoad = handheldLoadPresentation(exercise);
-  const liveWeightLabel = machineLoadConfig
-    ? machineLoadEntryLabel(machineLoadConfig)
-    : exercise.metricType === "assisted_reps"
-      ? "Assistance"
-    : usesTotalBarLoad
-      ? "Total load"
-      : handheldLoad?.label;
+  const cableWeightLabel =
+    loadEntryMeaning === "per_stack" ? "Weight on each stack"
+      : loadEntryMeaning === "combined_stacks" ? "Combined weight across stacks"
+      : loadEntryMeaning === "displayed_stack" ? "Weight shown on the stack"
+      : undefined;
+  // Only the visible exercise needs a list of pin combinations. Keystrokes
+  // and timer renders reuse it until the confirmed setup or entry mode changes.
+  const cableGuide = useMemo(() =>
+    expanded && weightSetup === "ready"
+      ? buildCableEntryGuide(cableLoadConfig, loadEntryMeaning, unit)
+      : null,
+    [expanded, weightSetup, cableLoadConfig, loadEntryMeaning, unit],
+  );
+  const weightStepsAvailable = cableWeightLabel != null
+    ? cableGuide != null
+    : machineLoadConfig
+      ? machineLoadStepsAvailable(machineLoadConfig)
+      : plateConfig != null ||
+        (incremental != null && incrementalLoads(incremental).length > 0);
+  const pendingLabel =
+    loadEntryMeaning === "added_plates" ? "Total added plate weight"
+      : loadEntryMeaning === "per_loading_point" ? "Added weight per loading point"
+      : loadEntryMeaning === "total_system" ? "Total load"
+      : cableWeightLabel;
+  const liveWeightLabel = weightSetup === "checking" ? "Weight"
+    : weightSetup === "pending" ? pendingLabel
+    : machineLoadConfig ? machineLoadEntryLabel(machineLoadConfig)
+    : exercise.metricType === "assisted_reps" ? "Assistance"
+    : usesTotalBarLoad ? "Total load"
+    : cableWeightLabel ?? handheldLoad?.label;
   const performedMetricType = resolveFutureSetWriterMetricType({
     metricType: exercise.metricType ?? "weight_reps",
     loadSemantics: exercise.loadSemantics,
@@ -886,17 +862,11 @@ export function ExerciseCard({
     comparableProjection.semantics.metricType !== "assisted_reps"
       ? true
       : comparableProjection.semantics.loadEntryMeaning === loadEntryMeaning);
-  const previousComparableSetFor = (setNumber: number) =>
-    comparableProjection?.status === "available" && comparableSemanticsMatch
-      ? comparableProjection.sets.find((set) => set.setNo === setNumber) ??
-        comparableProjection.sets.at(-1) ??
-        null
-      : null;
   const activeInsightCurrentSets = exercise.sets.map((set) => ({
     setId: set.id,
     metricType: set.metricType ?? performedMetricType,
-    weight: set.weight,
-    weightUnit: set.weightUnit,
+    weight: set.matchesCurrentSetup === false ? null : set.weight,
+    weightUnit: set.matchesCurrentSetup === false ? null : set.weightUnit,
     reps: set.reps,
     saveState: set.saveState,
     hasPainOrLimitation:
@@ -955,15 +925,7 @@ export function ExerciseCard({
   const defaultWeight = startingLoad.status === "available"
     ? startingLoad.weight
     : null;
-  const defaultWeightSource = startingLoad.status === "available"
-    ? startingLoad.source
-    : null;
-  const defaultReps =
-    performedMetricType === "weight_reps" ||
-      performedMetricType === "reps" ||
-      performedMetricType === "assisted_reps"
-      ? prefillFrom?.reps ?? exercise.targetRepsMax ?? exercise.targetRepsMin ?? 8
-      : null;
+  const defaultReps = resolveSetStartingReps(exercise, nextSetNo, performedMetricType, activeOccurrence);
   const appendedStartingLoad = appendedOccurrence == null
     ? null
     : resolveSetStartingLoad({
@@ -974,18 +936,10 @@ export function ExerciseCard({
         occurrence: appendedOccurrence,
         comparisonTemporarilyUnavailable,
       });
-  const appendedWeight =
-    appendedOccurrence?.plannedExerciseId === exercise.exerciseId &&
-    appendedOccurrence.plannedLoad != null &&
-    appendedOccurrence.plannedLoadUnit != null
-      ? convertWeight(
-          appendedOccurrence.plannedLoad,
-          appendedOccurrence.plannedLoadUnit,
-          unit,
-        )
-      : appendedStartingLoad?.status === "available"
-        ? appendedStartingLoad.weight
-        : null;
+  // An extra occurrence may have copied a load from a different setup.
+  const appendedWeight = appendedStartingLoad?.status === "available"
+    ? appendedStartingLoad.weight
+    : null;
   const appendedReps =
     appendedOccurrence?.plannedRepsMax ??
     appendedOccurrence?.plannedRepsMin ??
@@ -1012,73 +966,12 @@ export function ExerciseCard({
     pain: null,
     note: "",
   };
-  const [initialDraftState] = useState(() => {
-    const activeSetDraftCache = getActiveSetDraftCache();
-    const cached = activeSetDraftCache.get(exercise.id);
-    if (cached?.identity === draftIdentity) {
-      return {
-        draft: copySetDraft(cached.draft),
-        weightEdited: cachedDraftProtectsPreviousWeight(cached),
-      };
-    }
-    if (cached) activeSetDraftCache.delete(exercise.id);
-    return { draft: initialDraft, weightEdited: false };
-  });
-  const draftWeightEditedRef = useRef(initialDraftState.weightEdited);
-  const [draft, setDraftState] = useState<SetDraft>(initialDraftState.draft);
-  const setDraft: React.Dispatch<React.SetStateAction<SetDraft>> = (update) => {
-    setDraftState((current) => {
-      const next = typeof update === "function" ? update(current) : update;
-      getActiveSetDraftCache().set(exercise.id, {
-        identity: draftIdentity,
-        draft: copySetDraft(next),
-        weightEdited: draftWeightEditedRef.current,
-      });
-      return next;
-    });
-  };
-  useEffect(() => {
-    if (
-      !recordsNumericLoad ||
-      defaultWeight == null ||
-      defaultWeightSource !== "Previous comparable set" ||
-      draftWeightEditedRef.current
-    ) {
-      return;
-    }
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
-      setDraftState((current) => {
-        const next = hydratePreviousComparableWeight({
-          draft: current,
-          weight: defaultWeight,
-          unit,
-          source: defaultWeightSource,
-          protectedDraft: false,
-          edited: draftWeightEditedRef.current,
-        });
-        if (next === current) return current;
-        getActiveSetDraftCache().set(exercise.id, {
-          identity: draftIdentity,
-          draft: copySetDraft(next),
-          weightEdited: false,
-        });
-        return next;
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    defaultWeight,
-    defaultWeightSource,
-    draftIdentity,
-    exercise.id,
-    recordsNumericLoad,
-    unit,
-  ]);
-  const [appendedDraft, setAppendedDraft] = useState<SetDraft>({
+  const draftKey = (id?: string) => setDraftKey(
+    draftScope ?? exercise.id, exercise.id, id, draftIdentity, loadEntryMeaning,
+  );
+  const planned = useSetDraft(draftKey(activeOccurrence?.id), initialDraft);
+  const { draft, setDraft } = planned;
+  const extra = useSetDraft(draftKey(appendedOccurrence?.id), {
     weight: recordsNumericLoad
       ? appendedOccurrence == null ? defaultWeight : appendedWeight
       : null,
@@ -1096,6 +989,7 @@ export function ExerciseCard({
     pain: null,
     note: "",
   });
+  const { draft: appendedDraft, setDraft: setAppendedDraft } = extra;
   const [appendingSet, setAppendingSet] = useState(false);
   const appendRequestRef = useRef<string | null>(null);
   const appendFocusRequestRef = useRef<string | null>(null);
@@ -1157,6 +1051,7 @@ export function ExerciseCard({
       : "no target";
 
   function stepWeight(current: number | null, dir: 1 | -1, mode: LoadStepMode = "normal"): number | null {
+    if (cableGuide) return adjacentCableWeight(cableGuide, current, dir) ?? current;
     if (machineLoadConfig) {
       return stepMachineEntryLoad(current, dir, machineLoadConfig, unit);
     }
@@ -1198,6 +1093,16 @@ export function ExerciseCard({
       toast.error(
         "This exercise needs a performed measurement shape that Repbook cannot record truthfully yet.",
       );
+      return;
+    }
+    if (submittedDraft.reps == null && (performedMetricType === "reps" ||
+        performedMetricType === "weight_reps" || performedMetricType === "assisted_reps")) {
+      toast.error("Enter the reps you completed.");
+      return;
+    }
+    const entryError = measurementError(submittedDraft);
+    if (entryError) {
+      toast.error(entryError);
       return;
     }
     const performed = buildPerformedSetMeasurement({
@@ -1280,30 +1185,8 @@ export function ExerciseCard({
           corrections: 0,
           outcome: "delayed",
         });
-        const resetSubmittedDraft = (current: SetDraft): SetDraft => ({
-          ...current,
-          distanceKm:
-            performed.measurement.metricType === "distance_duration"
-              ? null
-              : current.distanceKm,
-          durationSeconds:
-            performed.measurement.metricType === "duration" ||
-            performed.measurement.metricType === "weight_duration_per_side" ||
-              performed.measurement.metricType === "distance_duration"
-              ? null
-              : current.durationSeconds,
-          rpe: null,
-          rir: null,
-          techniqueIssue: null,
-          limitationCause: null,
-          pain: null,
-          note: "",
-        });
-        if (occurrence?.id === appendedOccurrence?.id) {
-          setAppendedDraft(resetSubmittedDraft);
-        } else {
-          setDraft(resetSubmittedDraft);
-        }
+        if (occurrence?.id === appendedOccurrence?.id) extra.forgetSubmitted();
+        else planned.forgetSubmitted();
       } finally {
         setLogRequestKey((current) => current === requestKey ? null : current);
       }
@@ -1331,42 +1214,6 @@ export function ExerciseCard({
       // A retained uncertain request may replay an earlier stable occurrence
       // identity instead of the newly proposed client ID.
       appendFocusRequestRef.current = appended.id;
-      const plannedWeight =
-        appended.plannedExerciseId === exercise.exerciseId &&
-        appended.plannedLoad != null &&
-        appended.plannedLoadUnit != null
-          ? convertWeight(
-              appended.plannedLoad,
-              appended.plannedLoadUnit,
-              unit,
-            )
-          : (() => {
-              const preview = resolveSetStartingLoad({
-                exercise,
-                setNumber: appended.kindOrdinal + 1,
-                unit,
-                loadEntryMeaning,
-                occurrence: appended,
-                comparisonTemporarilyUnavailable,
-              });
-              return preview.status === "available" ? preview.weight : null;
-            })();
-      setAppendedDraft({
-        weight: plannedWeight,
-        weightUnit: plannedWeight == null ? null : unit,
-        reps:
-          appended.plannedRepsMax ??
-          appended.plannedRepsMin ??
-          defaultReps,
-        distanceKm: null,
-        durationSeconds: null,
-        rpe: null,
-        rir: null,
-        techniqueIssue: null,
-        limitationCause: null,
-        pain: null,
-        note: "",
-      });
     } finally {
       appendRequestRef.current = null;
       setAppendingSet(false);
@@ -1680,15 +1527,6 @@ export function ExerciseCard({
       formDemo: candidate.formDemo ?? null,
       media: candidate.media ?? null,
     });
-    setDraft((current) => ({
-      ...current,
-      weight:
-        state.targetLoad != null && state.targetLoadUnit != null
-          ? convertWeight(state.targetLoad, state.targetLoadUnit, unit)
-          : null,
-      weightUnit: state.targetLoad == null ? null : unit,
-      note: "",
-    }));
     setNote(state.notes ?? "");
     router.refresh();
   }
@@ -1732,20 +1570,13 @@ export function ExerciseCard({
       formDemo: candidate.formDemo ?? null,
       media: candidate.media ?? null,
     });
-    setDraft((current) => ({
-      ...current,
-      weight: null,
-      weightUnit: null,
-      note: "",
-    }));
-    setAppendedDraft((current) => ({
-      ...current,
-      weight: null,
-      weightUnit: null,
-      note: "",
-    }));
     setNote("");
   }
+
+  const weightSuffix = exercise.loadSemantics === "per_implement"
+    ? exercise.loadType === "dumbbell" ? " per dumbbell"
+      : exercise.loadType === "kettlebell" ? " per kettlebell" : " per implement"
+    : exercise.loadSemantics === "added_weight" ? " added" : "";
 
   function renderEditableLedgerRow(
     row: Extract<
@@ -1778,6 +1609,7 @@ export function ExerciseCard({
       ? appendedLoggingBlocked
       : activeLoggingBlocked;
     const rowLogDisabled =
+      measurementError(rowDraft) != null ||
       pending ||
       skipConfirmationPending ||
       !metricSupported ||
@@ -1794,15 +1626,7 @@ export function ExerciseCard({
       occurrenceForRow.id,
     );
     const rowSetNumber = occurrenceForRow.kindOrdinal + 1;
-    const rowPreviousComparableSet = previousComparableSetFor(rowSetNumber);
-    const rowComparableRenderState = comparisonTemporarilyUnavailable
-      ? "loading"
-      : comparableProjection?.status === "available" &&
-          comparableSemanticsMatch &&
-          rowPreviousComparableSet
-        ? "available"
-        : "unavailable";
-    const rowStartingLoad = resolveSetStartingLoad({
+    const comparison = resolvePreviousSetComparison({
       exercise,
       setNumber: rowSetNumber,
       unit,
@@ -1810,32 +1634,122 @@ export function ExerciseCard({
       occurrence: occurrenceForRow,
       comparisonTemporarilyUnavailable,
     });
-    const rowDefaultWeightSource = rowStartingLoad.status === "available"
-      ? rowStartingLoad.source
-      : null;
-    const rowCompactDefaultWeightSource = rowDefaultWeightSource ===
-        "Previous set in this workout"
-      ? "earlier workout set"
-      : rowDefaultWeightSource === "Previous comparable set"
-        ? "prior comparable"
-        : rowDefaultWeightSource;
+    const rowStartingLoad = rowIsAppended ? appendedStartingLoad : startingLoad;
+    const initialSource = rowDraft.earlierWeight != null || rowStartingLoad?.status !== "available" ? null
+      : row.membership !== "planned" && rowStartingLoad.source === "Program target"
+        ? "Workout target"
+        : rowStartingLoad.source;
+    const editedWeight = Object.hasOwn(rowDraft.entryText ?? {}, "weight");
+    const sourceLabel = editedWeight
+      ? rowDraft.entryText?.weight === "" ? "Weight cleared" : "Weight edited"
+      : initialSource === "Same set last workout" ? `From set ${rowSetNumber} last time`
+      : initialSource === "Previous set in this workout" ? "From the previous set"
+      : initialSource === "Previous comparable set" ? "From a comparable set"
+      : initialSource;
+    const setup = [comparison.set?.equipmentLabel, comparison.set?.attachmentLabel]
+      .filter((label) => label?.trim()).join(" · ");
+    const recorded = comparison.previousRecorded;
+    const priorWorkout = comparison.source ?? recorded;
+    const historyLabel = comparison.status === "available" ? "View source workout" : "View recorded workout";
 
     return (
       <div>
-        <p className="active-set-measure-heading ui-metadata mb-1 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2">
-          <span className="whitespace-nowrap">Performed measure</span>
-          {recordsNumericLoad && rowDefaultWeightSource && (
+        <div className="mb-2 rounded-b-lg border bg-muted/50 px-2.5 text-sm">
+          <p
+            data-testid="last-comparable"
+            role={comparison.status === "loading" ? "status" : undefined}
+            className="flex flex-wrap items-baseline justify-between gap-x-2 py-1.5"
+          >
+            <span className="font-medium text-muted-foreground">Last comparable</span>
+            <span className="ml-auto min-w-0 text-right font-semibold tabular-nums [overflow-wrap:anywhere]">
+              {comparison.status === "available" ? (
+                <>
+                  {formatPreviousComparableSet(comparison.set, performedMetricType)}
+                  {comparison.set.weight != null && weightSuffix && ` ·${weightSuffix}`}
+                </>
+              ) : comparison.status === "loading" ? "Checking…"
+                : comparison.reason === "ambiguous_set_position" ? "No clear match"
+                : "No match"}
+            </span>
+          </p>
+          <details
+            data-testid="previous-comparable-set"
+            data-comparison-state={comparison.status}
+            className="border-t text-muted-foreground [overflow-wrap:anywhere]"
+          >
+            <summary className="min-h-11 cursor-pointer content-center font-medium text-primary">
+              {comparison.set?.hasPainOrLimitation
+                ? "Pain or limitation recorded"
+                : recordsNumericLoad && !editedWeight &&
+                    (initialSource === "Same set last workout" || initialSource === "Previous comparable set")
+                  ? "Why this weight?"
+                  : "About this comparison"}
+            </summary>
+            <div className="space-y-1 pb-2">
+              <p>{comparison.explanation}</p>
+              {comparison.status === "available" && (
+                <>
+                  <p>
+                    {comparison.source.localDate} · Set {comparison.set.setNo} ·{" "}
+                    {compactComparableProvenance(comparison.set, comparison.source.workoutSource)}
+                  </p>
+                  {setup && <p>{setup}</p>}
+                </>
+              )}
+              {recorded ? (
+                <div data-testid="previous-recorded-set">
+                  <p>Last recorded · {recorded.localDate} · Set {recorded.setNo}</p>
+                  <p className="tabular-nums">
+                    {recorded.weight != null
+                      ? `${recorded.weight} ${recorded.weightUnit ?? "(unit unknown)"}`
+                      : "Load not recorded"}
+                    {recorded.reps != null && ` · ${recorded.reps} ${recorded.reps === 1 ? "rep" : "reps"}`}
+                  </p>
+                  <p>This result wasn’t used to fill in your weight.</p>
+                </div>
+              ) : comparison.status !== "available" && comparison.source && (
+                <p>Earlier workout · {comparison.source.localDate}</p>
+              )}
+              {priorWorkout && (
+                <Link
+                  href={priorWorkout.historyHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={historyLabel}
+                  className="inline-flex min-h-11 items-center font-medium text-primary underline underline-offset-4"
+                >
+                  {historyLabel}
+                </Link>
+              )}
+            </div>
+          </details>
+        </div>
+        <p className="active-set-measure-heading mb-1 flex flex-wrap items-baseline justify-between gap-x-2">
+          <span data-testid="this-set-heading" className="font-semibold">This set</span>
+          {recordsNumericLoad && sourceLabel && (
             <span
               data-testid="performed-load-prefill-source"
-              aria-label={`Starting load: ${rowDefaultWeightSource}`}
-              className="active-set-prefill-source min-w-0 truncate text-right font-normal normal-case tracking-normal"
+              aria-label={!editedWeight && initialSource ? `Starting load: ${initialSource}` : undefined}
+              className="active-set-prefill-source min-w-0 text-sm text-muted-foreground"
             >
-              Load: {rowCompactDefaultWeightSource}
+              {sourceLabel}
             </span>
           )}
         </p>
+        {recordsNumericLoad && weightSetup === "checking" && (
+          <p role="status" className="mb-2 text-sm">
+            {rowDraft.earlierWeight && <>Earlier entry {rowDraft.earlierWeight} {unit}. </>}
+            Check the equipment setup to edit the weight. You can still edit the other fields.
+          </p>
+        )}
+        {recordsNumericLoad && weightSetup !== "checking" && rowDraft.earlierWeight != null && (
+          <p role="status" className="mb-2 text-sm [overflow-wrap:anywhere]">
+            The setup changed. {rowDraft.earlierWeight && <>You entered {rowDraft.earlierWeight} {unit} before the change. </>}
+            Enter the weight for this setup.
+          </p>
+        )}
         {exercise.timedPrescription && occurrenceForRow.origin === "planned" && (
-          <p className="mb-1 text-sm">{exercise.timedPrescription.minSeconds}–{exercise.timedPrescription.maxSeconds} sec on each side · both sides, then rest</p>
+          <p className="mb-1 text-sm">Complete both sides, then rest.</p>
         )}
         {handheldLoad && recordsNumericLoad && (
           <p className="one-next-load-meaning text-xs text-muted-foreground" data-testid="handheld-load-meaning">
@@ -1847,85 +1761,19 @@ export function ExerciseCard({
           supported={metricSupported}
           draft={rowDraft}
           setDraft={updateRowDraft}
-          onWeightEdit={() => {
-            if (!rowIsAppended) {
-              draftWeightEditedRef.current = true;
-            }
-          }}
           stepWeight={stepWeight}
           weightStepsAvailable={weightStepsAvailable}
           unit={unit}
           hasWeight={recordsNumericLoad}
           weightLabel={liveWeightLabel}
+          weightSetup={weightSetup}
+          showWeightLabel={weightSetup === "pending" || cableWeightLabel != null}
           plateConfig={plateConfig}
           machineLoadConfig={machineLoadConfig}
+          cableGuide={cableGuide}
           prioritizePerformedMeasure
           compactLedger
         />
-        <details
-          data-testid="previous-comparable-set"
-          data-comparison-state={rowComparableRenderState}
-          className="mt-1 border-t pt-1 text-xs text-muted-foreground"
-        >
-          <summary className="min-h-11 cursor-pointer content-center text-sm">Previous performance</summary>
-          {rowComparableRenderState === "available" &&
-          comparableProjection?.status === "available" &&
-          rowPreviousComparableSet ? (
-            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
-              <div className="min-w-0">
-                <p className="break-words">
-                  Previous · {comparableProjection.source.localDate} ·{" "}
-                  {compactComparableProvenance(
-                    rowPreviousComparableSet,
-                    comparableProjection.source.workoutSource,
-                  )}
-                </p>
-                <p
-                  className="mt-1 break-words font-medium tabular-nums text-foreground"
-                  data-ui-essential="true"
-                >
-                  {formatPreviousComparableSet(
-                    rowPreviousComparableSet,
-                    comparableProjection.semantics.metricType,
-                  )}{" "}
-                  · source set {rowPreviousComparableSet.setNo}
-                </p>
-              </div>
-              <Link
-                href={comparableProjection.source.historyHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="View source workout"
-                className={cn(
-                  buttonVariants({
-                    variant: "ghost",
-                    size: "sm",
-                  }),
-                  "min-h-11 min-w-11 shrink-0 px-2 text-xs",
-                )}
-              >
-                Source
-              </Link>
-            </div>
-          ) : rowComparableRenderState === "loading" ? (
-            <p role="status">Checking previous comparable set…</p>
-          ) : comparableProjection?.status === "unavailable" && comparableProjection.previousRecorded ? (
-            <div className="space-y-1" data-testid="previous-recorded-set">
-              <p>Last recorded · {comparableProjection.previousRecorded.localDate}: {comparableProjection.previousRecorded.weight ?? "load not recorded"} {comparableProjection.previousRecorded.weightUnit ?? ""}
-                {comparableProjection.previousRecorded.reps != null ? ` × ${comparableProjection.previousRecorded.reps} reps` : ""}
-              </p>
-              <p>{comparableProjection.reason === "load_entry_meaning_unavailable"
-                ? "Choose the current equipment and load meaning to check whether this load can be reused."
-                : "This record exists, but its exercise measurements or equipment setup cannot be confirmed as comparable. Weight has not been filled from it."}</p>
-              <Link href={comparableProjection.previousRecorded.historyHref} className="inline-flex min-h-11 items-center underline">View recorded workout</Link>
-            </div>
-          ) : comparableProjection?.status === "unavailable" &&
-            comparableProjection.reason === "no_comparable_history" ? (
-            <p>No earlier set found for this exact exercise</p>
-          ) : (
-            <p>Previous comparison unavailable</p>
-          )}
-        </details>
         <div
           className={cn(
             "mt-1 grid gap-2",
@@ -2119,6 +1967,7 @@ export function ExerciseCard({
           <div className="flex min-w-0 items-start gap-2">
             <h2
               id={`session-exercise-heading-${exercise.id}`}
+              tabIndex={-1}
               className={cn(
                 "min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium",
                 isCurrentExercise
@@ -2210,17 +2059,23 @@ export function ExerciseCard({
             {skipConfirmationError && (
               <div
                 id={`skip-recovery-description-${exercise.id}`}
+                tabIndex={-1}
                 role="status"
                 className="rounded-lg border border-destructive/40 bg-destructive/5 p-3"
               >
                 <p className="font-medium">Skip was not confirmed</p>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                <p
+                  id={`skip-confirmation-error-${exercise.id}`}
+                  className="mt-1 text-xs leading-5 text-muted-foreground"
+                >
                   {skipConfirmationError}
                 </p>
                 <div className="mt-2 grid gap-2 min-[420px]:grid-cols-2">
                   <Button
                     type="button"
                     variant="outline"
+                    data-skip-retry
+                    aria-describedby={`skip-confirmation-error-${exercise.id}`}
                     onClick={() => onAdjustIntentChange("skip")}
                   >
                     Try skipping again
@@ -2271,6 +2126,7 @@ export function ExerciseCard({
               exerciseId={exercise.id}
               exerciseName={exercise.name}
               metricType={performedMetricType}
+              editablePlan={{ weightSuffix, timedPrescription: exercise.timedPrescription }}
               rows={activeSetProjection.rows}
               diagnostics={activeSetProjection.diagnostics}
               diagnosticRows={activeSetDiagnosticRows}
@@ -2354,24 +2210,46 @@ export function ExerciseCard({
                   occurrenceMutationEntries.find(
                     (entry) => entry.occurrenceId === row.occurrenceId,
                   ) ?? null;
+                const skipped = row.state === "skipped" && occurrenceMutation == null
+                  ? workingOccurrences.find((item) => item.id === row.occurrenceId &&
+                      item.outcome === "skipped" && !item.outcomeReason?.startsWith("exercise:") &&
+                      !isAppendedExtraSetOccurrence(item))
+                  : undefined;
+                const canRestore = skipped && onRestoreSkippedSet &&
+                  !exercise.sets.some((set) => set.setNo >= skipped.kindOrdinal + 1) &&
+                  exercise.modificationType !== "skipped";
                 return (
-                  <OccurrenceSaveStatus
-                    entry={occurrenceMutation}
-                    displayLabel={row.label}
-                    saved={
-                      occurrenceMutation == null ||
-                      acknowledgedOccurrenceIds.includes(row.occurrenceId)
-                    }
-                    runtimeState={
-                      occurrenceMutation == null
-                        ? null
-                        : occurrenceRuntimeSaveStates[
-                            occurrenceMutation.clientKey
-                          ] ?? null
-                    }
-                    onRetry={onRetryOccurrenceMutation}
-                    onDiscard={onDiscardOccurrenceMutation}
-                  />
+                  <>
+                    <OccurrenceSaveStatus
+                      entry={occurrenceMutation}
+                      displayLabel={row.label}
+                      saved={
+                        occurrenceMutation == null ||
+                        acknowledgedOccurrenceIds.includes(row.occurrenceId)
+                      }
+                      runtimeState={
+                        occurrenceMutation == null
+                          ? null
+                          : occurrenceRuntimeSaveStates[
+                              occurrenceMutation.clientKey
+                            ] ?? null
+                      }
+                      onRetry={onRetryOccurrenceMutation}
+                      onDiscard={onDiscardOccurrenceMutation}
+                    />
+                    {canRestore && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="mt-1 min-h-11"
+                        disabled={occurrenceChangesBlocked || pending || logRequestKey != null ||
+                          occurrenceMutationEntries.length > 0 || skipConfirmationPending}
+                        onClick={() => void onRestoreSkippedSet(skipped)}
+                      >
+                        Undo skip · {row.label}
+                      </Button>
+                    )}
+                  </>
                 );
               }}
             />
@@ -2458,11 +2336,6 @@ export function ExerciseCard({
                       supported={metricSupported}
                       draft={currentLedgerDraft}
                       setDraft={setCurrentLedgerDraft}
-                      onWeightEdit={() => {
-                        if (!currentLedgerIsAppended) {
-                          draftWeightEditedRef.current = true;
-                        }
-                      }}
                       stepWeight={stepWeight}
                       weightStepsAvailable={weightStepsAvailable}
                       unit={unit}
@@ -2991,20 +2864,6 @@ export function ExerciseCard({
                             formDemo: restored.exercise.formDemo ?? null,
                             media: restored.exercise.media ?? null,
                           });
-                          setDraft((current) => ({
-                            ...current,
-                            weight:
-                              restored.targetLoad != null &&
-                              restored.targetLoadUnit != null
-                                ? convertWeight(
-                                    restored.targetLoad,
-                                    restored.targetLoadUnit,
-                                    unit,
-                                  )
-                                : null,
-                            weightUnit: restored.targetLoad == null ? null : unit,
-                            note: "",
-                          }));
                           toast.success("Alternative undone");
                         } catch {
                           toast.error("The alternative could not be undone.");
@@ -3090,6 +2949,7 @@ export function ExerciseCard({
         <div className="flex flex-col gap-3 border-t p-3">
           <div
             id={`skip-recovery-description-${exercise.id}`}
+            tabIndex={-1}
             role="status"
             className="rounded-lg border bg-background p-3"
           >
@@ -3314,14 +3174,16 @@ function SetEntry({
   supported,
   draft,
   setDraft,
-  onWeightEdit = () => undefined,
   stepWeight,
   weightStepsAvailable,
   unit,
   hasWeight,
   weightLabel,
+  weightSetup = "ready",
+  showWeightLabel = false,
   plateConfig,
   machineLoadConfig,
+  cableGuide,
   prioritizePerformedMeasure = false,
   compactLedger = false,
   optionalOnly = false,
@@ -3330,14 +3192,16 @@ function SetEntry({
   supported: boolean;
   draft: SetDraft;
   setDraft: React.Dispatch<React.SetStateAction<SetDraft>>;
-  onWeightEdit?: () => void;
   weightStepsAvailable: boolean;
   stepWeight: (current: number | null, dir: 1 | -1, mode?: LoadStepMode) => number | null;
   unit: string;
   hasWeight: boolean;
   weightLabel?: string;
+  weightSetup?: "ready" | "pending" | "checking";
+  showWeightLabel?: boolean;
   plateConfig?: PlateMathConfig;
   machineLoadConfig?: MachineLoadConfig | null;
+  cableGuide?: CableEntryGuide | null;
   prioritizePerformedMeasure?: boolean;
   compactLedger?: boolean;
   optionalOnly?: boolean;
@@ -3347,6 +3211,47 @@ function SetEntry({
   const weightInputId = useId();
   const distanceInputId = useId();
   const durationInputId = useId();
+  const entryErrorId = useId();
+  const [editing, setEditing] = useState<EntryMeasure | null>(null);
+  function visibleError(field: EntryMeasure) {
+    const text = draft.entryText?.[field];
+    // A trailing separator is a normal intermediate keystroke. Save remains
+    // disabled, but don't announce a mistake while the user types the fraction.
+    if (editing === field && (field === "weight" || field === "distanceKm") &&
+        text && /^\d*[.,]$/.test(text)) return null;
+    return entryMeasureError(field, text);
+  }
+  function measureProps(field: EntryMeasure) {
+    const text = draft.entryText?.[field];
+    const invalid = visibleError(field) != null;
+    return {
+      value: text ?? draft[field] ?? "",
+      "aria-invalid": invalid || undefined,
+      "aria-describedby": invalid ? `${entryErrorId}-${field}` : undefined,
+      onFocus: () => setEditing(field),
+      onBlur: () => setEditing(null),
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+        if (field === "weight" && weightSetup === "checking") return;
+        const value = event.currentTarget.value;
+        // A delayed control refresh can echo "NaN" as a plain event. Keep
+        // the draft intact. Real text edits (including paste) still go
+        // through validation and block logging until corrected.
+        if (
+          field === "weight" && value === "NaN" &&
+          event.nativeEvent.type === "input" && !("inputType" in event.nativeEvent) &&
+          event.currentTarget !== event.currentTarget.ownerDocument.activeElement
+        ) return;
+        setDraft((current) => editMeasure(current, field, value));
+      },
+    };
+  }
+  const cableLine = cableGuide ? cableEntryHint(cableGuide, draft.weight) : null;
+  function canStepWeight(direction: 1 | -1) {
+    if (!weightStepsAvailable) return false;
+    if (!cableGuide) return true;
+    if (draft.weight == null && draft.entryText?.weight) return false;
+    return adjacentCableWeight(cableGuide, draft.weight, direction) != null;
+  }
   const plateLine =
     (unit === "lb" || unit === "kg")
       ? formatCompactPlateLoadGuidance(draft.weight, plateConfig, unit)
@@ -3357,7 +3262,7 @@ function SetEntry({
       : null;
   if (!supported) {
     return (
-      <p role="alert" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+      <p role="alert" tabIndex={-1} data-workout-measurement-error="true" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
         This set cannot be saved with its current targets. For now, replace the exercise or skip the set and choose Technical or app issue. For future carries, choose “Loaded time — each side” in your plan and set the seconds per side.
       </p>
     );
@@ -3555,7 +3460,7 @@ function SetEntry({
                 htmlFor={weightInputId}
                 className={cn(
                   "text-xs font-medium",
-                  compactLedger && "sr-only",
+                  compactLedger && !showWeightLabel && "sr-only",
                 )}
               >
                 {weightLabel}
@@ -3571,13 +3476,13 @@ function SetEntry({
                     "!size-[44px] !min-h-[44px] !min-w-[44px]",
                 )}
                 onClick={() => {
-                  onWeightEdit();
                   setDraft((d) => ({
                     ...d,
                     weight: stepWeight(d.weight, -1, loadStepMode),
+                    entryText: { ...d.entryText, weight: undefined },
                   }));
                 }}
-                disabled={!weightStepsAvailable}
+                disabled={!canStepWeight(-1)}
                 aria-label="Decrease weight"
               >
                 <Minus className="size-4" />
@@ -3585,6 +3490,7 @@ function SetEntry({
               <div className="relative min-w-0 flex-1">
                 <Input
                   id={weightInputId}
+                  readOnly={weightSetup === "checking"}
                   aria-label={weightLabel ?? "Weight"}
                   inputMode="decimal"
                   className={cn(
@@ -3592,15 +3498,7 @@ function SetEntry({
                     compactLedger &&
                       "!h-[var(--active-number-height,44px)] !min-h-[var(--active-number-height,44px)] px-1 pb-3 text-lg font-semibold",
                   )}
-                  value={draft.weight ?? ""}
-                  onChange={(event) => {
-                    const rawValue = event.currentTarget.value;
-                    onWeightEdit();
-                    setDraft((d) => ({
-                      ...d,
-                      weight: parseFiniteDraftNumber(rawValue, d.weight),
-                    }));
-                  }}
+                  {...measureProps("weight")}
                 />
                 <span
                   className={cn(
@@ -3622,21 +3520,21 @@ function SetEntry({
                     "!size-[44px] !min-h-[44px] !min-w-[44px]",
                 )}
                 onClick={() => {
-                  onWeightEdit();
                   setDraft((d) => ({
                     ...d,
                     weight: stepWeight(d.weight, 1, loadStepMode),
+                    entryText: { ...d.entryText, weight: undefined },
                   }));
                 }}
-                disabled={!weightStepsAvailable}
+                disabled={!canStepWeight(1)}
                 aria-label="Increase weight"
               >
                 <Plus className="size-4" />
               </Button>
             </div>
-            {!weightStepsAvailable && (
+            {!weightStepsAvailable && weightSetup === "ready" && (
               <p className="text-xs text-muted-foreground">
-                Enter the load directly; exact equipment steps are not configured.
+                Enter the weight directly. Weight steps are unavailable.
               </p>
             )}
           </div>
@@ -3654,6 +3552,7 @@ function SetEntry({
             onClick={() => setDraft((d) => ({
               ...d,
               reps: Math.max(0, (d.reps ?? 0) - 1),
+              entryText: { ...d.entryText, reps: undefined },
             }))}
             aria-label="Decrease reps"
           >
@@ -3668,14 +3567,7 @@ function SetEntry({
                 compactLedger &&
                   "!h-[var(--active-number-height,44px)] !min-h-[var(--active-number-height,44px)] px-1 pb-3 text-lg font-semibold",
               )}
-              value={draft.reps ?? ""}
-              onChange={(event) => {
-                const rawValue = event.currentTarget.value;
-                setDraft((d) => ({
-                  ...d,
-                  reps: parseFiniteDraftNumber(rawValue, d.reps),
-                }));
-              }}
+              {...measureProps("reps")}
             />
             <span
               className={cn(
@@ -3699,6 +3591,7 @@ function SetEntry({
             onClick={() => setDraft((d) => ({
               ...d,
               reps: (d.reps ?? 0) + 1,
+              entryText: { ...d.entryText, reps: undefined },
             }))}
             aria-label="Increase reps"
           >
@@ -3717,17 +3610,7 @@ function SetEntry({
                 aria-label="Distance in kilometres"
                 inputMode="decimal"
                 className="pr-10 text-center text-base font-medium"
-                value={draft.distanceKm ?? ""}
-                onChange={(event) => {
-                  const rawValue = event.currentTarget.value;
-                  setDraft((current) => ({
-                    ...current,
-                    distanceKm: parseFiniteDraftNumber(
-                      rawValue,
-                      current.distanceKm,
-                    ),
-                  }));
-                }}
+                {...measureProps("distanceKm")}
               />
               <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center text-xs text-muted-foreground">
                 km
@@ -3746,17 +3629,7 @@ function SetEntry({
                 aria-label={metricType === "weight_duration_per_side" ? "Seconds per side — both sides completed" : "Duration in seconds"}
                 inputMode="numeric"
                 className="pr-10 text-center text-base font-medium"
-                value={draft.durationSeconds ?? ""}
-                onChange={(event) => {
-                  const rawValue = event.currentTarget.value;
-                  setDraft((current) => ({
-                    ...current,
-                    durationSeconds: parseFiniteDraftNumber(
-                      rawValue,
-                      current.durationSeconds,
-                    ),
-                  }));
-                }}
+                {...measureProps("durationSeconds")}
               />
               <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center text-xs text-muted-foreground">
                 sec
@@ -3765,15 +3638,15 @@ function SetEntry({
           </div>
         )}
       </div>
-      {(machineLine ?? plateLine) && (
+      {(cableLine ?? machineLine ?? plateLine) && (
         <p
           className={cn(
-            "rounded-md bg-muted/50 px-2 text-muted-foreground",
+            "rounded-md bg-muted/50 px-2 text-muted-foreground [overflow-wrap:anywhere]",
             compactLedger ? "py-1 text-xs leading-4" : "py-1.5 text-sm",
           )}
           aria-live="polite"
         >
-          {machineLine ?? plateLine}
+          {cableLine ?? machineLine ?? plateLine}
         </p>
       )}
       {hasWeight && showFineSteps && (
@@ -3787,6 +3660,14 @@ function SetEntry({
           </select>
         </label>
       )}
+      {entryMeasures.map((field) => {
+        const error = visibleError(field);
+        return error && (
+          <p key={field} id={`${entryErrorId}-${field}`} role="alert" className="text-sm font-medium text-destructive">
+            {error}
+          </p>
+        );
+      })}
       <SetEffortInput draft={draft} setDraft={setDraft} />
       {!prioritizePerformedMeasure && (
         <div className="space-y-2">{optionalSetFields}</div>

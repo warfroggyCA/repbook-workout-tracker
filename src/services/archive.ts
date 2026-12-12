@@ -8,8 +8,10 @@ import {
   completedSets,
   sessionExercises,
 } from "@/db/schema";
-import { TEST_DATA_PREFIX } from "@/services/workout-test-data";
-import { historyRevisionLockSql } from "@/services/history-revision-lock";
+import { withDbTransaction } from "@/db/transaction";
+import { sampleHistoryScopeSql } from "@/services/sample-history-scope";
+import { acquireHistoryRevisionLock, historyRevisionLockSql } from "@/services/history-revision-lock";
+import { activityRevisionSql } from "@/services/activity-writes";
 
 export type ArchiveActionResult =
   | {
@@ -52,27 +54,24 @@ export type BulkActivityArchivePreview = {
   activities: number;
   earliest: string | null;
   latest: string | null;
+  fingerprint: string;
 };
 
-export type SampleHistoryArchivePreview = {
-  workouts: number;
-  sessionExerciseGroups: number;
-  exerciseOccurrences: number;
-  sessionOccurrences: number;
-  sessionOccurrenceMutations: number;
-  sets: number;
-  notes: number;
-  contextualNotes: number;
-  painLogs: number;
-  fatigueLogs: number;
-  coachingMessages: number;
-  recommendations: number;
-  progressionJobs: number;
-  progressionJobInputSessions: number;
-  recordVersions: number;
+export type BulkActivityArchiveConfirmation = Pick<
+  BulkActivityArchivePreview, "activities" | "fingerprint"
+>;
+
+export const STALE_ACTIVITY_ARCHIVE =
+  "The activities changed. Nothing was archived. Check History and review the list again.";
+
+export type SampleHistoryArchivePreview = WorkoutArchivePreview & {
+  membershipDigest: string;
+  sessionEquipmentSnapshots: number;
+  sessionEquipmentSelectionReceipts: number;
 };
 
 export type ImportBatchArchivePreview = {
+  membershipDigest: string;
   importBatches: number;
   importFiles: number;
   workouts: number;
@@ -124,13 +123,18 @@ export async function archiveActivityRecord(
 ): Promise<ArchiveActionResult> {
   const operationId = randomUUID();
   const query = sql`
-    WITH target AS (
-      SELECT id, activity_type, started_at
-      FROM health_activities
-      WHERE id = ${activityId}::uuid
-        AND user_id = ${userId}::uuid
-        AND source = 'manual'
-        AND archived_at IS NULL
+    WITH owner_history_lock AS MATERIALIZED (
+      ${historyRevisionLockSql(userId)}
+    ), target AS MATERIALIZED (
+      SELECT ha.id, ha.activity_type, timezone(zone.name, ha.started_at)::date AS local_date
+      FROM health_activities ha
+      CROSS JOIN owner_history_lock
+      LEFT JOIN pg_timezone_names zone ON zone.name = ha.timezone
+      WHERE ha.id = ${activityId}::uuid
+        AND ha.user_id = ${userId}::uuid
+        AND ha.source = 'manual'
+        AND ha.archived_at IS NULL
+      FOR UPDATE OF ha
     ), new_operation AS (
       INSERT INTO archive_operations (
         id, user_id, action, status, summary, record_counts
@@ -140,7 +144,8 @@ export async function archiveActivityRecord(
         ${userId}::uuid,
         'activity.archive',
         'active',
-        'Archived ' || activity_type || ' activity from ' || started_at::date,
+        'Archived ' || activity_type || ' activity' ||
+          coalesce(' from ' || to_char(local_date, 'YYYY-MM-DD'), ' (local date unavailable)'),
         jsonb_build_object('activities', 1)
       FROM target
       RETURNING id, summary, record_counts
@@ -148,6 +153,7 @@ export async function archiveActivityRecord(
       UPDATE health_activities
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
       WHERE id IN (SELECT id FROM target)
+        AND user_id = ${userId}::uuid AND source = 'manual' AND archived_at IS NULL
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), recorded_member AS (
@@ -187,16 +193,13 @@ export async function archiveCompletedSetRecord(
   const operationId = randomUUID();
   const progressionJobId = randomUUID();
   const query = sql`
-    WITH owner_history_lock AS MATERIALIZED (
-      ${historyRevisionLockSql(userId)}
-    ), target AS (
+    WITH target AS MATERIALIZED (
       SELECT cs.id, cs.session_exercise_id, ws.id AS session_id,
         ws.template_name, ws.started_at, ws.status, ws.history_revision,
         se.source_slot_lineage_id
       FROM completed_sets cs
       JOIN session_exercises se ON se.id = cs.session_exercise_id
       JOIN workout_sessions ws ON ws.id = se.session_id
-      CROSS JOIN owner_history_lock
       WHERE cs.id = ${setId}::uuid
         AND ws.user_id = ${userId}::uuid
         AND cs.archived_at IS NULL
@@ -379,10 +382,11 @@ export async function archiveCompletedSetRecord(
     )
     SELECT id AS operation_id, summary, record_counts FROM new_operation
   `;
-  return actionResult(
-    resultRows(await db.execute(query))[0],
-    "Active set not found."
-  );
+  return withDbTransaction(db, async (tx) => {
+    // Include notes committed while the archive was waiting for this owner.
+    await acquireHistoryRevisionLock(tx, userId);
+    return actionResult(resultRows(await tx.execute(query))[0], "Active set not found.");
+  });
 }
 
 export async function getWorkoutArchivePreview(
@@ -441,7 +445,7 @@ export async function getWorkoutArchivePreview(
         WHERE r.user_id = ws.user_id
           AND r.archived_at IS NULL
           AND (
-            coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? ws.id::text
+            r.evidence->'sessionIds' @> jsonb_build_array(ws.id::text)
             OR r.progression_job_id IN (SELECT id FROM affected_jobs)
           )
       ) AS recommendations,
@@ -501,16 +505,14 @@ export async function archiveWorkoutRecord(
 ): Promise<ArchiveActionResult> {
   const operationId = randomUUID();
   const query = sql`
-    WITH owner_history_lock AS MATERIALIZED (
-      ${historyRevisionLockSql(userId)}
-    ), target AS (
+    WITH target AS MATERIALIZED (
       SELECT id, user_id, template_name, started_at
       FROM workout_sessions
-      CROSS JOIN owner_history_lock
       WHERE id = ${sessionId}::uuid
         AND user_id = ${userId}::uuid
         AND status IN ('completed', 'abandoned')
         AND archived_at IS NULL
+      FOR UPDATE
     ), affected_jobs AS (
       SELECT job.id
       FROM progression_jobs job
@@ -554,7 +556,7 @@ export async function archiveWorkoutRecord(
           WHERE r.user_id = target.user_id
             AND r.archived_at IS NULL
             AND (
-              coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? target.id::text
+              r.evidence->'sessionIds' @> jsonb_build_array(target.id::text)
               OR r.progression_job_id IN (SELECT id FROM affected_jobs)
             )
         ) AS recommendations,
@@ -620,6 +622,9 @@ export async function archiveWorkoutRecord(
       UPDATE workout_sessions
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
       WHERE id IN (SELECT id FROM target)
+        AND user_id = ${userId}::uuid
+        AND status IN ('completed', 'abandoned')
+        AND archived_at IS NULL
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), archived_recommendations AS (
@@ -628,7 +633,7 @@ export async function archiveWorkoutRecord(
       WHERE user_id = ${userId}::uuid
         AND archived_at IS NULL
         AND (
-          coalesce(evidence->'sessionIds', '[]'::jsonb) ? ${sessionId}::text
+          evidence->'sessionIds' @> jsonb_build_array(${sessionId}::text)
           OR progression_job_id IN (SELECT id FROM affected_jobs)
         )
         AND EXISTS (SELECT 1 FROM new_operation)
@@ -736,12 +741,56 @@ export async function archiveWorkoutRecord(
       FROM target CROSS JOIN new_operation
       RETURNING id
     )
-    SELECT id AS operation_id, summary, record_counts FROM new_operation
+    SELECT id AS operation_id, summary, record_counts,
+      (SELECT count(*) FROM archived_workout) = 1
+        AND (SELECT count(*) FROM recorded_members) = (SELECT count(*) FROM member_input)
+        AND (SELECT count(*) FROM recorded_audit) = 1 AS recorded
+    FROM new_operation
   `;
-  return actionResult(
-    resultRows(await db.execute(query))[0],
-    "Active completed workout not found."
-  );
+  return withDbTransaction(db, async (tx) => {
+    // A lock wait inside the archive statement would retain its old snapshot.
+    // Start a fresh statement after any earlier single or bulk archive commits.
+    await acquireHistoryRevisionLock(tx, userId);
+    const [row] = resultRows(await tx.execute(query));
+    if (row && !row.recorded) throw new Error("The workout archive could not be verified.");
+    return actionResult(row, "Active completed workout not found.");
+  });
+}
+
+/** The preview and locked write must identify the same owner's entire import. */
+function activeHevyBatchSource(userId: string, batchId: string) {
+  return sql`
+    FROM history_import_batches hib
+    JOIN import_events ie ON ie.id = hib.import_event_id AND ie.user_id = hib.user_id
+    WHERE hib.id = ${batchId}::uuid
+      AND hib.user_id = ${userId}::uuid
+      AND hib.source = 'hevy'
+      AND hib.status = 'confirmed'
+      AND hib.archived_at IS NULL
+      AND ie.source = 'csv'
+      AND ie.status = 'confirmed'
+      AND NOT EXISTS (
+        SELECT 1 FROM workout_sessions linked
+        WHERE linked.import_batch_id = hib.id AND linked.user_id <> hib.user_id
+      )
+  `;
+}
+
+export const STALE_HEVY_ARCHIVE =
+  "This import changed or is unavailable. Nothing was archived. Review the import again.";
+
+// Tie the short-lived preview to this owner, even when no workouts remain.
+// Row versions also catch a session that was archived and restored in between.
+function hevyWorkoutMembershipSql(userId: string) {
+  return sql`
+    encode(sha256(convert_to(
+      'hevy-workouts/1:' || ${userId}::uuid::text || ':' ||
+      target.id::text || ':' || target.import_event_id::text || ':' ||
+      coalesce((SELECT string_agg(id::text || ':' || row_version, ',' ORDER BY id)
+        FROM active_sessions), ''),
+      'UTF8'
+    )), 'hex')
+  `;
 }
 
 export async function getImportBatchArchivePreview(
@@ -753,14 +802,9 @@ export async function getImportBatchArchivePreview(
     WITH target AS (
       SELECT hib.id, hib.import_event_id, hib.summary, ie.parsed_payload,
         ie.confirmed_payload
-      FROM history_import_batches hib
-      JOIN import_events ie ON ie.id = hib.import_event_id
-      WHERE hib.id = ${batchId}::uuid
-        AND hib.user_id = ${userId}::uuid
-        AND hib.status = 'confirmed'
-        AND hib.archived_at IS NULL
+      ${activeHevyBatchSource(userId, batchId)}
     ), active_sessions AS (
-      SELECT ws.id
+      SELECT ws.id, ws.xmin::text AS row_version
       FROM workout_sessions ws
       WHERE ws.import_batch_id IN (SELECT id FROM target)
         AND ws.archived_at IS NULL
@@ -786,6 +830,7 @@ export async function getImportBatchArchivePreview(
         AND ws.import_batch_id IN (SELECT id FROM target)
     )
     SELECT
+      ${hevyWorkoutMembershipSql(userId)} AS membership_digest,
       1::int AS import_batches,
       1::int AS import_files,
       (SELECT count(*)::int FROM active_sessions) AS workouts,
@@ -827,7 +872,7 @@ export async function getImportBatchArchivePreview(
           AND (
             EXISTS (
               SELECT 1 FROM active_sessions ws
-              WHERE coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? ws.id::text
+              WHERE r.evidence->'sessionIds' @> jsonb_build_array(ws.id::text)
             )
             OR r.progression_job_id IN (SELECT id FROM affected_jobs)
           )) AS recommendations,
@@ -871,6 +916,7 @@ export async function getImportBatchArchivePreview(
   const row = resultRows(await db.execute(query))[0];
   if (!row) return null;
   return {
+    membershipDigest: String(row.membership_digest),
     importBatches: Number(row.import_batches),
     importFiles: Number(row.import_files),
     workouts: Number(row.workouts),
@@ -900,25 +946,21 @@ export async function archiveImportBatchRecord(
   db: Db,
   userId: string,
   batchId: string,
-  expected?: ImportBatchArchivePreview
+  expected: ImportBatchArchivePreview
 ): Promise<ArchiveActionResult> {
   const operationId = randomUUID();
-  const expectedCounts = expected ? JSON.stringify(expected) : null;
+  if (!expected || !/^[0-9a-f]{64}$/.test(expected.membershipDigest)) {
+    return { ok: false, reason: STALE_HEVY_ARCHIVE };
+  }
+  const { membershipDigest, ...counts } = expected;
+  const expectedCounts = JSON.stringify(counts);
   const query = sql`
-    WITH owner_history_lock AS MATERIALIZED (
-      ${historyRevisionLockSql(userId)}
-    ), target AS (
+    WITH target AS MATERIALIZED (
       SELECT hib.id, hib.import_event_id, hib.original_filename, hib.summary,
         ie.parsed_payload, ie.confirmed_payload
-      FROM history_import_batches hib
-      JOIN import_events ie ON ie.id = hib.import_event_id
-      CROSS JOIN owner_history_lock
-      WHERE hib.id = ${batchId}::uuid
-        AND hib.user_id = ${userId}::uuid
-        AND hib.status = 'confirmed'
-        AND hib.archived_at IS NULL
+      ${activeHevyBatchSource(userId, batchId)}
     ), active_sessions AS (
-      SELECT ws.id
+      SELECT ws.id, ws.xmin::text AS row_version
       FROM workout_sessions ws
       WHERE ws.import_batch_id IN (SELECT id FROM target)
         AND ws.archived_at IS NULL
@@ -954,7 +996,7 @@ export async function archiveImportBatchRecord(
         AND (
           EXISTS (
             SELECT 1 FROM active_sessions ws
-            WHERE coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? ws.id::text
+            WHERE r.evidence->'sessionIds' @> jsonb_build_array(ws.id::text)
           )
           OR r.progression_job_id IN (SELECT id FROM affected_jobs)
         )
@@ -967,6 +1009,7 @@ export async function archiveImportBatchRecord(
         AND ci.archived_at IS NULL
     ), counts AS (
       SELECT
+        ${hevyWorkoutMembershipSql(userId)} AS membership_digest,
         1::int AS import_batches,
         1::int AS import_files,
         (SELECT count(*)::int FROM active_sessions) AS workouts,
@@ -1073,8 +1116,8 @@ export async function archiveImportBatchRecord(
         'Archived Hevy import ' || target.original_filename,
         scope.record_counts
       FROM target CROSS JOIN scope
-      WHERE ${expectedCounts}::jsonb IS NULL
-        OR scope.record_counts = ${expectedCounts}::jsonb
+      WHERE scope.membership_digest = ${membershipDigest}
+        AND scope.record_counts = ${expectedCounts}::jsonb
       RETURNING id, summary, record_counts
     ), archived_batch AS (
       UPDATE history_import_batches
@@ -1215,58 +1258,102 @@ export async function archiveImportBatchRecord(
     )
     SELECT id AS operation_id, summary, record_counts FROM new_operation
   `;
-  return actionResult(
-    resultRows(await db.execute(query))[0],
-    "Active confirmed import batch not found."
-  );
+  return withDbTransaction(db, async (tx) => {
+    // Include notes committed while the archive was waiting for this owner.
+    await acquireHistoryRevisionLock(tx, userId);
+    return actionResult(resultRows(await tx.execute(query))[0], STALE_HEVY_ARCHIVE);
+  });
+}
+
+// A row revision covers every saved field. The short-lived row version also
+// detects an archive and restore that put the same values back before confirmation.
+function manualActivityTargetsSql(userId: string, lock: boolean) {
+  return sql`
+    SELECT ha.id, ${activityRevisionSql("ha")} AS revision, ha.xmin::text AS row_version,
+      timezone(zone.name, ha.started_at)::date AS local_date
+    FROM health_activities ha
+    ${lock ? sql`CROSS JOIN owner_history_lock` : sql``}
+    LEFT JOIN pg_timezone_names zone ON zone.name = ha.timezone
+    WHERE ha.user_id = ${userId}::uuid AND ha.source = 'manual' AND ha.archived_at IS NULL
+    ${lock ? sql`ORDER BY ha.id FOR UPDATE OF ha` : sql``}
+  `;
+}
+
+function manualActivityCountsSql(userId: string) {
+  return sql`
+    SELECT count(*)::int AS activities,
+      CASE WHEN count(local_date) = count(*) THEN to_char(min(local_date), 'YYYY-MM-DD') END AS earliest,
+      CASE WHEN count(local_date) = count(*) THEN to_char(max(local_date), 'YYYY-MM-DD') END AS latest,
+      encode(sha256(convert_to(
+        'manual-activities/1:' || ${userId}::uuid::text || ':' ||
+        coalesce(string_agg(id::text || ':' || revision || ':' || row_version, ',' ORDER BY id), ''),
+        'UTF8'
+      )), 'hex') AS activity_fingerprint
+    FROM activity_targets
+  `;
+}
+
+export function bulkActivityArchivePreviewSql(userId: string) {
+  return sql`
+    WITH activity_targets AS (${manualActivityTargetsSql(userId, false)})
+    ${manualActivityCountsSql(userId)}
+  `;
+}
+
+export function bulkActivityArchivePreviewFromRow(
+  row: Record<string, unknown> | undefined
+): BulkActivityArchivePreview {
+  return {
+    activities: Number(row?.activities ?? 0),
+    earliest: row?.earliest == null ? null : String(row.earliest),
+    latest: row?.latest == null ? null : String(row.latest),
+    fingerprint: String(row?.activity_fingerprint ?? ""),
+  };
 }
 
 export async function getBulkActivityArchivePreview(
   db: Db,
   userId: string
 ): Promise<BulkActivityArchivePreview> {
-  const row = resultRows(
-    await db.execute(sql`
-      SELECT count(*)::int AS activities,
-        min(started_at)::date::text AS earliest,
-        max(started_at)::date::text AS latest
-      FROM health_activities
-      WHERE user_id = ${userId}::uuid
-        AND source = 'manual'
-        AND archived_at IS NULL
-    `)
-  )[0];
-  return {
-    activities: Number(row?.activities ?? 0),
-    earliest: row?.earliest == null ? null : String(row.earliest),
-    latest: row?.latest == null ? null : String(row.latest),
-  };
+  const [row] = resultRows(await db.execute(bulkActivityArchivePreviewSql(userId)));
+  return bulkActivityArchivePreviewFromRow(row);
 }
 
 /**
  * Bulk archive of every active manual activity as one atomic operation.
- * The caller's previewed count is revalidated inside the statement, so a
- * stale confirmation makes no changes. Activities archived earlier keep
- * their original operation and are not claimed by this one.
+ * Lock activities before the account, in the same order as activity edits.
+ * A concurrent insert or restore can be invisible to the statement snapshot.
+ * Compare that snapshot's evidence revision to the locked account revision
+ * to reject such changes during the statement, including while waiting.
  */
 export async function archiveAllManualActivityRecords(
   db: Db,
   userId: string,
-  expectedActivities: number
+  expected: BulkActivityArchiveConfirmation
 ): Promise<ArchiveActionResult> {
+  if (!Number.isSafeInteger(expected?.activities) || expected.activities <= 0 ||
+      typeof expected.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(expected.fingerprint)) {
+    return { ok: false, reason: STALE_ACTIVITY_ARCHIVE };
+  }
   const operationId = randomUUID();
   const query = sql`
-    WITH target AS (
-      SELECT id, started_at
-      FROM health_activities
-      WHERE user_id = ${userId}::uuid
-        AND source = 'manual'
-        AND archived_at IS NULL
-    ), counts AS (
-      SELECT count(*)::int AS activities,
-        min(started_at)::date AS earliest,
-        max(started_at)::date AS latest
-      FROM target
+    WITH owner_history_lock AS MATERIALIZED (
+      ${historyRevisionLockSql(userId)}
+    ), activity_targets AS MATERIALIZED (
+      ${manualActivityTargetsSql(userId, true)}
+    ), counts AS MATERIALIZED (
+      ${manualActivityCountsSql(userId)}
+    ), confirmed AS MATERIALIZED (
+      SELECT counts.*
+      FROM counts CROSS JOIN users account
+      WHERE counts.activities > 0
+        AND counts.activities = ${expected.activities}::bigint
+        AND counts.activity_fingerprint = ${expected.fingerprint}
+        AND account.id = ${userId}::uuid
+        AND account.analysis_evidence_revision = (
+          SELECT analysis_evidence_revision FROM users WHERE id = ${userId}::uuid
+        )
+      FOR NO KEY UPDATE OF account
     ), new_operation AS (
       INSERT INTO archive_operations (
         id, user_id, action, status, summary, record_counts
@@ -1276,17 +1363,17 @@ export async function archiveAllManualActivityRecords(
         ${userId}::uuid,
         'activity_history.archive',
         'active',
-        'Archived all ' || counts.activities || ' manual activities (' ||
-          counts.earliest || ' to ' || counts.latest || ')',
+        'Archived all ' || counts.activities ||
+          CASE WHEN counts.activities = 1 THEN ' manual activity' ELSE ' manual activities' END ||
+          coalesce(' (' || counts.earliest || ' to ' || counts.latest || ')', ' (local dates unavailable)'),
         jsonb_build_object('activities', counts.activities)
-      FROM counts
-      WHERE counts.activities > 0
-        AND counts.activities = ${expectedActivities}::int
+      FROM confirmed counts
       RETURNING id, summary, record_counts
     ), archived_activities AS (
       UPDATE health_activities
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
-      WHERE id IN (SELECT id FROM target)
+      WHERE id IN (SELECT id FROM activity_targets)
+        AND user_id = ${userId}::uuid AND source = 'manual' AND archived_at IS NULL
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), member_input AS (
@@ -1326,7 +1413,7 @@ export async function archiveAllManualActivityRecords(
   `;
   return actionResult(
     resultRows(await db.execute(query))[0],
-    "The activity list changed since the preview. Review the updated count and confirm again."
+    STALE_ACTIVITY_ARCHIVE
   );
 }
 
@@ -1334,250 +1421,26 @@ export async function getSampleHistoryArchivePreview(
   db: Db,
   userId: string
 ): Promise<SampleHistoryArchivePreview> {
-  const prefixPattern = `${TEST_DATA_PREFIX}%`;
-  const row = resultRows(
+  const [row] = resultRows<{ record_counts: Omit<SampleHistoryArchivePreview, "membershipDigest">; membershipDigest: string }>(
     await db.execute(sql`
-      WITH target AS (
-        SELECT id, user_id FROM workout_sessions
-        WHERE user_id = ${userId}::uuid
-          AND template_name LIKE ${prefixPattern}
-          AND archived_at IS NULL
-      ), affected_jobs AS (
-        SELECT job.id
-        FROM progression_jobs job
-        WHERE job.user_id = ${userId}::uuid
-          AND (
-            job.session_id IN (SELECT id FROM target)
-            OR EXISTS (
-              SELECT 1 FROM progression_job_input_sessions input
-              WHERE input.job_id = job.id
-                AND input.session_id IN (SELECT id FROM target)
-            )
-          )
-      )
-      SELECT
-        (SELECT count(*)::int FROM target) AS workouts,
-        (SELECT count(*)::int FROM session_exercise_groups seg
-          WHERE seg.session_id IN (SELECT id FROM target)) AS session_exercise_groups,
-        (SELECT count(*)::int FROM session_exercises se
-          WHERE se.session_id IN (SELECT id FROM target)) AS exercise_occurrences,
-        (SELECT count(*)::int FROM session_occurrences occurrence
-          WHERE occurrence.session_id IN (SELECT id FROM target)) AS session_occurrences,
-        (SELECT count(*)::int FROM session_occurrence_mutations mutation
-          JOIN session_occurrences occurrence ON occurrence.id = mutation.occurrence_id
-          WHERE occurrence.session_id IN (SELECT id FROM target)) AS session_occurrence_mutations,
-        (SELECT count(*)::int FROM completed_sets cs
-          JOIN session_exercises se ON se.id = cs.session_exercise_id
-          WHERE se.session_id IN (SELECT id FROM target)
-            AND cs.archived_at IS NULL) AS sets,
-        (SELECT count(*)::int FROM session_notes sn
-          WHERE sn.session_id IN (SELECT id FROM target)
-            AND sn.archived_at IS NULL) AS notes,
-        (SELECT count(*)::int FROM contextual_notes note
-          WHERE note.session_id IN (SELECT id FROM target)
-            AND note.archived_at IS NULL) AS contextual_notes,
-        (SELECT count(*)::int FROM pain_logs pl
-          WHERE pl.session_id IN (SELECT id FROM target)
-            AND pl.archived_at IS NULL) AS pain_logs,
-        (SELECT count(*)::int FROM fatigue_logs fl
-          WHERE fl.session_id IN (SELECT id FROM target)
-            AND fl.archived_at IS NULL) AS fatigue_logs,
-        (SELECT count(*)::int FROM coaching_insights ci
-          WHERE ci.session_id IN (SELECT id FROM target)
-            AND ci.kind IN ('live_user', 'live_assistant')
-            AND ci.archived_at IS NULL) AS coaching_messages,
-        (SELECT count(*)::int FROM recommendations r
-          WHERE r.user_id = ${userId}::uuid
-            AND r.archived_at IS NULL
-            AND (
-              EXISTS (
-                SELECT 1 FROM target
-                WHERE coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? target.id::text
-              )
-              OR r.progression_job_id IN (SELECT id FROM affected_jobs)
-            )) AS recommendations,
-        (SELECT count(*)::int FROM affected_jobs) AS progression_jobs,
-        (SELECT count(*)::int FROM progression_job_input_sessions input
-          WHERE input.job_id IN (SELECT id FROM affected_jobs)
-        ) AS progression_job_input_sessions,
-        (SELECT count(*)::int FROM record_versions version
-          WHERE version.user_id = ${userId}::uuid
-            AND (
-              (version.entity_type = 'workout_session'
-                AND version.entity_id IN (SELECT id FROM target))
-              OR (
-                version.entity_type = 'session_exercise'
-                AND version.entity_id IN (
-                  SELECT exercise.id FROM session_exercises exercise
-                  WHERE exercise.session_id IN (SELECT id FROM target)
-                )
-              )
-              OR (
-                version.entity_type = 'completed_set'
-                AND version.entity_id IN (
-                  SELECT completed.id FROM completed_sets completed
-                  JOIN session_exercises exercise
-                    ON exercise.id = completed.session_exercise_id
-                  WHERE exercise.session_id IN (SELECT id FROM target)
-                )
-              )
-            )
-        ) AS record_versions
+      WITH ${sampleHistoryScopeSql(userId)}
+      SELECT record_counts, membership_digest AS "membershipDigest" FROM scope
     `)
-  )[0];
-  return {
-    workouts: Number(row?.workouts ?? 0),
-    sessionExerciseGroups: Number(row?.session_exercise_groups ?? 0),
-    exerciseOccurrences: Number(row?.exercise_occurrences ?? 0),
-    sessionOccurrences: Number(row?.session_occurrences ?? 0),
-    sessionOccurrenceMutations: Number(row?.session_occurrence_mutations ?? 0),
-    sets: Number(row?.sets ?? 0),
-    notes: Number(row?.notes ?? 0),
-    contextualNotes: Number(row?.contextual_notes ?? 0),
-    painLogs: Number(row?.pain_logs ?? 0),
-    fatigueLogs: Number(row?.fatigue_logs ?? 0),
-    coachingMessages: Number(row?.coaching_messages ?? 0),
-    recommendations: Number(row?.recommendations ?? 0),
-    progressionJobs: Number(row?.progression_jobs ?? 0),
-    progressionJobInputSessions: Number(
-      row?.progression_job_input_sessions ?? 0
-    ),
-    recordVersions: Number(row?.record_versions ?? 0),
-  };
+  );
+  return { ...row.record_counts, membershipDigest: row.membershipDigest };
 }
 
-/**
- * Bulk archive of every active sample workout (template name carries the
- * sample-data prefix) plus their linked evidence, exactly like a single
- * workout archive but as one operation with one Undo. The full previewed
- * scope is revalidated inside the statement, so a stale confirmation makes
- * no changes. Sample rows keep their IDs, children, and provenance.
- */
+/** Revalidate the exact preview after the prior history writer commits. */
 export async function archiveSampleHistoryRecords(
   db: Db,
   userId: string,
   expected: SampleHistoryArchivePreview
 ): Promise<ArchiveActionResult> {
   const operationId = randomUUID();
-  const prefixPattern = `${TEST_DATA_PREFIX}%`;
-  const expectedCounts = JSON.stringify(expected);
+  const { membershipDigest, ...counts } = expected;
+  const expectedCounts = JSON.stringify(counts);
   const query = sql`
-    WITH owner_history_lock AS MATERIALIZED (
-      ${historyRevisionLockSql(userId)}
-    ), target AS (
-      SELECT id FROM workout_sessions
-      CROSS JOIN owner_history_lock
-      WHERE user_id = ${userId}::uuid
-        AND template_name LIKE ${prefixPattern}
-        AND archived_at IS NULL
-    ), affected_jobs AS (
-      SELECT job.id
-      FROM progression_jobs job
-      WHERE job.user_id = ${userId}::uuid
-        AND (
-          job.session_id IN (SELECT id FROM target)
-          OR EXISTS (
-            SELECT 1 FROM progression_job_input_sessions input
-            WHERE input.job_id = job.id
-              AND input.session_id IN (SELECT id FROM target)
-          )
-        )
-    ), linked_recommendations AS (
-      SELECT r.id
-      FROM recommendations r
-      WHERE r.user_id = ${userId}::uuid
-        AND r.archived_at IS NULL
-        AND (
-          EXISTS (
-            SELECT 1 FROM target
-            WHERE coalesce(r.evidence->'sessionIds', '[]'::jsonb) ? target.id::text
-          )
-          OR r.progression_job_id IN (SELECT id FROM affected_jobs)
-        )
-    ), linked_coaching AS (
-      SELECT ci.id
-      FROM coaching_insights ci
-      WHERE ci.user_id = ${userId}::uuid
-        AND ci.session_id IN (SELECT id FROM target)
-        AND ci.kind IN ('live_user', 'live_assistant')
-        AND ci.archived_at IS NULL
-    ), counts AS (
-      SELECT
-        (SELECT count(*)::int FROM target) AS workouts,
-        (SELECT count(*)::int FROM session_exercise_groups seg
-          WHERE seg.session_id IN (SELECT id FROM target)) AS session_exercise_groups,
-        (SELECT count(*)::int FROM session_exercises se
-          WHERE se.session_id IN (SELECT id FROM target)) AS exercise_occurrences,
-        (SELECT count(*)::int FROM session_occurrences occurrence
-          WHERE occurrence.session_id IN (SELECT id FROM target)) AS session_occurrences,
-        (SELECT count(*)::int FROM session_occurrence_mutations mutation
-          JOIN session_occurrences occurrence ON occurrence.id = mutation.occurrence_id
-          WHERE occurrence.session_id IN (SELECT id FROM target)) AS session_occurrence_mutations,
-        (SELECT count(*)::int FROM completed_sets cs
-          JOIN session_exercises se ON se.id = cs.session_exercise_id
-          WHERE se.session_id IN (SELECT id FROM target)
-            AND cs.archived_at IS NULL) AS sets,
-        (SELECT count(*)::int FROM session_notes sn
-          WHERE sn.session_id IN (SELECT id FROM target)
-            AND sn.archived_at IS NULL) AS notes,
-        (SELECT count(*)::int FROM contextual_notes note
-          WHERE note.session_id IN (SELECT id FROM target)
-            AND note.archived_at IS NULL) AS contextual_notes,
-        (SELECT count(*)::int FROM pain_logs pl
-          WHERE pl.session_id IN (SELECT id FROM target)
-            AND pl.archived_at IS NULL) AS pain_logs,
-        (SELECT count(*)::int FROM fatigue_logs fl
-          WHERE fl.session_id IN (SELECT id FROM target)
-            AND fl.archived_at IS NULL) AS fatigue_logs,
-        (SELECT count(*)::int FROM linked_coaching) AS coaching_messages,
-        (SELECT count(*)::int FROM linked_recommendations) AS recommendations,
-        (SELECT count(*)::int FROM affected_jobs) AS progression_jobs,
-        (SELECT count(*)::int FROM progression_job_input_sessions input
-          WHERE input.job_id IN (SELECT id FROM affected_jobs)
-        ) AS progression_job_input_sessions,
-        (SELECT count(*)::int FROM record_versions version
-          WHERE version.user_id = ${userId}::uuid
-            AND (
-              (version.entity_type = 'workout_session'
-                AND version.entity_id IN (SELECT id FROM target))
-              OR (
-                version.entity_type = 'session_exercise'
-                AND version.entity_id IN (
-                  SELECT exercise.id FROM session_exercises exercise
-                  WHERE exercise.session_id IN (SELECT id FROM target)
-                )
-              )
-              OR (
-                version.entity_type = 'completed_set'
-                AND version.entity_id IN (
-                  SELECT completed.id FROM completed_sets completed
-                  JOIN session_exercises exercise
-                    ON exercise.id = completed.session_exercise_id
-                  WHERE exercise.session_id IN (SELECT id FROM target)
-                )
-              )
-            )
-        ) AS record_versions
-    ), scope AS (
-      SELECT counts.*, jsonb_build_object(
-        'workouts', counts.workouts,
-        'sessionExerciseGroups', counts.session_exercise_groups,
-        'exerciseOccurrences', counts.exercise_occurrences,
-        'sessionOccurrences', counts.session_occurrences,
-        'sessionOccurrenceMutations', counts.session_occurrence_mutations,
-        'sets', counts.sets,
-        'notes', counts.notes,
-        'contextualNotes', counts.contextual_notes,
-        'painLogs', counts.pain_logs,
-        'fatigueLogs', counts.fatigue_logs,
-        'coachingMessages', counts.coaching_messages,
-        'recommendations', counts.recommendations,
-        'progressionJobs', counts.progression_jobs,
-        'progressionJobInputSessions', counts.progression_job_input_sessions,
-        'recordVersions', counts.record_versions
-      ) AS record_counts
-      FROM counts
-    ), new_operation AS (
+    WITH ${sampleHistoryScopeSql(userId, true)}, new_operation AS (
       INSERT INTO archive_operations (
         id, user_id, action, status, summary, record_counts
       )
@@ -1586,35 +1449,39 @@ export async function archiveSampleHistoryRecords(
         ${userId}::uuid,
         'sample_history.archive',
         'active',
-        'Archived ' || scope.workouts || ' sample workouts and linked records',
+        'Archived ' || (scope.record_counts->>'workouts') || ' sample workouts and linked records',
         scope.record_counts
       FROM scope
-      WHERE scope.workouts > 0
+      WHERE (scope.record_counts->>'workouts')::int > 0
+        AND scope.membership_digest = ${membershipDigest}
         AND scope.record_counts = ${expectedCounts}::jsonb
       RETURNING id, summary, record_counts
     ), archived_sessions AS (
       UPDATE workout_sessions
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
-      WHERE id IN (SELECT id FROM target)
+      WHERE user_id = ${userId}::uuid AND archived_at IS NULL
+        AND id IN (SELECT id FROM target)
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), archived_recommendations AS (
       UPDATE recommendations
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
-      WHERE id IN (SELECT id FROM linked_recommendations)
+      WHERE user_id = ${userId}::uuid AND archived_at IS NULL
+        AND id IN (SELECT id FROM linked_recommendations)
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), archived_coaching AS (
       UPDATE coaching_insights
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
-      WHERE id IN (SELECT id FROM linked_coaching)
+      WHERE user_id = ${userId}::uuid AND archived_at IS NULL
+        AND id IN (SELECT id FROM linked_coaching)
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
     ), archived_contextual_notes AS (
       UPDATE contextual_notes
       SET archived_at = now(), archive_operation_id = ${operationId}::uuid
       WHERE user_id = ${userId}::uuid
-        AND session_id IN (SELECT id FROM target)
+        AND id IN (SELECT id FROM linked_context)
         AND archived_at IS NULL
         AND EXISTS (SELECT 1 FROM new_operation)
       RETURNING id
@@ -1624,75 +1491,14 @@ export async function archiveSampleHistoryRecords(
         NULL::text AS parent_entity_type, NULL::text AS parent_entity_id
       WHERE EXISTS (SELECT 1 FROM new_operation)
       UNION ALL
-      SELECT 'workout_session', id::text, 'linked',
+      SELECT kind, member_id,
+        CASE WHEN kind = 'recommendation' THEN 'derived' ELSE 'linked' END,
         'sample_history', ${operationId}::text
-      FROM archived_sessions
-      UNION ALL
-      SELECT 'session_exercise_group', seg.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM session_exercise_groups seg
-      WHERE seg.session_id IN (SELECT id FROM target)
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'session_exercise', se.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM session_exercises se
-      WHERE se.session_id IN (SELECT id FROM target)
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'completed_set', cs.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM completed_sets cs
-      JOIN session_exercises se ON se.id = cs.session_exercise_id
-      WHERE se.session_id IN (SELECT id FROM target)
-        AND cs.archived_at IS NULL
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'session_occurrence', occurrence.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM session_occurrences occurrence
-      WHERE occurrence.session_id IN (SELECT id FROM target)
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'session_occurrence_mutation', mutation.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM session_occurrence_mutations mutation
-      JOIN session_occurrences occurrence ON occurrence.id = mutation.occurrence_id
-      WHERE occurrence.session_id IN (SELECT id FROM target)
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'session_note', sn.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM session_notes sn
-      WHERE sn.session_id IN (SELECT id FROM target)
-        AND sn.archived_at IS NULL
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'contextual_note', note.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM archived_contextual_notes note
-      UNION ALL
-      SELECT 'pain_log', pl.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM pain_logs pl
-      WHERE pl.session_id IN (SELECT id FROM target)
-        AND pl.archived_at IS NULL
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'fatigue_log', fl.id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM fatigue_logs fl
-      WHERE fl.session_id IN (SELECT id FROM target)
-        AND fl.archived_at IS NULL
-        AND EXISTS (SELECT 1 FROM new_operation)
-      UNION ALL
-      SELECT 'coaching_insight', id::text, 'linked',
-        'sample_history', ${operationId}::text
-      FROM archived_coaching
-      UNION ALL
-      SELECT 'recommendation', id::text, 'derived',
-        'sample_history', ${operationId}::text
-      FROM archived_recommendations
+      FROM sample_members
+      WHERE EXISTS (SELECT 1 FROM new_operation)
+        -- Database triggers retain the equipment, version and job evidence.
+        AND kind NOT IN ('record_version', 'progression_job', 'progression_input',
+          'session_equipment_snapshot', 'session_equipment_selection_receipt')
     ), recorded_members AS (
       INSERT INTO archive_operation_records (
         operation_id, user_id, entity_type, entity_id, relationship_role,
@@ -1717,12 +1523,32 @@ export async function archiveSampleHistoryRecords(
       FROM new_operation
       RETURNING id
     )
-    SELECT id AS operation_id, summary, record_counts FROM new_operation
+    SELECT id AS operation_id, summary, record_counts,
+      (SELECT count(*) FROM archived_sessions) AS archived_workouts,
+      (SELECT count(*) FROM archived_recommendations) AS archived_recommendations,
+      (SELECT count(*) FROM archived_coaching) AS archived_coaching,
+      (SELECT count(*) FROM archived_contextual_notes) AS archived_notes,
+      (SELECT count(*) FROM recorded_members) = (SELECT count(*) FROM member_input)
+        AND (SELECT count(*) FROM recorded_audit) = 1 AS recorded
+    FROM new_operation
   `;
-  return actionResult(
-    resultRows(await db.execute(query))[0],
-    "The sample history changed since the preview. Review the updated scope and confirm again."
-  );
+  return withDbTransaction(db, async (tx) => {
+    await acquireHistoryRevisionLock(tx, userId);
+    const [row] = resultRows(await tx.execute(query));
+    if (row && (
+      !row.recorded ||
+      Number(row.archived_workouts) !== counts.workouts ||
+      Number(row.archived_recommendations) !== counts.recommendations ||
+      Number(row.archived_coaching) !== counts.coachingMessages ||
+      Number(row.archived_notes) !== counts.contextualNotes
+    )) {
+      throw new Error("The sample archive could not be verified.");
+    }
+    return actionResult(
+      row,
+      "Sample history changed. Review the updated list and confirm again."
+    );
+  });
 }
 
 export async function restoreArchiveOperation(
@@ -1740,6 +1566,7 @@ export async function restoreArchiveOperation(
       WHERE id = ${operationId}::uuid
         AND user_id = ${userId}::uuid
         AND status = 'active'
+      FOR UPDATE OF archive_operations
     ), restored_workouts AS (
       UPDATE workout_sessions
       SET archived_at = NULL,
@@ -1757,6 +1584,7 @@ export async function restoreArchiveOperation(
     ), restored_activities AS (
       UPDATE health_activities SET archived_at = NULL, archive_operation_id = NULL
       WHERE archive_operation_id IN (SELECT id FROM target)
+        AND user_id = ${userId}::uuid AND archived_at IS NOT NULL
       RETURNING id
     ), restored_notes AS (
       UPDATE session_notes SET archived_at = NULL, archive_operation_id = NULL
@@ -1809,6 +1637,7 @@ export async function restoreArchiveOperation(
     ), restored_insights AS (
       UPDATE coaching_insights SET archived_at = NULL, archive_operation_id = NULL
       WHERE archive_operation_id IN (SELECT id FROM target)
+        AND user_id = ${userId}::uuid AND archived_at IS NOT NULL
       RETURNING id
     ), affected_completed_set_sessions AS MATERIALIZED (
       SELECT DISTINCT session.id, session.user_id, session.history_revision

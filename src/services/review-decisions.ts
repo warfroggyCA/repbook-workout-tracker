@@ -42,6 +42,8 @@ import {
 import {
   reconcilePendingPainRecommendations,
 } from "@/services/recommendation-evidence-eligibility";
+import { getReviewedLoadComparisons } from "@/services/reviewed-load-comparisons";
+import type { ReviewedLoadComparison } from "@/lib/reviewed-load-comparison";
 import { resolveReviewEvidenceBatch } from "@/services/review-evidence";
 
 export type ReviewEvidenceItem = {
@@ -522,6 +524,7 @@ export async function getReviewDecisionData(db: Db, userId: string) {
       recent,
       recentExceptions,
       outcomes: [] as OutcomeReadyDecision[],
+      loadComparisons: [] as ReviewedLoadComparison[],
       acceptedDecisionCount: activeAcceptedDecisionCount,
       outcomeSupportedDecisionCount: 0,
     };
@@ -538,27 +541,30 @@ export async function getReviewDecisionData(db: Db, userId: string) {
       )
     ),
   ];
-  const slots = await db
-    .select({
-      id: workoutTemplateExercises.id,
-      lineageId: workoutTemplateExercises.lineageId,
-    })
-    .from(workoutTemplateExercises)
-    .innerJoin(
-      workoutTemplates,
-      eq(workoutTemplates.id, workoutTemplateExercises.workoutTemplateId)
-    )
-    .innerJoin(
-      programVersions,
-      eq(programVersions.id, workoutTemplates.programVersionId)
-    )
-    .innerJoin(programs, eq(programs.id, programVersions.programId))
-    .where(
-      and(
-        eq(programs.userId, userId),
-        inArray(workoutTemplateExercises.lineageId, lineageIds)
+  const [loadComparisons, slots] = await Promise.all([
+    activeSupported.length ? getReviewedLoadComparisons(db, userId).catch(() => null) : [],
+    db
+      .select({
+        id: workoutTemplateExercises.id,
+        lineageId: workoutTemplateExercises.lineageId,
+      })
+      .from(workoutTemplateExercises)
+      .innerJoin(
+        workoutTemplates,
+        eq(workoutTemplates.id, workoutTemplateExercises.workoutTemplateId)
       )
-    );
+      .innerJoin(
+        programVersions,
+        eq(programVersions.id, workoutTemplates.programVersionId)
+      )
+      .innerJoin(programs, eq(programs.id, programVersions.programId))
+      .where(
+        and(
+          eq(programs.userId, userId),
+          inArray(workoutTemplateExercises.lineageId, lineageIds)
+        )
+      ),
+  ]);
   const slotLineage = new Map(slots.map((slot) => [slot.id, slot.lineageId]));
 
   if (slots.length === 0) {
@@ -567,6 +573,7 @@ export async function getReviewDecisionData(db: Db, userId: string) {
       recent,
       recentExceptions,
       outcomes: [] as OutcomeReadyDecision[],
+      loadComparisons,
       acceptedDecisionCount: activeAcceptedDecisionCount,
       outcomeSupportedDecisionCount: 0,
     };
@@ -638,6 +645,7 @@ export async function getReviewDecisionData(db: Db, userId: string) {
       recent,
       recentExceptions,
       outcomes: [] as OutcomeReadyDecision[],
+      loadComparisons,
       acceptedDecisionCount: activeAcceptedDecisionCount,
       outcomeSupportedDecisionCount,
     };
@@ -890,6 +898,7 @@ export async function getReviewDecisionData(db: Db, userId: string) {
     recent,
     recentExceptions,
     outcomes: outcomes.slice(0, 8),
+    loadComparisons,
     acceptedDecisionCount: activeAcceptedDecisionCount,
     outcomeSupportedDecisionCount,
   };

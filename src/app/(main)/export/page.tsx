@@ -1,5 +1,6 @@
 import { ChevronDown, Database, Download, FileText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { BackupDownload } from "@/components/recovery/backup-download";
 import { Button } from "@/components/ui/button";
 import { CopyCompleteReportButton } from "@/components/export/copy-complete-report-button";
 import {
@@ -115,20 +116,12 @@ export default async function ExportPage({
               <CardTitle>Back up all Repbook data</CardTitle>
             </div>
             <CardDescription>
-              A complete JSON copy of active and archived records for recovery.
-              It keeps original identities and relationships, but is not meant
-              to be read like a report.
+              Save a full JSON copy of your active and archived records for recovery.
+              The file includes private details. Keep it somewhere safe.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <Button
-              render={<a href="/api/export/json" download />}
-              nativeButton={false}
-              variant="outline"
-            >
-              <Download className="size-4" aria-hidden="true" />
-              Download full backup
-            </Button>
+            <BackupDownload source="current" />
           </CardContent>
         </Card>
 

@@ -1,6 +1,7 @@
 // Intent suite: proves workout creation, set delivery, completion, and abandon
 // remain owned, atomic, replay-safe, and bound to the current Program version.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as calendar from "@/lib/workout-calendar";
 import { asc, eq, sql } from "drizzle-orm";
 import { parse } from "csv-parse/sync";
 import {
@@ -40,6 +41,9 @@ import {
 import { logWorkoutSet } from "../helpers/log-workout-set";
 import { updateSessionExerciseWithVersion } from "@/services/record-versions";
 import { buildSetsCsv } from "@/services/export";
+import { getTodayData } from "@/services/today";
+import { resumeUpNext } from "@/lib/resume-workout-position";
+import { nextActionableOccurrence } from "@/lib/session-occurrences";
 import { buildTrainingDigest, renderCoachingBrief } from "@/services/digest";
 import {
   createMigratedTestDatabase,
@@ -171,6 +175,31 @@ describe("workout lifecycle ownership and atomicity invariants", () => {
     await expect(
       startWorkoutSession(database.db, userId, currentTemplateId)
     ).resolves.toMatchObject({ existing: false });
+  });
+
+  it("refuses a new Start when calendar rules disagree but preserves existing receipts", async () => {
+    const { db } = database;
+    const options = {
+      startRequestKey: crypto.randomUUID(),
+      timezone: "America/Toronto",
+      now: () => new Date("2026-12-12T07:12:12Z"),
+    };
+    const start = () => startWorkoutSession(db, userId, templateId, undefined, options);
+    const profile = await db.query.userProfiles.findFirst();
+    const mismatch = vi.spyOn(calendar, "workoutLocalDate").mockReturnValue("2026-12-10");
+    try {
+      await expect(start()).rejects.toThrow(/timezone/i);
+      await expect(startWorkoutSession(db, userId, templateId)).rejects.toThrow(/timezone/i);
+      expect(await db.query.userProfiles.findFirst()).toEqual(profile);
+      expect(await db.select().from(workoutSessions)).toHaveLength(0);
+      mismatch.mockRestore();
+      const first = await start();
+      expect(first.outcome).toBe("created");
+      vi.spyOn(calendar, "workoutLocalDate").mockReturnValue("2026-12-10");
+      await expect(start()).resolves.toMatchObject({ outcome: "replayed", sessionId: first.sessionId });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("records the device timezone and local date when a workout starts", async () => {
@@ -1367,7 +1396,7 @@ describe("workout lifecycle ownership and atomicity invariants", () => {
       .select()
       .from(sessionExercises)
       .where(eq(sessionExercises.sessionId, started.sessionId));
-    for (const [index, weight] of [105, 115, 125].entries()) {
+    for (const [index, weight] of [105, 115, 150].entries()) {
       await expect(
         logWorkoutSet(database.db, userId, {
           sessionExerciseId: exercise.id,
@@ -1390,7 +1419,7 @@ describe("workout lifecycle ownership and atomicity invariants", () => {
       outcome: "appended",
       occurrence: {
         kindOrdinal: 3,
-        plannedLoad: 125,
+        plannedLoad: 150,
         plannedLoadUnit: "lb",
         plannedLoadPercent: null,
         plannedLoadText: null,
@@ -1398,6 +1427,17 @@ describe("workout lifecycle ownership and atomicity invariants", () => {
         plannedRepsMax: 6,
       },
     });
+
+    const today = await getTodayData(database.db, userId, "America/Toronto");
+    const steps = today?.inProgressOccurrences ?? [];
+    const next = nextActionableOccurrence(steps);
+    if (!next) throw new Error("Missing the pending extra set.");
+    expect(next.plannedLoad).toBe(150);
+    expect(resumeUpNext(next)).toEqual({
+      title: "Lifecycle Squat · extra set 1",
+      detail: "Added to this workout",
+    });
+    expect(steps.slice(0, 3).map((step) => step.plannedLoad)).toEqual([100, 100, 100]);
   });
 
   it("skips and restores an exercise's pending occurrences without reviving an individually skipped set", async () => {

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { canonicalJson, sha256Hex } from "@/services/snapshot-crypto";
+import type { SetupState } from "@/db/schema/user";
 import { sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
@@ -48,7 +50,11 @@ export type ConstraintRegionSave = {
   note: string | null;
 };
 
-function completedStepsExpression(step: string) {
+export function setupRoutineReviewDigest(ownerId: string, draft: SetupState["routineDraft"]) {
+  return sha256Hex(Buffer.from(canonicalJson({ ownerId, draft }), "utf8"));
+}
+
+export function completedStepsExpression(step: string) {
   return sql`jsonb_set(
     setup_state,
     '{completedSteps}',
@@ -191,6 +197,7 @@ async function executeInventorySave(
       SELECT id, setup_state
       FROM user_profiles
       WHERE user_id = ${userId}::uuid
+        AND (${isManagement}::boolean OR setup_completed_at IS NULL)
       FOR UPDATE
     ), target_event AS MATERIALIZED (
       SELECT id
@@ -1625,6 +1632,7 @@ export async function saveConstraintsWithVersions(
     WITH target_profile AS MATERIALIZED (
       SELECT id FROM user_profiles
       WHERE user_id = ${userId}::uuid
+        AND (${isReview}::boolean OR setup_completed_at IS NULL)
       FOR UPDATE
     ), constraint_input AS MATERIALIZED (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(constraintInput)}::jsonb) AS x(

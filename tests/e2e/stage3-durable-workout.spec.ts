@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { observeEquipmentReads } from "../helpers/equipment-read-cancellations";
 import {
   installNextDevelopmentRefreshControl,
   openNativeDetails,
@@ -65,6 +66,7 @@ test("publishes and preserves durable warm-up and grouped workout outcomes", asy
 }) => {
   const browserErrors: string[] = [];
   const requestFailures: string[] = [];
+  const equipmentReads = observeEquipmentReads(page);
   const httpErrors: string[] = [];
   let intentionallyOffline = false;
   page.on("pageerror", (error) => browserErrors.push(error.message));
@@ -77,6 +79,7 @@ test("publishes and preserves durable warm-up and grouped workout outcomes", asy
     }
   });
   page.on("requestfailed", (request) => {
+    if (equipmentReads.deferEarlyAbort(request)) return;
     const errorText = request.failure()?.errorText ?? "failed";
     if (intentionallyOffline && errorText === "net::ERR_INTERNET_DISCONNECTED") {
       return;
@@ -156,6 +159,7 @@ test("publishes and preserves durable warm-up and grouped workout outcomes", asy
   await start.click();
   await expect(page).toHaveURL(/\/session\/[0-9a-f-]+$/);
   await waitForEquipmentSelectionsToSettle(page);
+  await equipmentReads.confirmSettledStart();
 
   const warmup = page.locator("#workout-warmup");
   const warmupRow = warmup.locator("li").filter({ hasText: "Activation ramp" });
@@ -426,6 +430,7 @@ test("publishes and preserves durable warm-up and grouped workout outcomes", asy
   await screenshot(page, "08-history-preserves-stage3-outcomes.png");
 
   expect(browserErrors.filter((message) => message !== "NEXT_REDIRECT")).toEqual([]);
+  expect(await equipmentReads.unreplacedAborts()).toBe(0);
   expect(
     requestFailures.filter(
       (failure) => !isExpectedOptimizedRequestCancellation(failure),

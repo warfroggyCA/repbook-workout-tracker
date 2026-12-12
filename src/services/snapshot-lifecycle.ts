@@ -51,16 +51,6 @@ function countFrom(result: unknown) {
   return Number(resultRows(result)[0]?.count ?? 0);
 }
 
-function errorMessage(error: unknown) {
-  const message =
-    error instanceof Error && error.cause instanceof Error
-      ? error.cause.message
-      : error instanceof Error
-        ? error.message
-        : "Snapshot maintenance failed.";
-  return message.slice(0, 500);
-}
-
 async function markStaleCreatingSnapshots(db: Db, now: Date) {
   const result = await db.execute(sql`
     WITH stale AS (
@@ -213,9 +203,9 @@ async function claimDeletionCandidates(db: Db, now: Date) {
 async function recordDeletionFailure(
   db: Db,
   claimed: ClaimedSnapshot,
-  now: Date,
-  reason: string
+  now: Date
 ) {
+  const reason = "Snapshot removal could not be confirmed. Cleanup will retry.";
   await db.execute(sql`
     WITH failed AS (
       UPDATE data_snapshots snapshot
@@ -325,7 +315,7 @@ export async function runSnapshotLifecycle(
         errorCategory: categorizeDiagnosticError(error, "storage"),
       });
       if (!objectDeleted) {
-        await recordDeletionFailure(db, snapshot, now, errorMessage(error));
+        await recordDeletionFailure(db, snapshot, now);
       }
     }
   }
@@ -363,7 +353,7 @@ export async function runSnapshotLifecycle(
       }
     }
   } catch (error) {
-    result.storeScanFailure = errorMessage(error);
+    result.storeScanFailure = "Snapshot storage could not be checked.";
     logDiagnosticEvent("snapshot.lifecycle_store_scan_failed", {
       errorCategory: categorizeDiagnosticError(error, "storage"),
     });

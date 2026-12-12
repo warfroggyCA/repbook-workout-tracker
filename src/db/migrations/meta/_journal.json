@@ -617,6 +617,13 @@
       "when": 1788616800000,
       "tag": "0087_timed_per_side_prescriptions",
       "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1788616801000,
+      "tag": "0088_permanent_delete_scope_guard",
+      "breakpoints": true
     }
   ]
 }

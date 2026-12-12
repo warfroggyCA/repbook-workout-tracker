@@ -905,6 +905,35 @@ export function formatTargetAttainmentConclusion(
   }
 }
 
+/** Apply the same coverage gates to occurrence ledgers and bounded Review comparisons. */
+export function targetAttainmentConclusion(input: {
+  planned: number;
+  measured: number;
+  evaluableSessions: number;
+  denominatorComplete: boolean;
+}): TargetAttainmentCoverage["conclusion"] {
+  const { planned, measured, evaluableSessions, denominatorComplete } = input;
+  let status: TargetAttainmentCoverage["conclusion"]["status"] = "eligible";
+  if (!denominatorComplete) {
+    status = "incomplete_denominator";
+  } else if (planned === 0 || measured / planned < 0.8) {
+    status = "insufficient_coverage";
+  } else if (measured < 8) {
+    status = "insufficient_sample_size";
+  } else if (evaluableSessions < 2) {
+    status = "insufficient_session_span";
+  }
+  return {
+    eligible: status === "eligible",
+    status,
+    minimumCoveragePercentage: 80,
+    minimumEvaluableOutcomes: 8,
+    minimumSessions: 2,
+    evaluableSessions,
+    denominatorComplete,
+  };
+}
+
 export function summarizeTargetAttainmentCoverage(
   input: ReportingOccurrence[],
   options: { denominatorComplete?: boolean } = {},
@@ -932,17 +961,6 @@ export function summarizeTargetAttainmentCoverage(
   const evaluableSessions = new Set(
     evaluable.map((occurrence) => occurrence.sessionId),
   ).size;
-  let status: TargetAttainmentCoverage["conclusion"]["status"] = "eligible";
-  const denominatorComplete = options.denominatorComplete ?? true;
-  if (!denominatorComplete) {
-    status = "incomplete_denominator";
-  } else if (partition.total === 0 || evaluable.length / partition.total < 0.8) {
-    status = "insufficient_coverage";
-  } else if (evaluable.length < 8) {
-    status = "insufficient_sample_size";
-  } else if (evaluableSessions < 2) {
-    status = "insufficient_session_span";
-  }
   return {
     algorithmVersion: TARGET_ATTAINMENT_COVERAGE_ALGORITHM_VERSION,
     partition,
@@ -957,15 +975,12 @@ export function summarizeTargetAttainmentCoverage(
         ? roundedPercentage(atOrAbove, evaluable.length)
         : null,
     },
-    conclusion: {
-      eligible: status === "eligible",
-      status,
-      minimumCoveragePercentage: 80,
-      minimumEvaluableOutcomes: 8,
-      minimumSessions: 2,
+    conclusion: targetAttainmentConclusion({
+      planned: partition.total,
+      measured: evaluable.length,
       evaluableSessions,
-      denominatorComplete,
-    },
+      denominatorComplete: options.denominatorComplete ?? true,
+    }),
   };
 }
 

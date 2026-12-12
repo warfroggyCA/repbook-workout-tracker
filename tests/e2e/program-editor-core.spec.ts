@@ -228,6 +228,13 @@ test("opens and operates the keyboard-accessible Program editor", async ({
     await expect(page).toHaveURL(/\/program$/);
     compilerEntry = page.getByText("Build session proposal", { exact: true });
   }
+  const savedDays = page.getByRole("tablist", { name: "Program days" }).getByRole("tab");
+  const dayTwoHref = await savedDays.nth(1).getAttribute("href");
+  expect(dayTwoHref).toMatch(/^\/program\?day=/);
+  await savedDays.nth(1).click();
+  await expect(compilerEntry).toHaveAttribute("href", dayTwoHref!.replace("/program?", "/program/compile?"));
+  await expect(page.getByRole("heading", { name: "Program checks" })).toHaveCount(1);
+  await savedDays.first().click();
   await compilerEntry.click();
   await page.getByLabel("Time available").fill("90");
   await page.getByRole("button", { name: "Review deterministic proposal", exact: true }).click();

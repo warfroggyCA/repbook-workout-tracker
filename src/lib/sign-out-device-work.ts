@@ -1,33 +1,37 @@
 import {
   getContextualNoteOutboxSnapshot,
-  removeContextualNote,
+  withContextualNoteOutboxLock,
   subscribeToContextualNoteOutbox,
   type ContextualNoteOutboxSnapshot,
 } from "@/lib/contextual-note-outbox";
 import {
   getEquipmentSelectionOutboxSnapshot,
-  removeEquipmentSelectionForOwner,
   subscribeToEquipmentSelectionOutbox,
   type EquipmentSelectionOutboxSnapshot,
 } from "@/lib/equipment-selection-outbox";
 import {
   getLiveCoachOutboxSnapshot,
-  removeLiveCoachMessageForOwner,
+  withLiveCoachOutboxLock,
   subscribeToLiveCoachOutbox,
   type LiveCoachOutboxSnapshot,
 } from "@/lib/live-coach-outbox";
 import {
   getOccurrenceMutationOutboxSnapshot,
-  removeOccurrenceMutationForOwner,
+  withOccurrenceMutationOutboxLock,
   subscribeToOccurrenceMutationOutbox,
   type OccurrenceMutationOutboxSnapshot,
 } from "@/lib/occurrence-mutation-outbox";
 import {
   getWorkoutSetOutboxSnapshot,
-  removeWorkoutSetForOwner,
+  withOutboxLock,
+  withWorkoutCommandDeliveryLock,
   subscribeToWorkoutSetOutbox,
   type WorkoutSetOutboxSnapshot,
 } from "@/lib/workout-set-outbox";
+
+import { recoverDeviceSaveUnlocked } from "@/lib/device-save-recovery";
+import { captureDeviceSession } from "@/lib/device-session";
+import { finishRecoveryKeys } from "@/lib/workout-finish-recovery";
 
 export const SIGN_OUT_DEVICE_STORE_KINDS = [
   "workout_sets",
@@ -52,8 +56,33 @@ export type SignOutDeviceStoreInventory = {
   error: string | null;
 };
 
+// Finish requests are reconciled by the workout and History, never discarded
+// with the five queues. Inspect only owner-scoped key names, never the notes.
+type FinishDetails = "none" | "retained" | "unknown";
+
+function finishDetailsOnDevice(ownerId: string): FinishDetails {
+  if (typeof window === "undefined") return "none";
+  try {
+    const storage = window.localStorage;
+    const prefixes = finishRecoveryKeys(ownerId, "");
+    const count = storage.length;
+    if (!Number.isSafeInteger(count) || count < 0) return "unknown";
+    for (let index = 0; index < count; index++) {
+      const key = storage.key(index);
+      if (key == null) return "unknown";
+      if (prefixes.some((prefix) => key.startsWith(prefix) && key.length > prefix.length)) {
+        return "retained";
+      }
+    }
+    return storage.length === count ? "none" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 export type SignOutDeviceWorkSnapshot = {
   ownerId: string;
+  finishDetails: FinishDetails;
   stores: readonly SignOutDeviceStoreInventory[];
   ownerEntryCount: number;
   quarantinedCount: number;
@@ -63,6 +92,7 @@ export type SignOutDeviceWorkSnapshot = {
 };
 
 export type SignOutDeviceWorkSources = {
+  finishDetails: FinishDetails;
   workoutSets: WorkoutSetOutboxSnapshot;
   occurrenceMutations: OccurrenceMutationOutboxSnapshot;
   equipmentSelections: EquipmentSelectionOutboxSnapshot;
@@ -148,15 +178,16 @@ export function buildSignOutDeviceWorkSnapshot(
     0,
   );
   const errorCount = stores.filter((store) => store.error != null).length;
-  const hasUnsafeStore = quarantinedCount > 0 || errorCount > 0;
+  const hasUnsafeStore = quarantinedCount > 0 || errorCount > 0 || sources.finishDetails === "unknown";
 
   return {
     ownerId,
+    finishDetails: sources.finishDetails,
     stores,
     ownerEntryCount,
     quarantinedCount,
     errorCount,
-    needsReview: ownerEntryCount > 0 || hasUnsafeStore,
+    needsReview: ownerEntryCount > 0 || hasUnsafeStore || sources.finishDetails === "retained",
     canDiscardOwnerCopies: ownerEntryCount > 0 && !hasUnsafeStore,
   };
 }
@@ -214,6 +245,7 @@ export function readSignOutDeviceWorkSources(
       window.localStorage.getItem("__workout_tracker_sign_out_probe__");
     } catch {
       return {
+        finishDetails: "unknown",
         workoutSets: {
           entries: [],
           quarantined: [],
@@ -233,6 +265,7 @@ export function readSignOutDeviceWorkSources(
     }
   }
   return {
+    finishDetails: finishDetailsOnDevice(ownerId),
     workoutSets: getWorkoutSetOutboxSnapshot(),
     occurrenceMutations: getOccurrenceMutationOutboxSnapshot(),
     equipmentSelections: getEquipmentSelectionOutboxSnapshot(),
@@ -245,13 +278,16 @@ let cachedOwnerId: string | undefined;
 let cachedSignature: string | undefined;
 let cachedSnapshot: SignOutDeviceWorkSnapshot | undefined;
 
-function inventorySignature(sources: SignOutDeviceWorkSources) {
+function inventorySignature(ownerId: string, sources: SignOutDeviceWorkSources) {
   const sourceSignature = (source: StoreSource) => ({
-    entries: source.entries.map((entry) => [entry.ownerId, entry.status]),
+    // Keep exact reviewed contents private. The screen receives counts only.
+    entries: source.entries.filter((entry) => entry.ownerId === ownerId),
+    total: source.entries.length,
     quarantinedCount: source.quarantined?.length ?? 0,
     error: source.error,
   });
   return JSON.stringify([
+    sources.finishDetails,
     sourceSignature(sources.workoutSets),
     sourceSignature(sources.occurrenceMutations),
     sourceSignature(sources.equipmentSelections),
@@ -262,7 +298,7 @@ function inventorySignature(sources: SignOutDeviceWorkSources) {
 
 export function getSignOutDeviceWorkSnapshot(ownerId: string) {
   const sources = readSignOutDeviceWorkSources(ownerId);
-  const signature = inventorySignature(sources);
+  const signature = inventorySignature(ownerId, sources);
   if (
     cachedOwnerId === ownerId &&
     cachedSnapshot &&
@@ -282,6 +318,7 @@ export function getSignOutDeviceWorkServerSnapshot(ownerId: string) {
   const existing = serverSnapshots.get(ownerId);
   if (existing) return existing;
   const snapshot = buildSignOutDeviceWorkSnapshot(ownerId, {
+    finishDetails: "none",
     workoutSets: { entries: [], quarantined: [], error: null },
     occurrenceMutations: { entries: [], error: null },
     equipmentSelections: { entries: [], quarantined: [], error: null },
@@ -301,7 +338,16 @@ export function subscribeToSignOutDeviceWork(
   ownerId: string,
   onStoreChange: () => void,
 ) {
+  if (typeof window === "undefined") return () => {};
+  const prefixes = finishRecoveryKeys(ownerId, "");
+  const onStorage = ({ key }: StorageEvent) => {
+    if (key === null || prefixes.some((prefix) => key.startsWith(prefix))) onStoreChange();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener("pageshow", onStoreChange);
   const unsubscribe = [
+    () => window.removeEventListener("storage", onStorage),
+    () => window.removeEventListener("pageshow", onStoreChange),
     subscribeToWorkoutSetOutbox(onStoreChange),
     subscribeToOccurrenceMutationOutbox(onStoreChange),
     subscribeToEquipmentSelectionOutbox(onStoreChange),
@@ -318,23 +364,28 @@ export type SignOutDeviceWorkDiscardAdapter = {
   discardWorkoutSet: (
     ownerId: string,
     clientKey: string,
+    entry: WorkoutSetOutboxSnapshot["entries"][number],
   ) => Promise<MutationResult> | MutationResult;
   discardOccurrenceMutation: (
     ownerId: string,
     clientKey: string,
+    entry: OccurrenceMutationOutboxSnapshot["entries"][number],
   ) => Promise<MutationResult> | MutationResult;
   discardContextualNote: (
     ownerId: string,
     clientKey: string,
     payloadHash: string,
+    entry: ContextualNoteOutboxSnapshot["entries"][number],
   ) => Promise<MutationResult> | MutationResult;
   discardLiveCoachMessage: (
     ownerId: string,
     clientKey: string,
+    entry: LiveCoachOutboxSnapshot["entries"][number],
   ) => Promise<MutationResult> | MutationResult;
   discardEquipmentSelection: (
     ownerId: string,
     clientKey: string,
+    entry: EquipmentSelectionOutboxSnapshot["entries"][number],
   ) => Promise<MutationResult> | MutationResult;
 };
 
@@ -422,7 +473,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
   });
   const beforeSources = adapter.read(ownerId);
   const before = buildSignOutDeviceWorkSnapshot(ownerId, beforeSources);
-  if (before.quarantinedCount > 0 || before.errorCount > 0) {
+  if (before.quarantinedCount > 0 || before.errorCount > 0 || before.finishDetails === "unknown") {
     return failed(
       "Some device copies cannot be attributed or read safely. Keep them and review them after signing in again.",
     );
@@ -436,7 +487,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
   for (const entry of beforeSources.workoutSets.entries) {
     if (entry.ownerId !== ownerId) continue;
     const reason = await runDiscard(
-      () => adapter.discardWorkoutSet(ownerId, entry.clientKey),
+      () => adapter.discardWorkoutSet(ownerId, entry.clientKey, entry),
       "A saved workout set could not be discarded.",
     );
     if (reason) return failed(reason);
@@ -445,7 +496,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
   for (const entry of beforeSources.occurrenceMutations.entries) {
     if (entry.ownerId !== ownerId) continue;
     const reason = await runDiscard(
-      () => adapter.discardOccurrenceMutation(ownerId, entry.clientKey),
+      () => adapter.discardOccurrenceMutation(ownerId, entry.clientKey, entry),
       "A saved workout-item change could not be discarded.",
     );
     if (reason) return failed(reason);
@@ -459,6 +510,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
           ownerId,
           entry.clientKey,
           entry.payloadHash,
+          entry,
         ),
       "A saved contextual note could not be discarded.",
     );
@@ -468,7 +520,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
   for (const entry of beforeSources.liveCoach.entries) {
     if (entry.ownerId !== ownerId) continue;
     const reason = await runDiscard(
-      () => adapter.discardLiveCoachMessage(ownerId, entry.clientKey),
+      () => adapter.discardLiveCoachMessage(ownerId, entry.clientKey, entry),
       "A saved Coach message could not be discarded.",
     );
     if (reason) return failed(reason);
@@ -476,7 +528,7 @@ export async function discardSignOutDeviceWorkWithAdapter(
 
   for (const entry of equipmentOrder.entries) {
     const reason = await runDiscard(
-      () => adapter.discardEquipmentSelection(ownerId, entry.clientKey),
+      () => adapter.discardEquipmentSelection(ownerId, entry.clientKey, entry),
       "A saved equipment choice could not be discarded.",
     );
     if (reason) return failed(reason);
@@ -489,7 +541,8 @@ export async function discardSignOutDeviceWorkWithAdapter(
   if (
     after.ownerEntryCount > 0 ||
     after.quarantinedCount > 0 ||
-    after.errorCount > 0
+    after.errorCount > 0 ||
+    after.finishDetails !== before.finishDetails
   ) {
     return {
       ok: false,
@@ -501,13 +554,51 @@ export async function discardSignOutDeviceWorkWithAdapter(
   return { ok: true, snapshot: after };
 }
 
-export function discardSignOutDeviceWork(ownerId: string) {
-  return discardSignOutDeviceWorkWithAdapter(ownerId, {
-    read: readSignOutDeviceWorkSources,
-    discardWorkoutSet: removeWorkoutSetForOwner,
-    discardOccurrenceMutation: removeOccurrenceMutationForOwner,
-    discardContextualNote: removeContextualNote,
-    discardLiveCoachMessage: removeLiveCoachMessageForOwner,
-    discardEquipmentSelection: removeEquipmentSelectionForOwner,
+export async function discardSignOutDeviceWork(
+  ownerId: string,
+  reviewed: SignOutDeviceWorkSnapshot,
+): Promise<SignOutDeviceWorkDiscardResult> {
+  const stillCurrent = captureDeviceSession();
+  const failed = (reason: string) => ({
+    ok: false as const,
+    reason,
+    snapshot: getSignOutDeviceWorkSnapshot(ownerId),
   });
+  // Acquire locks in the existing delivery → set/equipment → occurrence
+  // order. No network call runs inside this reviewed local cleanup.
+  const discardReviewed = () => {
+    if (
+      !stillCurrent() ||
+      reviewed.ownerId !== ownerId ||
+      !reviewed.canDiscardOwnerCopies ||
+      reviewed !== getSignOutDeviceWorkSnapshot(ownerId)
+    ) {
+      return failed("Device copies changed. Review the current copies before trying again.");
+    }
+    return discardSignOutDeviceWorkWithAdapter(ownerId, {
+      read: readSignOutDeviceWorkSources,
+      discardWorkoutSet: (_, __, entry) =>
+        recoverDeviceSaveUnlocked({ kind: "set", entry }, "discard", stillCurrent),
+      discardOccurrenceMutation: (_, __, entry) =>
+        recoverDeviceSaveUnlocked({ kind: "occurrence", entry }, "discard", stillCurrent),
+      discardContextualNote: (_, __, ___, entry) =>
+        recoverDeviceSaveUnlocked({ kind: "note", entry }, "discard", stillCurrent),
+      discardLiveCoachMessage: (_, __, entry) =>
+        recoverDeviceSaveUnlocked({ kind: "coach", entry }, "discard", stillCurrent),
+      discardEquipmentSelection: (_, __, entry) =>
+        recoverDeviceSaveUnlocked({ kind: "selection", entry }, "discard", stillCurrent),
+    });
+  };
+  try {
+    const result = await withWorkoutCommandDeliveryLock(ownerId, () =>
+      withOutboxLock(() =>
+        withOccurrenceMutationOutboxLock(() =>
+          withContextualNoteOutboxLock(() => withLiveCoachOutboxLock(discardReviewed)),
+        ),
+      ),
+    );
+    return result ?? failed("This browser cannot safely coordinate device saves across tabs.");
+  } catch {
+    return failed("Device copies could not be cleared safely. Review the remaining copies.");
+  }
 }

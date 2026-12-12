@@ -69,6 +69,15 @@ export function isStage6DisposableAcceptanceRuntime(): boolean {
   );
 }
 
+/** Show a known example address only in the isolated, single-owner workout demo.
+ * Never derive a prefill from a real allowlist or change authorization. */
+export function workoutRehearsalLoginHint() {
+  return isStage6DisposableAcceptanceRuntime() &&
+    optionalEnv("WORKOUT_REHEARSAL_FIXTURE") === "1" &&
+    optionalEnv("ALLOWED_EMAILS") === "owner@example.com"
+    ? "owner@example.com" : undefined;
+}
+
 /** Enables deterministic workout-start failures only in the guarded local fixture. */
 export function isPhase0StartDisposableAcceptanceRuntime(): boolean {
   return (

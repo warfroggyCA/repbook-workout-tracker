@@ -1,5 +1,7 @@
 "use client";
 
+import { RepeatedTimeChoice } from "@/components/ui/repeated-time-choice";
+
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -408,29 +410,7 @@ function OffsetChoiceControl({
     return null;
   }
   if (resolution.outcome !== "ambiguous") return null;
-  return (
-    <fieldset className="rounded-lg border border-amber-500/35 bg-amber-500/5 p-3">
-      <legend className="px-1 text-sm font-medium">
-        {label} occurs twice
-      </legend>
-      <p className="mb-2 text-xs text-muted-foreground">
-        Daylight saving time repeats this clock time. Choose the instant you
-        remember.
-      </p>
-      <div className="flex flex-wrap gap-3">
-        {(["earlier", "later"] as const).map((choice) => (
-          <label key={choice} className="flex min-h-11 items-center gap-2">
-            <input
-              type="radio"
-              checked={value === choice}
-              onChange={() => onChange(choice)}
-            />
-            <span className="capitalize">{choice} time</span>
-          </label>
-        ))}
-      </div>
-    </fieldset>
-  );
+  return <RepeatedTimeChoice label={label} value={value} onChange={onChange} />;
 }
 
 function CompletedSetFields({

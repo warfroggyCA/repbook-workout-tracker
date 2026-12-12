@@ -228,6 +228,18 @@ describe("startSession route freshness", () => {
     expect(mocks.findOwnedActiveWorkout).not.toHaveBeenCalled();
   });
 
+  it("lets Next navigate to a different active workout after a lost response", async () => {
+    mocks.startWorkoutSession.mockRejectedValueOnce(new Error("lost response"));
+    mocks.findOwnedActiveWorkout.mockResolvedValueOnce({ id: crypto.randomUUID() });
+    const signal = new Error("NEXT_REDIRECT");
+    mocks.redirect.mockImplementationOnce(() => { throw signal; });
+    await expect(startSession(templateId, { status: "idle" }, startForm())).rejects.toBe(signal);
+    expect(mocks.redirect).toHaveBeenCalledWith("/today?start=active", "replace");
+    expect(mocks.logDiagnosticEvent).not.toHaveBeenCalledWith(
+      "session.start_reconciliation_failed", expect.anything(),
+    );
+  });
+
   it("states uncertainty when exact-request reconciliation fails", async () => {
     const sensitive = new Error("reconciliation detail");
     sensitive.name = "private user text";

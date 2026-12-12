@@ -25,6 +25,7 @@ function summarize(input: {
 }) {
   return summarizeSessionDeviceWork({
     ownerId: OWNER,
+    hasFinishCopy: false,
     sessionId: SESSION,
     sets: {
       entries: (input.sets ?? []) as never,
@@ -88,6 +89,18 @@ describe("fail-closed device evidence", () => {
     );
     expect(description.detail).toContain(reason);
     expect(description.title).not.toMatch(/No sets|Nothing/);
+  });
+
+  it("keeps other waiting copies visible during finish review", () => {
+    const work = { ...summarize({ sets: [copy()], changes: [copy(SESSION, "needs_attention")] }), hasFinishCopy: true };
+    expect(sessionDeviceWorkIsClear(work)).toBe(false);
+    expect(describeSessionDeviceWork(work)).toMatchObject({
+      state: "attention", title: "Review your finish details",
+      detail: expect.stringContaining("1 workout change needs attention. 1 set still saving."),
+    });
+    const damaged = describeSessionDeviceWork({ ...work, setQueueUnreadable: true });
+    expect(damaged.state).toBe("unknown");
+    expect(damaged.detail).toContain("Review your finish details");
   });
 
   it("treats refused device storage as unknown rather than empty", () => {

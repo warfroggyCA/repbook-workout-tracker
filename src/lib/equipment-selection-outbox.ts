@@ -1,7 +1,10 @@
+import { canReviewQuarantinedCopy } from "@/lib/outbox-quarantine";
+import { captureDeviceSession, changedDeviceSession } from "@/lib/device-session";
 import {
   nextWorkoutCommandCreatedAt,
   readWorkoutSetOutbox,
   recordEquipmentSelectionAcknowledgement,
+  sameEquipmentSelectionScope,
   withOutboxLock,
   type WorkoutSetOutboxEntry,
   type WorkoutSetOutboxStorage,
@@ -28,6 +31,7 @@ export type EquipmentSelectionOutboxEntry = {
   equipmentItemId: string | null;
   attachmentItemId: string | null;
   expectedCurrentSnapshotId: string | null;
+  expectedCableRevision?: string;
   predecessorSelectionClientKey: string | null;
   provenance: "auto_unique" | "user_selected" | null;
   equipmentLabel: string | null;
@@ -105,6 +109,8 @@ function isEntry(value: unknown): value is EquipmentSelectionOutboxEntry {
     (selecting || value.operation === "clear") &&
     isNullableUuid(value.equipmentItemId) && isNullableUuid(value.attachmentItemId) &&
     isNullableUuid(value.expectedCurrentSnapshotId) &&
+    (value.expectedCableRevision === undefined ||
+      (selecting && typeof value.expectedCableRevision === "string" && /^[0-9a-f]{64}$/.test(value.expectedCableRevision))) &&
     isNullableUuid(value.predecessorSelectionClientKey) &&
     (value.provenance === null || value.provenance === "auto_unique" || value.provenance === "user_selected") &&
     (value.equipmentLabel === null || (typeof value.equipmentLabel === "string" && value.equipmentLabel.length <= 200)) &&
@@ -317,13 +323,15 @@ export function discardQuarantinedEquipmentSelectionOutboxEntry(
   storage: WorkoutSetOutboxStorage,
   quarantineKey: string,
   expectedRaw: unknown,
+  ownerId: string,
 ): MutationResult {
   const current = readEquipmentSelectionOutbox(storage);
   if (current.error) return { ok: false, reason: current.error };
   const selected = current.quarantined.find(
     (item) => item.quarantineKey === quarantineKey,
   );
-  if (!selected || !sameRawValue(selected.raw, expectedRaw)) {
+  if (!selected || !canReviewQuarantinedCopy(selected.raw, ownerId) ||
+      !sameRawValue(selected.raw, expectedRaw)) {
     return {
       ok: false,
       reason: "The unreadable equipment copy changed before it could be discarded.",
@@ -375,6 +383,7 @@ function entryComparable(entry: NewEquipmentSelectionOutboxEntry | EquipmentSele
     sessionExerciseId: entry.sessionExerciseId, operation: entry.operation,
     equipmentItemId: entry.equipmentItemId, attachmentItemId: entry.attachmentItemId,
     expectedCurrentSnapshotId: entry.expectedCurrentSnapshotId,
+    expectedCableRevision: entry.expectedCableRevision,
     predecessorSelectionClientKey: entry.predecessorSelectionClientKey,
     provenance: entry.provenance, equipmentLabel: entry.equipmentLabel,
     attachmentLabel: entry.attachmentLabel,
@@ -422,6 +431,11 @@ export function markEquipmentSelectionTransientFailure(
   });
 }
 
+export function deferEquipmentSelectionForUpdateUnlocked(clientKey: string, reason: string) {
+  return replace(clientKey, (entry) => ({
+    ...entry, nextAttemptAtISO: null, lastError: reason.slice(0, 500),
+  }));
+}
 export function markEquipmentSelectionTransientFailureUnlocked(clientKey: string, reason: string, now = new Date()) {
   const storage = browserStorage();
   if (!storage) return { ok: false as const, reason: "This browser could not retain the equipment choice safely." };
@@ -434,8 +448,11 @@ export function markEquipmentSelectionNeedsAttentionUnlocked(clientKey: string, 
     nextAttemptAtISO: null, lastAttemptAtISO: new Date().toISOString(), lastError: reason.slice(0, 500) }));
 }
 export function retryEquipmentSelection(clientKey: string) {
-  return withOutboxLock(() => replace(clientKey, (entry) => ({ ...entry, status: "queued", attemptCount: 0,
-    nextAttemptAtISO: null, lastError: null })));
+  return withOutboxLock(() => retryEquipmentSelectionUnlocked(clientKey));
+}
+export function retryEquipmentSelectionUnlocked(clientKey: string) {
+  return replace(clientKey, (entry) => ({ ...entry, status: "queued", attemptCount: 0,
+    nextAttemptAtISO: null, lastError: null }));
 }
 export function releaseQueuedEquipmentSelectionBackoff(ownerId: string) {
   const storage = browserStorage();
@@ -500,7 +517,8 @@ export function acknowledgeEquipmentSelectionOutboxEntry(
   if (!receipt.ok) return receipt;
   const entries = current.entries
     .filter((item) => item.clientKey !== clientKey)
-    .map((item) => item.predecessorSelectionClientKey === clientKey
+    .map((item) => item.predecessorSelectionClientKey === clientKey &&
+      sameEquipmentSelectionScope(item, entry)
       ? { ...item, predecessorSelectionClientKey: null, expectedCurrentSnapshotId: snapshotId }
       : item);
   try { write(storage, { ...current, entries }); return { ok: true, entry }; }
@@ -600,13 +618,14 @@ export function enqueueEquipmentSelection(input: NewEquipmentSelectionOutboxEntr
   });
 }
 export function removeEquipmentSelection(clientKey: string) {
+  return withOutboxLock(() => removeEquipmentSelectionUnlocked(clientKey));
+}
+export function removeEquipmentSelectionUnlocked(clientKey: string) {
   const storage = browserStorage();
-  if (!storage) return Promise.resolve({ ok: false as const, reason: "This browser could not update the equipment queue." });
-  return withOutboxLock(() => {
-    const result = removeEquipmentSelectionOutboxEntry(storage, clientKey);
-    if (result.ok) notify();
-    return result;
-  });
+  if (!storage) return { ok: false as const, reason: "This browser could not update the equipment queue." };
+  const result = removeEquipmentSelectionOutboxEntry(storage, clientKey);
+  if (result.ok) notify();
+  return result;
 }
 export function removeEquipmentSelectionForOwner(ownerId: string, clientKey: string) {
   const storage = browserStorage();
@@ -624,25 +643,35 @@ export function removeEquipmentSelectionForOwner(ownerId: string, clientKey: str
 export function discardQuarantinedEquipmentSelection(
   quarantineKey: string,
   expectedRaw: unknown,
+  ownerId: string,
 ) {
   const storage = browserStorage();
   if (!storage) return Promise.resolve({ ok: false as const, reason: "This browser could not update the equipment queue." });
+  const stillCurrent = captureDeviceSession();
   return withOutboxLock(() => {
+    if (!stillCurrent()) return changedDeviceSession;
     const result = discardQuarantinedEquipmentSelectionOutboxEntry(
       storage,
       quarantineKey,
       expectedRaw,
+      ownerId,
     );
     if (result.ok) notify();
     return result;
   });
 }
+const STORAGE_UNAVAILABLE = {
+  ...EMPTY,
+  error: "This browser would not open the saved equipment setup queue.",
+};
+
 export function getEquipmentSelectionOutboxSnapshot() {
+  if (typeof window === "undefined") return EMPTY;
   const storage = browserStorage();
-  if (!storage) return EMPTY;
+  if (!storage) return STORAGE_UNAVAILABLE;
   let raw: string | null;
   try { raw = storage.getItem(EQUIPMENT_SELECTION_OUTBOX_STORAGE_KEY); }
-  catch { return { ...EMPTY, error: "This browser would not open the saved equipment setup queue." }; }
+  catch { return STORAGE_UNAVAILABLE; }
   if (raw === cachedRaw) return cachedSnapshot;
   cachedRaw = raw; cachedSnapshot = parseEquipmentSelectionOutbox(raw); return cachedSnapshot;
 }

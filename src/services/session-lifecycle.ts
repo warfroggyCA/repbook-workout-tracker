@@ -1,9 +1,11 @@
 import { equipmentItemProvidesTypeSql } from "@/lib/equipment-capability-sql";
+import { canonicalFinishCommand } from "@/lib/workout-finish-command";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, isNull, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@/db";
 import { databaseConstraint, resultRows } from "@/db/result";
-import { type CoachingPrefs, workoutSessions } from "@/db/schema";
+import { type CoachingPrefs, userProfiles, workoutSessions } from "@/db/schema";
+import { WorkoutCalendarError, workoutCalendarAgreesSql } from "@/services/workout-calendar-guard";
 import { KG_TO_LB, type LoadUnit } from "@/lib/units";
 import { sessionTimeBudgetSchema } from "@/lib/session-time-budget";
 import { ADDED_WORKOUT_SET_NOTE } from "@/lib/session-occurrences";
@@ -20,6 +22,7 @@ import {
   resolveSessionEquipmentAvailability,
   sessionEquipmentSelectionSourceRevisionExpression,
 } from "@/services/session-equipment-selection";
+import { selectedCableIsCurrentSql } from "@/services/equipment-load-profiles";
 import { sessionEquipmentRequirementsSnapshotExpression } from "@/services/session-equipment-requirements";
 import { historyRevisionLockSql } from "@/services/history-revision-lock";
 import {
@@ -1557,6 +1560,12 @@ export async function startWorkoutSession(
   const includeWarmups = dependencies.includeWarmups ?? true;
   const checkpoint = dependencies.checkpoint ?? noCheckpoint;
   const startedAt = (dependencies.now ?? (() => new Date()))();
+  // App Start requests supply the device timezone. Unkeyed callers can use
+  // the profile default, which must still match when we acquire the owner mutex.
+  const timezone = dependencies.timezone ?? (await db.query.userProfiles.findFirst({
+    columns: { timezone: true }, where: eq(userProfiles.userId, userId),
+  }))?.timezone ?? null;
+  const calendarAgrees = workoutCalendarAgreesSql(startedAt.toISOString(), timezone);
   const sessionId = randomUUID();
   const overrideDurationMin = sql`CASE
     WHEN (wt.intent->'durationOverride'->>'minMinutes') ~ '^[0-9]+$'
@@ -1599,7 +1608,10 @@ export async function startWorkoutSession(
         AND ws.start_request_key = ${startRequestKey}::text
       LIMIT 1
     ), owner_candidate AS MATERIALIZED (
-      SELECT profile.id, profile.updated_at
+      SELECT profile.id, profile.updated_at, (
+        (${dependencies.timezone != null} OR profile.timezone = ${timezone}::text)
+        AND ${calendarAgrees}
+      ) AS calendar_agrees
       FROM user_profiles profile
       WHERE profile.user_id = ${userId}::uuid
         AND NOT EXISTS (SELECT 1 FROM existing_request)
@@ -1642,6 +1654,7 @@ export async function startWorkoutSession(
       FROM owner_candidate candidate
       WHERE profile.id = candidate.id
         AND profile.updated_at = candidate.updated_at
+        AND candidate.calendar_agrees
       RETURNING profile.id
     ), existing_active AS MATERIALIZED (
       SELECT ws.id, false AS inserted, 'active'::text AS selected_by,
@@ -2280,6 +2293,7 @@ export async function startWorkoutSession(
       RETURNING id
     )
     SELECT
+      calendar.unavailable AS calendar_unavailable,
       selected.id,
       NOT selected.inserted AS existing,
       selected.selected_by,
@@ -2309,10 +2323,14 @@ export async function startWorkoutSession(
       CASE WHEN selected.inserted THEN (
         SELECT count(*)::int FROM inserted_occurrences
       ) ELSE NULL END AS inserted_occurrences
-    FROM selected_session selected
+    FROM (SELECT EXISTS (
+      SELECT 1 FROM owner_candidate WHERE NOT calendar_agrees
+    ) AS unavailable) calendar
+    LEFT JOIN selected_session selected ON true
   `;
   const row = resultRows(await db.execute(query))[0];
-  if (!row) {
+  if (row?.calendar_unavailable) throw new WorkoutCalendarError();
+  if (!row?.id) {
     if (startRequestKey != null) {
       const exact = await findOwnedWorkoutByStartRequest(
         db,
@@ -2843,6 +2861,7 @@ async function logWorkoutSetAttempt(
              ) AS equipment_source_current,
              snapshot.profile_kind AS selected_profile_kind,
              snapshot.geometry_snapshot AS selected_geometry_snapshot,
+             ${selectedCableIsCurrentSql(sql`snapshot`)} AS selected_cable_current,
              CASE WHEN ${usesRetainedEquipmentRequirements}
              THEN ${retainedBroadRequirementsValid}
              ELSE (${usesPrescribedMeaning}) OR NOT EXISTS (
@@ -2976,6 +2995,7 @@ async function logWorkoutSetAttempt(
         WHEN owned.evidence_required AND ${input.weight}::double precision IS NOT NULL THEN
           owned.current_equipment_snapshot_id IS NOT NULL
           AND owned.current_equipment_snapshot_id = ${equipmentSnapshotId}::uuid
+          AND owned.selected_cable_current
           AND owned.broad_requirements_valid
           AND owned.selected_primary_matches_broad
           AND owned.selected_profile_matches_load_type
@@ -3000,6 +3020,7 @@ async function logWorkoutSetAttempt(
               AND ${equipmentDecisionState} <> 'legacy_unknown'
             THEN owned.current_equipment_snapshot_id =
               ${expectedCurrentEquipmentSnapshotId}::uuid
+              AND owned.selected_cable_current
               AND owned.broad_requirements_valid
               AND owned.selected_primary_matches_broad
               AND owned.selected_profile_matches_load_type
@@ -3748,23 +3769,7 @@ export async function completeWorkoutSession(
     }))
     .digest("hex");
   const finishCommandHash = createHash("sha256")
-    .update(JSON.stringify({
-      operation: "complete_session",
-      commandSemanticsVersion: 1,
-      sessionId: input.sessionId,
-      note,
-      fatigue: input.fatigue ?? null,
-      durationDecision: durationDecisionBasis == null
-        ? null
-        : {
-            basis: durationDecisionBasis,
-            activeDurationSeconds: input.durationDecision?.basis ===
-              "owner_reported"
-                ? input.durationDecision.activeDurationSeconds
-                : null,
-          },
-      completionReason,
-    }))
+    .update(canonicalFinishCommand({ ...input, note, completionReason }))
     .digest("hex");
   const finishPayloadConflictReason =
     "This workout was already saved with different finish details. Check the saved workout before discarding the copy on this device.";

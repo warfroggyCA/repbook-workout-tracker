@@ -12,9 +12,11 @@ export type CurrentUser = {
   profile: typeof userProfiles.$inferSelect;
 };
 
+export const readCurrentSession = cache(async () => requireSession());
+
 /** Session email → user row (created on first sign-in) + profile. */
 export const getCurrentUser = cache(async function getCurrentUser(): Promise<CurrentUser> {
-  const session = await requireSession();
+  const session = await readCurrentSession();
   const identity = authorizedSessionIdentity(session);
   if (!identity) {
     throw new Error("The authenticated account is no longer authorized.");

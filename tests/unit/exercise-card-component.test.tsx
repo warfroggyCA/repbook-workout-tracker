@@ -24,7 +24,6 @@ vi.mock("@/app/actions/sessions", () => ({
 vi.mock("@/app/actions/archive", () => ({ restoreArchiveOperation: vi.fn() }));
 
 import {
-  cachedDraftProtectsPreviousWeight,
   ExerciseCard,
   hydratePreviousComparableWeight,
   parseFiniteDraftNumber,
@@ -197,7 +196,7 @@ describe("ExerciseCard", () => {
     expect(parseFiniteDraftNumber("NaN", null)).toBeNull();
   });
 
-  it("hydrates a compatible previous load only into an untouched blank draft", () => {
+  it("updates automatic weight and keeps typed and cleared weights intact", () => {
     const blank = {
       weight: null,
       weightUnit: null,
@@ -216,33 +215,16 @@ describe("ExerciseCard", () => {
       draft: { ...blank, reps: 9, rpe: 7 },
       weight: 115,
       unit: "lb",
-      source: "Previous comparable set",
-      protectedDraft: false,
-      edited: false,
     })).toMatchObject({ weight: 115, weightUnit: "lb", reps: 9, rpe: 7 });
     expect(hydratePreviousComparableWeight({
-      draft: { ...blank },
+      draft: { ...blank, entryText: { weight: "" } },
       weight: 115,
       unit: "lb",
-      source: "Previous comparable set",
-      protectedDraft: false,
-      edited: true,
-    })).toEqual(blank);
+    })).toMatchObject({ weight: null, entryText: { weight: "" } });
     expect(hydratePreviousComparableWeight({
-      draft: { ...blank },
+      draft: { ...blank, weight: 120, weightUnit: "lb", entryText: { weight: "120" } },
       weight: 115,
       unit: "lb",
-      source: "Previous comparable set",
-      protectedDraft: true,
-      edited: false,
-    })).toEqual(blank);
-    expect(hydratePreviousComparableWeight({
-      draft: { ...blank, weight: 120, weightUnit: "lb" },
-      weight: 115,
-      unit: "lb",
-      source: "Previous comparable set",
-      protectedDraft: false,
-      edited: false,
     })).toMatchObject({ weight: 120, weightUnit: "lb" });
   });
 
@@ -261,17 +243,10 @@ describe("ExerciseCard", () => {
       note: "Felt steady",
     } as const;
 
-    expect(cachedDraftProtectsPreviousWeight({ weightEdited: false }))
-      .toBe(false);
     expect(hydratePreviousComparableWeight({
       draft: cachedRepsOnlyDraft,
       weight: 115,
       unit: "lb",
-      source: "Previous comparable set",
-      protectedDraft: cachedDraftProtectsPreviousWeight({
-        weightEdited: false,
-      }),
-      edited: false,
     })).toMatchObject({
       weight: 115,
       weightUnit: "lb",
@@ -279,8 +254,25 @@ describe("ExerciseCard", () => {
       rpe: 7,
       note: "Felt steady",
     });
-    expect(cachedDraftProtectsPreviousWeight({ weightEdited: true }))
-      .toBe(true);
+  });
+
+  it("updates an automatic target after a late match but protects typed, cleared and stepped weights", () => {
+    const initial = {
+      weight: 100, weightUnit: "lb", reps: 9, entryText: { reps: "9" },
+      distanceKm: null, durationSeconds: null, rpe: 7, rir: null,
+      techniqueIssue: null, limitationCause: null, pain: null, note: "Steady",
+    } as const;
+    const match = { weight: 150, unit: "lb" } as const;
+    expect(hydratePreviousComparableWeight({ draft: initial, ...match }))
+      .toEqual({ ...initial, weight: 150 });
+    for (const edit of [
+      { weight: 135, entryText: { weight: "135" } },
+      { weight: null, entryText: { weight: "" } },
+      { weight: 155, entryText: { weight: undefined } },
+    ]) {
+      const draft = { ...initial, ...edit };
+      expect(hydratePreviousComparableWeight({ draft, ...match })).toBe(draft);
+    }
   });
 
   it("requires a deliberate horizontal swipe before revealing removal", () => {
@@ -913,7 +905,7 @@ describe("ExerciseCard", () => {
     );
   });
 
-  it("renders the current planned set entry inline with effort, exact RPE, plate, log, and skip parity", () => {
+  function comparableCard() {
     const current: SessionExerciseData = {
       ...exercise,
       sets: [],
@@ -947,6 +939,9 @@ describe("ExerciseCard", () => {
           durationSeconds: null,
           rpe: 8,
           rir: null,
+          hasPainOrLimitation: false,
+          equipmentLabel: "Training bar",
+          attachmentLabel: "Clips",
           observedCompletedAtISO: "2026-08-03T14:20:00.000Z",
           observedCompletionProvenance: "live_client",
           observedCompletionQuality: "trustworthy",
@@ -1032,6 +1027,150 @@ describe("ExerciseCard", () => {
         onAdjustIntentChange={() => undefined}
       />
     );
+    const previous = current.previousComparable;
+    if (previous?.status !== "available") throw new Error("Expected comparable evidence.");
+    return { current, card, previous, set: previous.sets[0] };
+  }
+
+  it("uses only confirmed cable pins and waits for an exact equipment and unit match", () => {
+    const { current, card } = comparableCard();
+    const exercise = {
+      ...current, name: "Pulldown", loadType: "external", loadSemantics: "total",
+      targetLoad: 150, previousComparable: undefined, warmupSets: [],
+    };
+    const occurrence = workingOccurrenceFor(exercise, 0);
+    const render = (weightSetup: "pending" | "checking" | "ready", machineUnit: "kg" | "lb") =>
+      renderToStaticMarkup(cloneElement(card, {
+        exercise, activeOccurrence: occurrence, workingOccurrences: [occurrence],
+        weightSetup, loadEntryMeaning: "combined_stacks", plateConfigs: {},
+        cableLoadConfig: {
+          geometryStatus: "known", stackCount: 2, topology: "independent_per_stack",
+          unit: machineUnit, ratio: { status: "unknown" },
+          schedules: [1, 2].map((stackOrdinal) => ({
+            stackOrdinal, steps: [50, 75].map((displayedLoad, stepIndex) =>
+              ({ stepIndex, displayedLoad, positionLabel: null })),
+          })),
+        },
+      }));
+    const minus = /<button[^>]*aria-label="Decrease weight"[^>]*>/;
+    const plus = /<button[^>]*aria-label="Increase weight"[^>]*>/;
+    const ready = render("ready", "lb");
+    expect(ready).toContain("One option · 75 lb on each stack");
+    const disabled = /\sdisabled(?:=|[\s>])/;
+    expect(ready.match(plus)?.[0]).toMatch(disabled);
+    expect(ready.match(minus)?.[0]).toMatch(/^<button/);
+    expect(ready.match(minus)?.[0]).not.toMatch(disabled);
+    for (const unavailable of [render("pending", "lb"), render("checking", "lb"), render("ready", "kg")]) {
+      expect(unavailable).not.toContain("One option");
+      expect(unavailable.match(plus)?.[0]).toMatch(disabled);
+      expect(unavailable.match(minus)?.[0]).toMatch(disabled);
+    }
+  });
+
+  it.each([true, false])("keeps original units and plan visible above one editable row (focused %s)", (focused) => {
+    const { current, card, previous, set } = comparableCard();
+    const html = renderToStaticMarkup(cloneElement(card, {
+      focused,
+      exercise: {
+        ...current,
+        previousComparable: {
+          ...previous,
+          sets: [{ ...set, weight: 45, weightUnit: "kg", matchesCurrentPrescription: true }],
+        },
+      },
+    }));
+    const inline = html.slice(html.indexOf('data-testid="current-set-target"'), html.indexOf('data-testid="previous-comparable-set"'));
+    expect(inline).toContain("95 lb × 6–8 reps");
+    expect(inline).toContain("45 kg × 7 reps");
+    expect(html).toContain("Why this weight?");
+    expect(html).toContain("From set 1 last time");
+    expect(html.match(/data-testid="active-set-commit-form"/g)).toHaveLength(1);
+    expect(html).not.toContain('data-testid="inline-log-set"');
+  });
+
+  it("keeps a limited effort visible without copying its load into a blank set", () => {
+    const { current, card, previous, set } = comparableCard();
+    const html = renderToStaticMarkup(cloneElement(card, {
+      exercise: {
+        ...current, targetLoad: null, targetLoadUnit: null,
+        previousComparable: { ...previous, sets: [{ ...set, hasPainOrLimitation: true }] },
+      },
+      activeOccurrence: { ...card.props.activeOccurrence, plannedLoad: null, plannedLoadUnit: null },
+    }));
+    expect(html).toContain("100 lb × 7 reps");
+    expect(html).toContain("Pain or limitation recorded");
+    expect(html).not.toContain('value="100"');
+    expect(html).not.toContain('data-testid="performed-load-prefill-source"');
+  });
+
+  it("leaves ambiguous earlier positions unselected and labels their source without claiming the last record", () => {
+    const { current, card, previous, set } = comparableCard();
+    const html = renderToStaticMarkup(cloneElement(card, {
+      exercise: {
+        ...current, previousComparable: {
+          ...previous, sets: [set, { ...set, setId: "other", weight: 120 }],
+        },
+      },
+    }));
+    expect(html).toContain("No clear match");
+    expect(html).toContain("Earlier workout · 2026-08-03");
+    expect(html).toContain("View recorded workout");
+    expect(html).not.toContain("Last recorded");
+    expect(html).not.toContain("100 lb × 7 reps");
+    expect(html).not.toContain("120 lb × 7 reps");
+    expect(html).toContain('value="95"');
+  });
+
+  it("keeps the last recorded measurement and link inside the disclosure when comparability is unknown", () => {
+    const { current, card, previous } = comparableCard();
+    const html = renderToStaticMarkup(cloneElement(card, {
+      exercise: {
+        ...current,
+        previousComparable: {
+          status: "unavailable",
+          currentSessionExerciseId: current.id,
+          reason: "no_comparable_history",
+          message: "Previous comparable set unavailable.",
+          previousRecorded: {
+            workoutId: previous.source.workoutId, historyHref: previous.source.historyHref,
+            localDate: previous.source.localDate, setNo: 3, weight: 57, weightUnit: "kg", reps: 4,
+          },
+        },
+      },
+    }));
+    const proof = html.indexOf('data-testid="previous-comparable-set"');
+    const inline = html.slice(html.indexOf('data-testid="last-comparable"'), proof);
+    expect(inline).toContain("No match");
+    expect(inline).not.toContain("57 kg");
+    const details = html.slice(proof, html.indexOf("</details>", proof));
+    expect(details).toContain("Last recorded · 2026-08-03 · Set 3");
+    expect(details).toContain("57 kg · 4 reps");
+    expect(details).toContain("View recorded workout");
+    expect(details).toContain(previous.source.historyHref);
+    expect(html).toContain('value="95"');
+  });
+
+  it("labels timed work per side and the weight of a single dumbbell", () => {
+    const { current, card, previous, set } = comparableCard();
+    const shape = { loadType: "dumbbell", loadSemantics: "per_implement", metricType: "weight_duration_per_side" } as const;
+    const html = renderToStaticMarkup(cloneElement(card, {
+      exercise: {
+        ...current, ...shape, targetRepsMin: null, targetRepsMax: null,
+        timedPrescription: { version: 1, metricType: shape.metricType, minSeconds: 20, maxSeconds: 30 },
+        previousComparable: {
+          ...previous, semantics: { ...previous.semantics, ...shape },
+          sets: [{ ...set, reps: null, durationSeconds: 25, equipmentLabel: "Training dumbbell", attachmentLabel: null }],
+        },
+      },
+      activeOccurrence: { ...card.props.activeOccurrence, plannedRepsMin: null, plannedRepsMax: null },
+    }));
+    expect(html).toContain("95 lb per dumbbell · 20–30 sec/side");
+    expect(html).toContain("100 lb · 25 sec/side · per dumbbell");
+    expect(html).toContain("Complete both sides, then rest.");
+  });
+
+  it("renders the current planned set entry inline with effort, exact RPE, plate, log, and skip parity", () => {
+    const { current, card } = comparableCard();
     const html = renderToStaticMarkup(card);
 
     expect(html).toContain(
@@ -1054,10 +1193,10 @@ describe("ExerciseCard", () => {
     expect(html.indexOf('data-testid="set-effort-input"')).toBeLessThan(html.indexOf('data-testid="active-exercise-details"'));
     expect(html).toContain("Current action");
     expect(html).toContain(
-      "Previous · 2026-08-03 · Latest: Version restored · 2 changes",
+      "2026-08-03 · Set 1 · Latest: Version restored · 2 changes",
     );
     expect(html).toContain('data-comparison-state="available"');
-    expect(html).toContain("100 lb × 7 reps · source set 1");
+    expect(html).toContain("100 lb × 7 reps");
     expect(html).toContain('aria-label="Total load"');
     expect(html).toContain('value="95"');
     expect(html).toContain("View source workout");
@@ -1065,7 +1204,7 @@ describe("ExerciseCard", () => {
       'href="/history/00000000-0000-4000-8000-000000000050"',
     );
     expect(html).toContain('target="_blank"');
-    expect(html).toContain("Performed measure");
+    expect(html).toContain("This set");
     expect(html).toContain("Additional set details");
     expect(html).not.toContain("RIR (0–10)");
     expect(html).toContain("Technique issue");
@@ -1077,14 +1216,16 @@ describe("ExerciseCard", () => {
     expect(html).toContain("Completed sets");
     expect(html).toContain("More for this exercise");
     expect(html.indexOf("Current action")).toBeLessThan(
-      html.indexOf("Target 6–8 reps · 95 lb"),
+      html.indexOf("95 lb × 6–8 reps"),
     );
-    expect(html.indexOf("Target 6–8 reps · 95 lb")).toBeLessThan(
-      html.indexOf("Performed measure"),
+    expect(html.indexOf("95 lb × 6–8 reps")).toBeLessThan(
+      html.indexOf("This set"),
     );
-    expect(html.indexOf("Performed measure")).toBeLessThan(
-      html.indexOf("Previous ·"),
-    );
+    expect(html).toContain("Training bar · Clips");
+    expect(html.indexOf("95 lb × 6–8 reps")).toBeLessThan(html.indexOf("Last comparable"));
+    expect(html.indexOf("Last comparable")).toBeLessThan(html.indexOf("100 lb × 7 reps"));
+    expect(html.indexOf("100 lb × 7 reps")).toBeLessThan(html.indexOf('data-testid="previous-comparable-set"'));
+    expect(html.indexOf('data-testid="previous-comparable-set"')).toBeLessThan(html.indexOf("This set"));
     expect(html.indexOf("Current action")).toBeLessThan(
       html.indexOf("Warm-up guidance"),
     );
@@ -1152,7 +1293,7 @@ describe("ExerciseCard", () => {
     expect(previousOnlyHtml).toContain(
       'aria-label="Starting load: Previous comparable set"',
     );
-    expect(previousOnlyHtml).toContain("Load: prior comparable");
+    expect(previousOnlyHtml).toContain("From a comparable set");
 
     const currentOccurrence = card.props.activeOccurrence!;
     const extraOccurrence: SessionOccurrenceData = {
@@ -1200,8 +1341,10 @@ describe("ExerciseCard", () => {
     expect(extraRowStart).toBeGreaterThan(-1);
     const extraRowEnd = extraRowHtml.indexOf("</li>", extraRowStart);
     const extraRow = extraRowHtml.slice(extraRowStart, extraRowEnd);
-    expect(extraRow).toContain("130 lb × 7 reps · source set 3");
-    expect(extraRow).not.toContain("100 lb × 7 reps · source set 1");
+    expect(extraRow).toContain('data-comparison-state="unavailable"');
+    expect(extraRow).toContain("No match");
+    expect(extraRow).not.toContain("130 lb × 7 reps");
+    expect(extraRow).not.toContain("100 lb × 7 reps");
     expect(extraRow).toContain('data-testid="inline-log-set"');
 
     const currentExtraRowHtml = renderToStaticMarkup(cloneElement(card, {
@@ -1256,7 +1399,7 @@ describe("ExerciseCard", () => {
       'data-comparison-state="unavailable"',
     );
     expect(substitutedWithStaleEvidence).not.toContain(
-      "100 lb × 7 reps · source set 1",
+      "100 lb × 7 reps",
     );
     expect(substitutedWithStaleEvidence).not.toContain('value="95"');
 
@@ -1659,6 +1802,11 @@ describe("ExerciseCard", () => {
       />,
     );
     expect(failedSkipRecovery).toContain("Skip was not confirmed");
+    const retry = failedSkipRecovery.match(
+      /<button[^>]*data-skip-retry[^>]*>Try skipping again<\/button>/,
+    )?.[0];
+    expect(retry).toContain(`aria-describedby="skip-confirmation-error-${failedAttempt.id}"`);
+    expect(failedSkipRecovery).toContain(`id="skip-confirmation-error-${failedAttempt.id}"`);
     expect(failedSkipRecovery).toContain(
       "Resolve the exercise skip before logging sets.",
     );
@@ -1701,11 +1849,11 @@ describe("ExerciseCard", () => {
         onRefreshWorkout={() => undefined}
       />,
     );
-    expect(fallback).toContain(
-      "Workout order changed. Refresh to find the exact set that comes first.",
-    );
+    // Historical error text is useful context, never a target identity.
+    expect(fallback).toContain("Finish or skip the earlier set first.");
     expect(fallback).toContain("Refresh workout");
-    expect(fallback).not.toContain("Finish or skip the earlier set first.");
+    expect(fallback).not.toContain("Go to Set 1");
+    expect(fallback).not.toContain("Workout order changed.");
 
     const stale = renderToStaticMarkup(
       <ExerciseCard

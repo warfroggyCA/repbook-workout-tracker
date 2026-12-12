@@ -256,19 +256,23 @@ test("History workspace preserves deep links, Back and Forward, and exact detail
   });
 
   const sourceLink = page.getByRole("link", { name: /First workout/ }).first();
+  const trendId = await sourceLink.locator("xpath=ancestor::article[1]").getAttribute("id");
+  expect(trendId).toMatch(/^history-trend-/);
+  const trendUrl = `${exercisesUrl}#${trendId}`;
   await sourceLink.click();
   await expect(page).toHaveURL(
     /\/history\/[0-9a-f-]+\?range=all&view=exercises/,
   );
   await page.getByText("Back to history", { exact: true }).click();
-  await expect(page).toHaveURL(exercisesUrl);
+  await expect(page).toHaveURL(trendUrl);
+  await expect(page.locator(`#${trendId}`)).toBeInViewport();
 
   await page.getByRole("link", { name: "Insights", exact: true }).click();
   await expect(page).toHaveURL(
     "/history?range=all&view=insights&calendarView=year&calendarDate=2026-07-10",
   );
   await page.goBack();
-  await expect(page).toHaveURL(exercisesUrl);
+  await expect(page).toHaveURL(trendUrl);
   await expect(
     page.getByRole("heading", {
       name: "Exact-exercise progression",
@@ -425,11 +429,109 @@ test("History has clear empty and sparse states without mixing activity into str
   expect(errors).toEqual([]);
 });
 
+async function expectHistoryViewsToFit(page: Page) {
+  const views = page.getByRole("navigation", { name: "History views" });
+  await expect(views).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  const tabs = views.getByRole("link");
+  await expect(tabs).toHaveText(["Calendar", "Insights", "Exercises"]);
+  await expect(views.locator('[aria-current="page"]')).toHaveCount(1);
+
+  // The page itself can fit while a tab truncates its label.
+  const clipped = await tabs.evaluateAll((links) =>
+    links.filter((link) => {
+      const label = link.querySelector("span")!;
+      const text = document.createRange();
+      text.selectNodeContents(label);
+      const bounds = link.getBoundingClientRect();
+      const words = text.getBoundingClientRect();
+      return (
+        bounds.height < 44 ||
+        label.scrollWidth > label.clientWidth + 1 ||
+        label.scrollHeight > label.clientHeight + 1 ||
+        words.left < bounds.left - 1 ||
+        words.right > bounds.right + 1 ||
+        words.top < bounds.top - 1 ||
+        words.bottom > bounds.bottom + 1
+      );
+    }).map((link) => link.textContent),
+  );
+  expect(clipped).toEqual([]);
+}
+
+async function expectCalendarToFit(page: Page) {
+  const calendar = page.getByRole("group", { name: "Calendar view" });
+  await expect(calendar.getByRole("button")).toHaveText(["Month", "Week", "Year"]);
+  await calendar.getByRole("button", { name: "Year", exact: true }).click({ trial: true });
+  const fits = await calendar.evaluate((group) => {
+    const card = group.closest("#history-calendar")!.getBoundingClientRect();
+    return [...group.querySelectorAll("button")].every((button) => {
+      const rect = button.getBoundingClientRect();
+      return (
+        rect.left >= card.left &&
+        rect.right <= card.right &&
+        button.scrollWidth <= button.clientWidth + 1
+      );
+    });
+  });
+  expect(fits).toBe(true);
+
+  // All dates, including days rendered as buttons, should line up with
+  // their neighbours. A record count must stay in its own column.
+  const dates = page.locator("#history-calendar :is([data-calendar-date], time[datetime])");
+  await expect(dates.first()).toBeVisible();
+  const misplaced = await dates.evaluateAll((cells) =>
+    cells.filter((cell, index) => {
+      const rowStart = cells[index - (index % 7)];
+      const top = rowStart.querySelector("span")!.getBoundingClientRect().top;
+      const day = cell.querySelector("span")!.getBoundingClientRect();
+      const bounds = cell.getBoundingClientRect();
+      return Math.abs(day.top - top) > 1 ||
+        [...cell.querySelectorAll("span")].some((span) => {
+          const mark = span.getBoundingClientRect();
+          return mark.width > 0 && (mark.left < bounds.left - 1 || mark.right > bounds.right + 1);
+        });
+    }).map((cell) => cell.getAttribute("aria-label")),
+  );
+  expect(misplaced).toEqual([]);
+}
+
+async function checkHistoryActions(page: Page) {
+  const more = page.getByRole("button", { name: "More History actions" });
+  await waitForReactHandler(more);
+  await more.click();
+  const popup = page.getByRole("dialog", { name: "History actions" });
+  await expect(popup).toBeVisible();
+  await expect(popup).toBeInViewport({ ratio: 1 });
+  const fits = await popup.evaluate((el) =>
+    el.scrollWidth <= el.clientWidth + 1 &&
+    [...el.querySelectorAll("a, button")].every((item) => {
+      const bounds = item.getBoundingClientRect();
+      return !bounds.width || (
+        bounds.height >= 44 &&
+        item.scrollWidth <= item.clientWidth + 1 &&
+        item.scrollHeight <= item.clientHeight + 1
+      );
+    }),
+  );
+  expect(fits).toBe(true);
+  const archive = popup.getByRole("link", { name: "Open Archive" });
+  await archive.focus();
+  await expect(archive).toBeInViewport({ ratio: 1 });
+  await archive.click({ trial: true });
+  await page.keyboard.press("Escape");
+  await expect(popup).toBeHidden();
+  await expect(more).toBeFocused();
+}
+
 test("History remains operable at mobile widths and extra-large text", async ({
   page,
 }) => {
   const errors = observeErrors(page);
   await signIn(page);
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto("/history?range=all");
+  await expectHistoryViewsToFit(page);
   await page.goto("/settings");
   const extraLarge = page.getByRole("radio", { name: /Extra large/ });
   await waitForReactHandler(extraLarge);
@@ -453,16 +555,26 @@ test("History remains operable at mobile widths and extra-large text", async ({
     ]) {
       await page.goto(path);
       await expectNoHorizontalOverflow(page);
-      await expect(
-        page.getByRole("navigation", { name: "History views" }),
-      ).toBeVisible();
+      await expectHistoryViewsToFit(page);
       const rangeNavigation = page.getByRole("navigation", {
         name: "History time period",
       });
       if (path === "/history?range=all") {
         await expect(rangeNavigation).toHaveCount(0);
+        await expectCalendarToFit(page);
+        if (viewport.width === 320) await checkHistoryActions(page);
       } else {
         await expect(rangeNavigation).toBeVisible();
+        const ranges = rangeNavigation.getByRole("link");
+        await expect(ranges).toHaveCount(5);
+        expect(
+          await ranges.evaluateAll((links) =>
+            links.every((link) =>
+              link.scrollWidth <= link.clientWidth + 1 &&
+              link.getBoundingClientRect().height >= 44,
+            ),
+          ),
+        ).toBe(true);
       }
       if (path === "/history?range=all&view=insights") {
         const overviewActions = page.getByRole("link").filter({
@@ -493,13 +605,10 @@ test("History remains operable at mobile widths and extra-large text", async ({
           sidebarBox!.x + sidebarBox!.width,
         );
       }
-      const touchTargets = await page
-        .getByRole("navigation", { name: "History views" })
-        .getByRole("link")
-        .evaluateAll((links) =>
-          links.map((link) => link.getBoundingClientRect().height),
-        );
-      expect(touchTargets.every((height) => height >= 44)).toBe(true);
+      const activity = page.getByRole("button", { name: "Record activity", exact: true });
+      await expect(activity).toHaveAttribute("href", "/activity/new");
+      expect(await activity.evaluate((el) => el.getBoundingClientRect().height))
+        .toBeGreaterThanOrEqual(44);
     }
     measurements[viewport.name] = await page.evaluate(() => ({
       viewportWidth: window.innerWidth,

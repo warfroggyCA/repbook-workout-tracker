@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { WorkoutStatusBar } from "@/components/session/workout-status-bar";
+import { WorkoutRecoveryStatus } from "@/components/session/workout-recovery-status";
 import type { SessionExerciseData } from "@/components/session/types";
 import type { SessionGuidanceAction } from "@/lib/session-guidance";
 
@@ -78,7 +79,7 @@ describe("WorkoutStatusBar", () => {
         exercise={exercise}
         timer={null}
         restRemainingSec={null}
-        currentSetBlockingReason="Choose equipment before logging this set."
+        currentSetBlocker={{ kind: "choose_equipment", reason: "Select your machine first." }}
         onPrimaryAction={() => undefined}
         {...callbacks}
       />,
@@ -89,7 +90,7 @@ describe("WorkoutStatusBar", () => {
         exercise={exercise}
         timer={null}
         restRemainingSec={null}
-        currentSetBlockingReason="Equipment unavailable. Replace for today or skip exercise."
+        currentSetBlocker={{ kind: "replace_equipment", reason: "Equipment is missing." }}
         onPrimaryAction={() => undefined}
         {...callbacks}
       />,
@@ -98,6 +99,40 @@ describe("WorkoutStatusBar", () => {
     expect(choose).toContain("Choose equipment");
     expect(replace).toContain("Replace for today");
     expect(replace).not.toContain("Log set 2");
+  });
+
+  it("uses the typed action even when the explanation resembles a different blocker", () => {
+    const html = renderToStaticMarkup(
+      <WorkoutStatusBar
+        action={action}
+        exercise={exercise}
+        timer={null}
+        restRemainingSec={null}
+        currentSetBlocker={{ kind: "measurement", reason: "Complete the missing details first." }}
+        {...callbacks}
+      />,
+    );
+    expect(html).toContain("Review measurement");
+    expect(html).not.toContain("Complete preparation");
+  });
+
+  it("offers a review action for every failure and explains how to resume offline", () => {
+    const html = renderToStaticMarkup(
+      <WorkoutRecoveryStatus
+        offline
+        items={[
+          { kind: "failed_set", label: "Squat · Set 1", clientKey: "one", sessionExerciseId: "squat" },
+          { kind: "failed_set", label: "Squat · Set 2", clientKey: "two", sessionExerciseId: "squat" },
+          { kind: "failed_change", label: "Warm-up", clientKey: "three" },
+          { kind: "unreadable_recorded_work", label: "Device copies" },
+        ]}
+        onResolve={() => undefined}
+      />,
+    );
+    expect(html).toContain("Reconnect");
+    expect(html.match(/<button/g)).toHaveLength(4);
+    expect(html).toContain('aria-label="Review Squat · Set 2, 2 of 4"');
+    expect(html).toContain('aria-label="Review Warm-up, 3 of 4"');
   });
 
   it("makes planned-work completion explicit without adding another action", () => {

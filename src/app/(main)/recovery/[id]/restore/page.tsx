@@ -3,10 +3,11 @@ import { ArrowLeft, Check, ShieldAlert } from "lucide-react";
 import { getDb } from "@/db";
 import { getCurrentUser } from "@/lib/user";
 import { getSnapshotRestorePreview, type SnapshotRestoreScope } from "@/services/snapshot-restore";
+import { SnapshotReceiptConflict } from "@/services/snapshot-retained-workouts";
 import { runExpensiveOperation } from "@/services/expensive-operations";
 import { SnapshotRestoreForm } from "@/components/recovery/snapshot-restore-form";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 export const dynamic = "force-dynamic";
@@ -25,37 +26,45 @@ export default async function SnapshotRestorePage(
   const [{ id }, searchParams] = await Promise.all([props.params, props.searchParams]);
   const scope = scopeFrom(searchParams.scope);
   const user = await getCurrentUser();
-  const db = await getDb();
-  const controlled = await runExpensiveOperation(
-    db,
-    user.id,
-    "snapshot",
-    () => getSnapshotRestorePreview(db, user.id, id, scope)
-  );
+  const controlled = await getDb()
+    .then((db) =>
+      runExpensiveOperation(db, user.id, "snapshot", () =>
+        getSnapshotRestorePreview(db, user.id, id, scope)
+      )
+    )
+    .catch((error: unknown) => ({
+      ok: false as const,
+      conflict: error instanceof SnapshotReceiptConflict,
+      reason: error instanceof SnapshotReceiptConflict
+        ? error.message
+        : "We couldn’t verify this snapshot. Try again or run recovery checks.",
+    }));
   if (!controlled.ok) {
+    const conflict = "conflict" in controlled && controlled.conflict;
     return (
       <main className="mx-auto flex max-w-3xl flex-col gap-4 p-4 sm:p-6 lg:p-8">
-        <Button
-          render={<Link href="/recovery" />}
-          nativeButton={false}
-          variant="ghost"
-          size="sm"
-          className="-ml-2 self-start"
+        <Link
+          href="/recovery"
+          className={buttonVariants({ size: "touch", variant: "ghost", className: "-ml-2 self-start" })}
         >
           <ArrowLeft className="size-4" /> Back to Recovery
-        </Button>
+        </Link>
         <Card>
           <CardHeader>
-            <CardTitle>Another snapshot operation is still running</CardTitle>
+            <CardTitle>
+              {"retryAfterSeconds" in controlled
+                ? "Another snapshot operation is still running"
+                : "Preview unavailable"}
+            </CardTitle>
             <CardDescription>{controlled.reason}</CardDescription>
           </CardHeader>
           <CardContent>
-            <Button
-              render={<Link href={`/recovery/${id}/restore?scope=${scope}`} />}
-              nativeButton={false}
+            <Link
+              href={conflict ? "/recovery" : `/recovery/${id}/restore?scope=${scope}`}
+              className={buttonVariants({ size: "touch" })}
             >
-              Try preview again
-            </Button>
+              {conflict ? "Choose another backup" : "Try preview again"}
+            </Link>
           </CardContent>
         </Card>
       </main>
@@ -70,15 +79,12 @@ export default async function SnapshotRestorePage(
   return (
     <main className="mx-auto flex max-w-5xl flex-col gap-4 p-4 sm:p-6 lg:p-8">
       <header className="space-y-3">
-        <Button
-          render={<Link href="/recovery" />}
-          nativeButton={false}
-          variant="ghost"
-          size="sm"
-          className="-ml-2"
+        <Link
+          href="/recovery"
+          className={buttonVariants({ size: "touch", variant: "ghost", className: "-ml-2 self-start" })}
         >
           <ArrowLeft className="size-4" /> Back to Recovery
-        </Button>
+        </Link>
         <div>
           <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Restore preview</h1>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -95,22 +101,42 @@ export default async function SnapshotRestorePage(
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap gap-2">
-          <Button
-            render={<Link href={`/recovery/${id}/restore?scope=history`} />}
-            nativeButton={false}
-            variant={scope === "history" ? "default" : "outline"}
+          <Link
+            href={`/recovery/${id}/restore?scope=history`}
+            aria-current={scope === "history" ? "page" : undefined}
+            className={buttonVariants({ size: "touch", variant: scope === "history" ? "default" : "outline" })}
           >
             Workout & activity history
-          </Button>
-          <Button
-            render={<Link href={`/recovery/${id}/restore?scope=full`} />}
-            nativeButton={false}
-            variant={scope === "full" ? "default" : "outline"}
+          </Link>
+          <Link
+            href={`/recovery/${id}/restore?scope=full`}
+            aria-current={scope === "full" ? "page" : undefined}
+            className={buttonVariants({ size: "touch", variant: scope === "full" ? "default" : "outline" })}
           >
             Full data restore
-          </Button>
+          </Link>
         </CardContent>
       </Card>
+
+      {preview.requiresFullRestore && (
+        <Card className="border-amber-300">
+          <CardHeader>
+            <CardTitle>History alone can’t restore these items</CardTitle>
+            <CardDescription>
+              The archived items have changed. Restoring history alone could leave them hidden.
+              A full restore also replaces your Program and settings. Review the changes before deciding.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Link
+              href={`/recovery/${id}/restore?scope=full`}
+              className={buttonVariants({ size: "touch", variant: "outline" })}
+            >
+              Review full restore
+            </Link>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>
@@ -199,23 +225,31 @@ export default async function SnapshotRestorePage(
         </CardContent>
       </Card>
 
-      <Card className="border-amber-300">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2"><ShieldAlert className="size-5" /> Final confirmation</CardTitle>
-          <CardDescription>
-            The preview is checked again inside the restore. If any affected record changed, the restore stops before replacing data.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <SnapshotRestoreForm
-            snapshotId={preview.snapshot.id}
-            snapshotName={preview.snapshot.name}
-            scope={scope}
-            previewFingerprint={preview.fingerprint}
-            hasChanges={hasChanges}
-          />
-        </CardContent>
-      </Card>
+      {!preview.requiresFullRestore && (
+        <Card className="border-amber-300">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2"><ShieldAlert className="size-5" /> Final confirmation</CardTitle>
+            <CardDescription>
+              The preview is checked again inside the restore. If any affected record changed, the restore stops before replacing data.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {preview.bringsBackArchivedItems && (
+              <p className="mb-3 text-sm">
+                Archived items stay in the Archive. After a full restore, open the Archive to put them back in History.
+              </p>
+            )}
+            <SnapshotRestoreForm
+              key={`${preview.snapshot.id}:${scope}:${preview.fingerprint}`}
+              snapshotId={preview.snapshot.id}
+              snapshotName={preview.snapshot.name}
+              scope={scope}
+              previewFingerprint={preview.fingerprint}
+              hasChanges={hasChanges}
+            />
+          </CardContent>
+        </Card>
+      )}
     </main>
   );
 }

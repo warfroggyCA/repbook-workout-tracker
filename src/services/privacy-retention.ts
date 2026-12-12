@@ -4,6 +4,7 @@ import { resultRows } from "@/db/result";
 import { AI_USAGE_RETENTION_DAYS } from "@/services/ai-control";
 import { RAW_DATA_RETENTION_HOURS } from "@/lib/privacy-retention";
 import { ANALYSIS_PACKAGE_RETENTION_DAYS } from "@/lib/analysis-package";
+import { minimizedCoachDigestSql } from "@/services/coach-digest-privacy";
 
 export type PrivacyRetentionResult = {
   expiredImports: number;
@@ -19,6 +20,7 @@ export async function runPrivacyRetention(
   db: Db,
   now = new Date()
 ): Promise<PrivacyRetentionResult> {
+  const minimalDigest = minimizedCoachDigestSql();
   const query = sql`
     WITH target_imports AS MATERIALIZED (
       SELECT
@@ -82,21 +84,9 @@ export async function runPrivacyRetention(
       RETURNING event.id, event.user_id
     ), minimized_context AS (
       UPDATE coaching_insights insight
-      SET data_digest = jsonb_strip_nulls(jsonb_build_object(
-        'schemaVersion', '2',
-        'question', CASE WHEN insight.kind = 'qa' THEN insight.data_digest->>'question' ELSE NULL END,
-        'generatedAt', coalesce(
-          insight.data_digest->>'generatedAt',
-          insight.created_at::text
-        ),
-        'windowDays', insight.data_digest->'windowDays',
-        'sessionId', insight.session_id,
-        'sessionExerciseId', insight.session_exercise_id,
-        'completedSetId', insight.completed_set_id,
-        'modelContextRetained', false
-      ))
-      WHERE insight.kind IN ('manual_review', 'qa', 'live_user', 'live_assistant')
-        AND coalesce(insight.data_digest->>'modelContextRetained', 'true') <> 'false'
+      SET data_digest = ${minimalDigest}
+      WHERE insight.kind IN ('manual_review', 'weekly', 'post_workout', 'qa', 'live_user', 'live_assistant')
+        AND insight.data_digest IS DISTINCT FROM ${minimalDigest}
       RETURNING insight.id, insight.user_id
     ), expired_usage AS (
       DELETE FROM ai_usage_events usage

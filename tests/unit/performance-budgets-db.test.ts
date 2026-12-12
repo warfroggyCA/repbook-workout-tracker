@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
+import HistoryPage from "@/app/(main)/history/page";
 import { resultRows } from "@/db/result";
 import budgets from "../../docs/production-performance-budgets.json";
 import {
@@ -43,6 +44,20 @@ import {
   type TestDatabase,
 } from "../helpers/database";
 
+// Count database round trips inside the page, excluding authentication and React rendering.
+const viewer = vi.hoisted(() => ({ db: null as TestDatabase["db"] | null, id: "" }));
+vi.mock("@/db", async (original) => ({
+  ...await original<typeof import("@/db")>(),
+  getDb: async () => viewer.db,
+}));
+vi.mock("@/lib/user", () => ({
+  getCurrentUser: async () => ({
+    id: viewer.id,
+    profile: { timezone: "America/Toronto", weeklyFrequency: 3, unit: "lb" },
+  }),
+}));
+vi.mock("@/components/history/history-workspace", () => ({ HistoryWorkspace: () => null }));
+
 async function explainText(database: TestDatabase, query: ReturnType<typeof sql>) {
   const result = await database.db.execute(sql`EXPLAIN ${query}`);
   return resultRows(result)
@@ -57,7 +72,91 @@ describe("production performance budgets", () => {
     database = await createMigratedTestDatabase();
   }, 30_000);
 
-  afterEach(async () => database.close());
+  afterEach(async () => {
+    viewer.db = null;
+    viewer.id = "";
+    await database.close();
+  });
+
+  it("keeps History view queries flat from 5,000 to 10,000 sets", async () => {
+    const { db, client } = database;
+    const [user] = await db.insert(users).values({ email: "history-budget@example.com" })
+      .returning({ id: users.id });
+    viewer.db = db;
+    viewer.id = user.id;
+    await db.insert(userProfiles).values({
+      userId: user.id, timezone: "America/Toronto", unit: "lb",
+    });
+    const [exercise] = await db.insert(exercises).values({
+      name: "Synthetic repetitions", movementPattern: "squat", primaryMuscles: ["quadriceps"],
+      loadType: "bodyweight", metricType: "reps", loadSemantics: "bodyweight",
+    }).returning();
+    const date = "2026-07-13";
+    const at = new Date(date + "T15:00:00Z");
+    const counts = new Map<string, number>();
+    for (const size of [5000, 10000]) {
+      // Five completed reps-based sets per workout with exact frozen links.
+      await db.execute(sql`
+        WITH workouts AS (
+          INSERT INTO workout_sessions (user_id, template_name, status, started_at, finished_at, timezone, local_date)
+          SELECT ${user.id}::uuid, 'Synthetic', 'completed',
+            ${at.toISOString()}::timestamptz - i * interval '1 day',
+            ${at.toISOString()}::timestamptz - i * interval '1 day' + interval '30 minutes',
+            'America/Toronto', ${date}::date - i
+          FROM generate_series(${size / 5 - 1000}::int, ${size / 5 - 1}::int) i
+          RETURNING id
+        ), slots AS (
+          INSERT INTO session_exercises (
+            session_id, exercise_id, order_idx, target_sets,
+            prescribed_semantics_version, prescribed_exercise_name, prescribed_load_type,
+            prescribed_metric_type, prescribed_load_semantics, prescribed_counting_semantics_version,
+            prescribed_counting_basis
+          ) SELECT id, ${exercise.id}::uuid, 0, 5, 1, 'Synthetic repetitions', 'bodyweight',
+            'reps', 'bodyweight', NULL, NULL FROM workouts RETURNING id, session_id
+        ), sets AS (
+          INSERT INTO completed_sets (
+            session_exercise_id, set_no, reps, metric_type, performed_semantics_version,
+            performed_load_type, performed_load_semantics
+          ) SELECT id, n, 5+n, 'reps', 1, 'bodyweight', 'bodyweight'
+          FROM slots CROSS JOIN generate_series(1,5) n RETURNING id, session_exercise_id, set_no
+        )
+        INSERT INTO session_occurrences (
+          session_id, session_exercise_id, kind, origin, sequence_idx, kind_ordinal,
+          planned_exercise_id, outcome, resolved_at, completed_set_id, planned_reps_min
+        )
+        SELECT slots.session_id, slots.id, 'working_set', 'planned', sets.set_no - 1,
+          sets.set_no - 1, ${exercise.id}::uuid, 'completed', ${at.toISOString()}::timestamptz, sets.id, 7
+        FROM slots JOIN sets ON sets.session_exercise_id = slots.id
+      `);
+      await client.exec("ANALYZE");
+      const query = vi.spyOn(client, "query");
+      try {
+        for (const [view, maximum] of Object.entries(budgets.historyViewQueries)) {
+          query.mockClear();
+          const page = await HistoryPage({
+            searchParams: Promise.resolve({ view, range: "all", calendarDate: date }),
+          });
+          const count = query.mock.calls.length;
+          expect(count, view).toBeGreaterThan(0);
+          expect(count, view).toBeLessThanOrEqual(maximum);
+          expect(count, view).toBeLessThanOrEqual(counts.get(view) ?? maximum);
+          counts.set(view, count);
+          const { report, calendarRecords } = page.props;
+          if (view === "calendar") {
+            expect(report).toBeNull();
+            expect(calendarRecords.length).toBeGreaterThan(0);
+          } else {
+            expect(report.overview.workingSets).toBe(size);
+            expect(report.exerciseEvidence.flatMap(
+              (item: { evidence: unknown[] }) => item.evidence,
+            )).toHaveLength(view === "exercises" ? HISTORY_EXERCISE_EVIDENCE_LIMIT : 0);
+          }
+        }
+      } finally {
+        query.mockRestore();
+      }
+    }
+  }, 60_000);
 
   it(
     "keeps Today, History, and the visible calendar bounded when history grows 10x",

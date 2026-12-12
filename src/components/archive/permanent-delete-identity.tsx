@@ -28,13 +28,19 @@ export function PermanentDeleteIdentity({
     startTransition(async () => {
       setError(null);
       const result = devMode
-        ? await completeDevPermanentDeleteReauthentication(operationId, email)
+        ? await completeDevPermanentDeleteReauthentication(operationId, email).catch(() => ({
+            ok: false as const,
+            reason: "We couldn’t confirm your identity. Refresh this page before trying again.",
+          }))
         : await beginPermanentDeleteReauthentication(operationId);
       if (!result.ok) {
         setError(result.reason);
         return;
       }
-      if (devMode) router.refresh();
+      if (devMode) {
+        if (window.location.search) router.replace(`/archive/${operationId}/delete`);
+        else router.refresh();
+      }
     });
   }
 
@@ -45,8 +51,8 @@ export function PermanentDeleteIdentity({
           <ShieldCheck className="size-4" /> A new identity check is required
         </p>
         <p className="mt-1 leading-relaxed">
-          Your normal signed-in session is not enough. The new check creates a
-          short-lived, single-use permission for this Archive action only.
+          This check applies once to these records. You’ll review the deletion
+          before confirming it.
         </p>
       </div>
       {devMode ? (
@@ -56,6 +62,7 @@ export function PermanentDeleteIdentity({
           </label>
           <Input
             id="dev-reauth-email"
+            className="min-h-11"
             type="email"
             autoComplete="email"
             value={email}
@@ -67,6 +74,7 @@ export function PermanentDeleteIdentity({
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
       <Button
         type="button"
+        size="touch"
         variant="outline"
         disabled={pending || (devMode && email.trim().length === 0)}
         onClick={verify}

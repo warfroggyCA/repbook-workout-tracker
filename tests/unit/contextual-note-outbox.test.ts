@@ -163,7 +163,7 @@ describe("contextual note outbox", () => {
     const foreign = new MemoryStorage();
     foreign.setItem(
       CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY,
-      JSON.stringify({ version: 1, ownerId: OTHER_OWNER_ID, entries: [] })
+      JSON.stringify({ version: 1, ownerId: OTHER_OWNER_ID, entries: [{ ...input(), ownerId: OTHER_OWNER_ID }] })
     );
     const before = foreign.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY);
     expect(enqueueContextualNoteOutboxEntry(foreign, input())).toMatchObject({
@@ -171,6 +171,41 @@ describe("contextual note outbox", () => {
       reason: expect.stringContaining("another account"),
     });
     expect(foreign.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY)).toBe(before);
+  });
+
+  it("lets a new account save only after the last note has been acknowledged or discarded", () => {
+    const storage = new MemoryStorage();
+    const original = enqueueContextualNoteOutboxEntry(storage, input());
+    if (!original.ok || !original.entry) throw new Error("Could not queue test note");
+    const next = { ...input(2), ownerId: OTHER_OWNER_ID };
+    expect(enqueueContextualNoteOutboxEntry(storage, next).ok).toBe(false);
+    const { clientKey, payloadHash } = original.entry;
+    expect(removeContextualNoteOutboxEntry(storage, OWNER_ID, clientKey, payloadHash).ok).toBe(true);
+    const drained = storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY);
+    expect(readContextualNoteOutbox(storage, OTHER_OWNER_ID)).toEqual({
+      ownerId: OTHER_OWNER_ID, entries: [], quarantined: [], error: null,
+    });
+    expect(storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY)).toBe(drained);
+    expect(enqueueContextualNoteOutboxEntry(storage, next).ok).toBe(true);
+    const saved = storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY);
+    expect(removeContextualNoteOutboxEntry(storage, OWNER_ID, clientKey, payloadHash).ok).toBe(false);
+    expect(storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY)).toBe(saved);
+    expect(readContextualNoteOutbox(storage, OTHER_OWNER_ID).entries).toMatchObject([next]);
+  });
+
+  it("preserves ambiguous, unsupported and unowned empty-looking note queues", () => {
+    const storage = new MemoryStorage();
+    for (const raw of [
+      JSON.stringify({ version: 2, ownerId: OTHER_OWNER_ID, entries: [] }),
+      JSON.stringify({ version: 1, ownerId: "unknown", entries: [] }),
+      JSON.stringify({ version: 1, ownerId: OTHER_OWNER_ID, entries: [], held: [{}] }),
+      JSON.stringify({ version: 1, ownerId: OTHER_OWNER_ID, entries: [null] }),
+      `{"version":1,"ownerId":"${OTHER_OWNER_ID}","entries":[{}],"entries":[]}`,
+    ]) {
+      storage.setItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY, raw);
+      expect(enqueueContextualNoteOutboxEntry(storage, input()).ok).toBe(false);
+      expect(storage.getItem(CONTEXTUAL_NOTE_OUTBOX_STORAGE_KEY)).toBe(raw);
+    }
   });
 
   it("requires an exact reviewed corrupt value before explicit removal", () => {

@@ -10,15 +10,111 @@ import { Field } from "@/components/program/editor/editor-ui";
 import type { ProgramEditorController } from "@/components/program/editor/use-program-editor-controller";
 import { applyProgramUpdateChanges } from "@/lib/program-update-reconciliation";
 import {
+  formatProgramReviewValue,
   mergeProgramDocumentV2ChangesIntoV3,
 } from "@/lib/program-editor-client";
-import { projectIntentProgramDocumentV2 } from "@/lib/program-document";
+import { projectIntentProgramDocumentV2, type ProgramDocument } from "@/lib/program-document";
+import { formatRestTime } from "@/lib/rest-time";
 import { cn } from "@/lib/utils";
+
+function ReplacementPreview({
+  candidate, exerciseById,
+}: {
+  candidate: ProgramDocument;
+  exerciseById: ProgramEditorController["exerciseById"];
+}) {
+  return (
+    <section aria-label="Proposed replacement" className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
+      <p>
+        Applying this replaces your entire draft, including saved edits. Only the days and
+        exercises below will remain. Your active Program stays the same until you publish.
+      </p>
+      <h3 className="font-semibold">{candidate.name}</h3>
+      {candidate.days.map((day, index) => (
+        <div key={day.lineageId} className="space-y-2 rounded-lg border bg-background p-3">
+          <h4 className="font-medium">Day {index + 1} · {day.name}</h4>
+          {day.notes && <p className="whitespace-pre-wrap">{day.notes}</p>}
+          {day.warmupNotes && <p className="whitespace-pre-wrap text-muted-foreground">{day.warmupNotes}</p>}
+          <ol className="list-decimal space-y-2 pl-5">
+            {day.exercises.map((slot) => {
+              const group = day.supersets.find((item) => item.key === slot.supersetKey);
+              const target = slot.timedPrescription
+                ? `${slot.timedPrescription.minSeconds}–${slot.timedPrescription.maxSeconds} sec per side`
+                : slot.repMin === slot.repMax ? `${slot.repMin} reps` : `${slot.repMin}–${slot.repMax} reps`;
+              return (
+                <li key={slot.lineageId} className="space-y-1">
+                  <p className="font-medium">{exerciseById.get(slot.exerciseId)?.name ?? "Unavailable exercise"}</p>
+                  <p>
+                    {slot.sets} {slot.sets === 1 ? "set" : "sets"} · {target} ·{" "}
+                    {slot.targetLoad == null ? "no target load" : `${slot.targetLoad} ${slot.targetLoadUnit}`} ·{" "}
+                    {formatRestTime(slot.restSec)} rest
+                  </p>
+                  {group && <p>{group.name} · {formatRestTime(group.restAfterRoundSec)} between rounds</p>}
+                  {slot.notes && <p className="whitespace-pre-wrap">{slot.notes}</p>}
+                  {slot.setNotes.map((note, set) => note && (
+                    <p key={set} className="text-muted-foreground">Set {set + 1} · {note}</p>
+                  ))}
+                  <p className="text-muted-foreground">{formatProgramReviewValue(slot.progressionRuleId, "progressionRuleId")}</p>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      ))}
+    </section>
+  );
+}
 
 export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { editor: ProgramEditorController }) {
   const { document, coachMode, setCoachMode, coachPrompt, setCoachPrompt, coachBuilding, buildCoachProposal, coachMessage, coachProposal, acceptedCoachChanges, setAcceptedCoachChanges, setCoachProposal, updateDocument, setCoachMessage } = editor;
   const { textProposal, setTextProposal, acceptedTextChanges, setAcceptedTextChanges, applyTextProposal } = editor;
   if (!document) return null;
+  const replacement = coachProposal?.proposal.changes.find(
+    (change) => change.operation.kind === "replace",
+  )?.operation;
+
+  function applyCoachProposal() {
+    if (!coachProposal || !acceptedCoachChanges.size || coachBuilding) return;
+    // A replacement swaps the entire draft. Check the full document again at
+    // Apply, including edits not yet saved and data absent from the V2 view.
+    const current = editor.documentRef.current;
+    if (
+      editor.conflictDraft ||
+      current !== coachProposal.baseDocument ||
+      editor.activeDayId !== coachProposal.activeDayId
+    ) {
+      setCoachProposal(null);
+      setAcceptedCoachChanges(new Set());
+      setCoachMessage("Your draft or selected day changed. Ask for a new proposal before applying changes.");
+      return;
+    }
+    let next;
+    try {
+      next = mergeProgramDocumentV2ChangesIntoV3(
+        current,
+        applyProgramUpdateChanges(
+          projectIntentProgramDocumentV2(current),
+          coachProposal.proposal.changes,
+          acceptedCoachChanges,
+        ),
+      );
+    } catch {
+      setCoachMessage("Repbook could not apply these changes. Your draft is unchanged. Check the request and try again.");
+      return;
+    }
+    updateDocument(() => next);
+    setCoachProposal(null);
+    setCoachMessage(
+      "Coach's proposal is now your editable draft. Only the selected changes were applied. Check the days below, then use Review when it has saved.",
+    );
+  }
+
+  function changeMode(mode: typeof coachMode) {
+    setCoachMode(mode);
+    setTextProposal(null);
+    setCoachProposal(null);
+    setCoachMessage(null);
+  }
   return (
     <>
             <Card className="border-primary/30">
@@ -38,11 +134,11 @@ export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { edito
                 <fieldset className="space-y-2">
                   <legend className="text-sm font-medium">Update mode</legend>
                   <label className="flex min-h-11 items-start gap-3 rounded-lg border p-3">
-                    <input type="radio" name="program-update-mode" value="update" checked={coachMode === "update"} onChange={() => setCoachMode("update")} className="mt-1 size-4" />
+                    <input type="radio" name="program-update-mode" value="update" checked={coachMode === "update"} onChange={() => changeMode("update")} className="mt-1 size-4" />
                     <span><span className="block font-medium">Update current Program</span><span className="block text-xs text-muted-foreground">Reads targets, warm-ups, exercises, notes, and order without using AI credits. You can review clear changes while answering questions about the rest.</span></span>
                   </label>
                   <label className="flex min-h-11 items-start gap-3 rounded-lg border border-destructive/30 p-3">
-                    <input type="radio" name="program-update-mode" value="replace" checked={coachMode === "replace"} onChange={() => setCoachMode("replace")} className="mt-1 size-4" />
+                    <input type="radio" name="program-update-mode" value="replace" checked={coachMode === "replace"} onChange={() => changeMode("replace")} className="mt-1 size-4" />
                     <span><span className="block font-medium">Create full replacement</span><span className="block text-xs text-destructive">Requires configured AI access. Unmentioned days and exercises may be removed from the proposed version.</span></span>
                   </label>
                 </fieldset>
@@ -52,14 +148,29 @@ export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { edito
                     value={coachPrompt}
                     onChange={(event) => { setCoachPrompt(event.target.value); setTextProposal(null); setCoachProposal(null); setCoachMessage(null); }}
                     rows={6}
-                    maxLength={20000}
+                    aria-invalid={editor.coachPromptTooLong}
+                    aria-describedby={editor.coachPromptTooLong ? "program-request-length" : undefined}
                     placeholder="On Upper day, change bench press to 4 sets of 6–8 reps with 2 min rest. Or paste warm-up instructions grouped by day, with each preparation immediately before its exercise."
                   />
                 </Field>
+                {editor.coachPromptTooLong && (
+                  <p role="alert" id="program-request-length" className="text-sm text-destructive">
+                    Shorten your request to 20,000 characters before continuing. The full text is still here.
+                  </p>
+                )}
+                {coachMode === "replace" && (
+                  <p id="replacement-sharing" className="text-sm text-muted-foreground">
+                    This sends your text, current Program details, training profile,
+                    exercise options and limits, including pain thresholds and notes,
+                    to an external AI provider. It may use AI credits. Choose Update
+                    current Program to make changes without AI.
+                  </p>
+                )}
                 <Button
+                  aria-describedby={coachMode === "replace" ? "replacement-sharing" : undefined}
                   type="button"
                   className="min-h-11 h-auto w-full whitespace-normal sm:w-auto"
-                  disabled={coachBuilding || !coachPrompt.trim()}
+                  disabled={coachBuilding || editor.coachPromptTooLong || !coachPrompt.trim()}
                   onClick={() => void buildCoachProposal()}
                 >
                   {coachBuilding ? (
@@ -67,7 +178,11 @@ export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { edito
                   ) : (
                     <Sparkles />
                   )}
-                  {coachBuilding ? "Comparing changes…" : "Compare and propose changes"}
+                  {coachBuilding
+                    ? "Comparing changes…"
+                    : coachMode === "replace"
+                      ? "Send to AI for a proposal"
+                      : "Compare and propose changes"}
                 </Button>
 
                 {editor.appliedInstructionKeys.length > 0 && <div className="space-y-2 text-sm text-muted-foreground"><p>Applied instructions are remembered during this request so comparing again does not repeat them. The remaining questions stay available.</p><Button type="button" variant="outline" disabled={coachBuilding} onClick={() => { setCoachPrompt(""); editor.setAppliedInstructionKeys([]); editor.setTextAnswers({}); setTextProposal(null); setCoachMessage(null); }}>Start a new request</Button></div>}
@@ -107,9 +222,13 @@ export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { edito
                   <div className="space-y-3 rounded-xl border bg-muted/20 p-4">
                     <div>
                       <p className="font-semibold">Proposal ready to review</p>
-                      <p className="mt-1 text-sm text-muted-foreground">
-                        {coachProposal.proposal.changes.filter((change) => change.category === "added").length} added · {coachProposal.proposal.changes.filter((change) => change.category === "changed").length} changed · {coachProposal.proposal.changes.filter((change) => change.category === "removed").length} removed · {coachProposal.proposal.changes.filter((change) => change.category === "unchanged").length} unchanged · {coachProposal.proposal.changes.filter((change) => change.category === "decision").length} need a decision
-                      </p>
+                      {replacement?.kind === "replace" ? (
+                        <ReplacementPreview candidate={replacement.document} exerciseById={editor.exerciseById} />
+                      ) : (
+                        <p className="mt-1 text-sm text-muted-foreground">
+                          {coachProposal.proposal.changes.filter((change) => change.category === "added").length} added · {coachProposal.proposal.changes.filter((change) => change.category === "changed").length} changed · {coachProposal.proposal.changes.filter((change) => change.category === "removed").length} removed · {coachProposal.proposal.changes.filter((change) => change.category === "unchanged").length} unchanged · {coachProposal.proposal.changes.filter((change) => change.category === "decision").length} need a decision
+                        </p>
+                      )}
                     </div>
                     {coachProposal.warnings.length > 0 && (
                       <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
@@ -167,23 +286,8 @@ export const AiRebuildDialog = memo(function AiRebuildDialog({ editor }: { edito
                     <div className="flex flex-wrap gap-2">
                       <Button
                         type="button"
-                        disabled={acceptedCoachChanges.size === 0}
-                        onClick={() => {
-                          updateDocument((current) =>
-                            mergeProgramDocumentV2ChangesIntoV3(
-                              current,
-                              applyProgramUpdateChanges(
-                                projectIntentProgramDocumentV2(current),
-                                coachProposal.proposal.changes,
-                                acceptedCoachChanges,
-                              ),
-                            ),
-                          );
-                          setCoachProposal(null);
-                          setCoachMessage(
-                            "Coach's proposal is now your editable draft. Only the selected changes were applied. Check the days below, then use Review when it has saved.",
-                          );
-                        }}
+                        disabled={coachBuilding || acceptedCoachChanges.size === 0}
+                        onClick={applyCoachProposal}
                       >
                         <Check /> Apply selected changes
                       </Button>

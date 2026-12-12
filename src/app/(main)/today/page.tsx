@@ -14,14 +14,15 @@ import {
 import { getDb } from "@/db";
 import { getCurrentUser } from "@/lib/user";
 import { getTodayPageData, type TodayData } from "@/services/today";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Card,
   CardContent,
   CardDescription,
   CardHeader,
 } from "@/components/ui/card";
-import { formatRelativeLocalDate } from "@/lib/dates";
+import { formatRecordedLocalDate, formatRelativeLocalDate } from "@/lib/dates";
+import { localDateDifference } from "@/lib/workout-calendar";
 import { ExerciseFamilyIcon } from "@/components/exercises/exercise-family-icon";
 import { FroggyFormDemoProvider, FroggyFormDemoTrigger } from "@/components/exercises/froggy-form-demo";
 import { WorkoutStartForm } from "@/components/session/workout-start-form";
@@ -47,6 +48,19 @@ import {
   selectAthleteInsight,
   type AthleteInsightCandidate,
 } from "@/lib/athlete-insights";
+
+const primaryActionClass =
+  "h-auto min-h-12 w-full whitespace-normal bg-action py-3 text-center text-base font-bold leading-tight text-action-foreground hover:bg-action/90";
+
+function ScheduleDate({ date, today }: { date: string; today: string }) {
+  const relative = formatRelativeLocalDate(date, today);
+  const nearby = Math.abs(localDateDifference(date, today)) < 7;
+  return (
+    <time dateTime={date} className="font-medium text-foreground">
+      {nearby ? `${relative} · ${formatRecordedLocalDate(date)}` : relative}
+    </time>
+  );
+}
 
 function scheduledEventDescription(event: NonNullable<TodayData["schedule"]>["nextEvent"]) {
   if (!event) return "";
@@ -134,6 +148,10 @@ export default async function TodayPage({
   const scheduledAlternateBlocked =
     isAlternatePreview && today.schedule != null;
   const selectedTemplate = previewTemplate ?? today.nextTemplate;
+  const slots = selectedTemplate?.slots;
+  const plannedSets = slots?.length && slots.every(({ prescription }) =>
+    prescription != null && Number.isSafeInteger(prescription.sets) && prescription.sets > 0
+  ) ? slots.reduce((total, { prescription }) => total + prescription!.sets, 0) : null;
   const lastDone = selectedTemplate
     ? today.lastDoneByTemplateId[selectedTemplate.template.id]
     : null;
@@ -171,7 +189,6 @@ export default async function TodayPage({
       <header className="one-next-arrive">
         <div className="one-next-arrive-meta"><h1 className="ui-page-title">Today</h1><time dateTime={today.currentLocalDate}>{new Intl.DateTimeFormat("en", { weekday: "short", day: "numeric", month: "short", timeZone: user.profile.timezone }).format(now)}</time></div>
       </header>
-      <TodayQuickLog />
 
       {query.program === "updated" && (
         <Alert>
@@ -234,7 +251,7 @@ export default async function TodayPage({
             className="ui-surface shadow-none"
             data-ui-surface={activeTimingNeedsReview ? "attention" : "selected"}
           >
-            <CardHeader className="gap-1.5">
+            <CardHeader className="gap-1 sm:gap-1.5">
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                 <p className={
                   activeTimingNeedsReview
@@ -257,7 +274,7 @@ export default async function TodayPage({
               <h2 className="ui-section-title">
                 {today.inProgressSessionName ?? "Workout in progress"}
               </h2>
-              <CardDescription className="leading-relaxed">
+              <CardDescription className="text-xs leading-snug sm:text-sm sm:leading-relaxed">
                 {today.inProgressSessionStartedAtISO && (
                   <span className="hidden sm:inline">
                     {`Started ${new Intl.DateTimeFormat("en-CA", {
@@ -293,6 +310,15 @@ export default async function TodayPage({
                   </p>
                 </div>
               )}
+              <Button
+                render={<Link href={`/session/${today.inProgressSessionId}`} />}
+                nativeButton={false}
+                size="lg"
+                className={primaryActionClass}
+                data-ui-primary-action="true"
+              >
+                <Play className="size-4" /> Resume workout
+              </Button>
               <ResumeWorkoutStatus
                 ownerId={user.id}
                 positionVersion={randomUUID()}
@@ -304,15 +330,6 @@ export default async function TodayPage({
                   return next ? resumeUpNext(next) : null;
                 })()}
               />
-              <Button
-                render={<Link href={`/session/${today.inProgressSessionId}`} />}
-                nativeButton={false}
-                size="lg"
-                className="one-next-start h-auto min-h-12 w-full whitespace-normal py-3 text-center text-base leading-tight"
-                data-ui-primary-action="true"
-              >
-                <Play className="size-4" /> Resume workout
-              </Button>
               {activeTimingNeedsReview && (
                 <Button
                   render={
@@ -328,10 +345,7 @@ export default async function TodayPage({
                   Review timing &amp; finish
                 </Button>
               )}
-              <TodayDecisionSignal
-                insight={todayInsight}
-                pendingCount={pendingRecs.length}
-              />
+              <ProgramDecisionStatus count={pendingRecs.length} />
               <ActiveWorkoutDiscard
                 ownerId={user.id}
                 sessionId={today.inProgressSessionId}
@@ -385,9 +399,9 @@ export default async function TodayPage({
               className="ui-surface shadow-none"
               data-ui-surface="selected"
             >
-              <CardHeader className="gap-1.5">
+              <CardHeader className="min-w-0 gap-3">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <p className="ui-metadata text-primary">
+                  <p className="ui-metadata [overflow-wrap:anywhere] text-primary">
                     {isAlternatePreview
                       ? "Workout preview"
                       : today.schedule?.nextEvent
@@ -396,7 +410,7 @@ export default async function TodayPage({
                   </p>
                   <span
                     data-testid="today-program-label"
-                    className="max-w-full break-words rounded-full bg-muted px-2.5 py-1 text-xs font-medium leading-tight text-muted-foreground"
+                    className="max-w-full text-xs font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]"
                   >
                     {today.programName}
                   </span>
@@ -407,16 +421,28 @@ export default async function TodayPage({
                     dayName={selectedTemplate.template.name}
                     work={muscleWork}
                   />
-                  <div className="min-w-0">
-                    <h2 className="ui-section-title break-words">
+                  <div className="min-w-0 flex-1">
+                    <h2 className="ui-section-title [overflow-wrap:anywhere]">
                       {selectedTemplate.template.name}
                     </h2>
-                    <CardDescription>
-                      {selectedTemplate.slots.length} exercise
-                      {selectedTemplate.slots.length === 1 ? "" : "s"}
+                    <CardDescription className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-sm tabular-nums">
+                      <span>{selectedTemplate.slots.length} exercise{selectedTemplate.slots.length === 1 ? "" : "s"}</span>
+                      {plannedSets != null && (
+                        <span>{plannedSets} working set{plannedSets === 1 ? "" : "s"}</span>
+                      )}
                     </CardDescription>
                   </div>
                 </div>
+                {!isAlternatePreview && today.schedule?.nextEvent && (
+                  <p className="text-sm text-muted-foreground">
+                    Scheduled for <ScheduleDate date={today.schedule.nextEvent.currentLocalDate} today={today.currentLocalDate} />
+                  </p>
+                )}
+                {lastDone && (
+                  <p className="text-sm text-muted-foreground">
+                    Last completed {formatRelativeLocalDate(lastDone, today.currentLocalDate)}
+                  </p>
+                )}
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
                 {isAlternatePreview && !scheduledAlternateBlocked && (
@@ -451,7 +477,7 @@ export default async function TodayPage({
                         ({ slot }) => slot.warmupSets,
                       ),
                     })}
-                    buttonClassName="one-next-start h-auto min-h-12 w-full whitespace-normal py-3 text-center text-base leading-tight"
+                    buttonClassName={primaryActionClass}
                     scheduledStart={
                       !isAlternatePreview && today.schedule?.nextEvent?.kind === "resistance"
                         ? {
@@ -486,6 +512,7 @@ export default async function TodayPage({
                     <summary className="min-h-11 cursor-pointer text-sm font-medium">Change this scheduled event</summary>
                     <div className="mt-3">
                       <ScheduledEventActions
+                        key={`${today.schedule.nextEvent.id}/${today.schedule.nextEvent.revision}`}
                         eventId={today.schedule.nextEvent.id}
                         revision={today.schedule.nextEvent.revision}
                         eventKind={today.schedule.nextEvent.kind}
@@ -499,27 +526,21 @@ export default async function TodayPage({
                 <details
                   open={isAlternatePreview}
                   data-testid="planned-exercise-preview"
-                  className="border-t pt-2"
+                  className="group/preview border-t pt-1"
                 >
                   <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-1 text-sm font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                     {isAlternatePreview
                       ? "Planned exercises"
                       : "Preview planned exercises"}{" "}
                     ({selectedTemplate.slots.length})
-                    <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                    <ChevronDown className="size-4 shrink-0 text-muted-foreground group-open/preview:rotate-180" />
                   </summary>
-                  {lastDone && (
-                    <p className="px-1 pb-1 text-xs text-muted-foreground">
-                      This day was last completed{" "}
-                      {formatRelativeLocalDate(lastDone, today.currentLocalDate)}.
-                    </p>
-                  )}
                   <ul className="mt-1 flex flex-col divide-y">
                     {selectedTemplate.slots.map(
                       ({ slot, exercise, prescription }) => (
                         <li
                           key={slot.id}
-                          className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 py-3 sm:flex"
+                          className="flex min-w-0 items-center gap-3 py-2.5"
                         >
                           <FroggyFormDemoProvider
                             demo={exercise.formDemo}
@@ -535,17 +556,21 @@ export default async function TodayPage({
                               />
                             </FroggyFormDemoTrigger>
                           </FroggyFormDemoProvider>
-                          <span className="min-w-0 flex-1 truncate font-medium">
-                            {exercise.name}
-                          </span>
-                          {prescription && (
-                            <span className="col-start-2 text-sm tabular-nums text-muted-foreground sm:ml-auto sm:shrink-0">
-                              {prescription.sets} × {prescription.timedPrescription ? `${prescription.timedPrescription.minSeconds}–${prescription.timedPrescription.maxSeconds} sec/side` : `${prescription.repRangeMin}–${prescription.repRangeMax}`}
-                              {prescription.targetLoad != null
-                                ? ` · ${prescription.targetLoad} ${prescription.targetLoadUnit}`
-                                : ""}
-                            </span>
-                          )}
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5 [overflow-wrap:anywhere] sm:flex-row sm:flex-wrap sm:items-baseline sm:justify-between sm:gap-x-4">
+                            <span className="font-medium">{exercise.name}</span>
+                            {prescription ? (
+                              <span className="text-sm tabular-nums text-muted-foreground">
+                                {prescription.sets} × {prescription.timedPrescription
+                                  ? `${prescription.timedPrescription.minSeconds}–${prescription.timedPrescription.maxSeconds} sec/side`
+                                  : `${prescription.repRangeMin}–${prescription.repRangeMax}`}
+                                {prescription.targetLoad != null
+                                  ? ` · ${prescription.targetLoad} ${prescription.targetLoadUnit ?? "unit missing"}`
+                                  : ""}
+                              </span>
+                            ) : (
+                              <span className="text-sm text-muted-foreground">Target unavailable</span>
+                            )}
+                          </div>
                         </li>
                       ),
                     )}
@@ -558,7 +583,7 @@ export default async function TodayPage({
               <details
                 data-testid="alternate-program-days"
                 data-ui-surface="inset"
-                className="ui-surface"
+                className="ui-surface group/days"
               >
                 <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 rounded-2xl px-4 py-3 font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                   <span>
@@ -568,10 +593,10 @@ export default async function TodayPage({
                     <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
                       {today.schedule
                         ? "Preview only while this schedule is active"
-                        : "Secondary option"}
+                        : `${alternateTemplates.length} other routine${alternateTemplates.length === 1 ? "" : "s"}`}
                     </span>
                   </span>
-                  <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                  <ChevronDown className="size-4 shrink-0 text-muted-foreground group-open/days:rotate-180" />
                 </summary>
                 <div className="grid gap-2 border-t p-3 sm:grid-cols-2">
                   {alternateTemplates.map((template) => (
@@ -595,10 +620,10 @@ export default async function TodayPage({
                         }
                         nativeButton={false}
                         variant="outline"
-                        className="h-auto min-h-12 min-w-0 flex-1 justify-between bg-card px-3 py-2 text-left"
+                        className="h-auto min-h-12 min-w-0 flex-1 justify-between whitespace-normal bg-card px-3 py-2 text-left"
                       >
                         <span className="min-w-0">
-                          <span className="block truncate">
+                          <span className="block [overflow-wrap:anywhere]">
                             {template.template.name}
                           </span>
                           <span className="block text-xs font-normal text-muted-foreground">
@@ -639,7 +664,9 @@ export default async function TodayPage({
               </div>
               <h2 className="ui-section-title">
                 {today.schedule?.complete
-                  ? "No scheduled event remains"
+                  ? "Ready for another cycle?"
+                  : !today.schedule?.nextEvent
+                    ? "Check your schedule"
                   : today.schedule?.nextEvent?.routineUnavailable
                     ? "Scheduled routine unavailable"
                     : today.schedule?.nextEvent?.kind === "cardio"
@@ -650,7 +677,7 @@ export default async function TodayPage({
               </h2>
               {today.schedule?.nextEvent && (
                 <CardDescription>
-                  {scheduledEventDescription(today.schedule.nextEvent)} · {formatRelativeLocalDate(today.schedule.nextEvent.currentLocalDate, today.currentLocalDate)}
+                  {scheduledEventDescription(today.schedule.nextEvent)} · <ScheduleDate date={today.schedule.nextEvent.currentLocalDate} today={today.currentLocalDate} />
                 </CardDescription>
               )}
             </CardHeader>
@@ -663,6 +690,7 @@ export default async function TodayPage({
                 </Alert>
               ) : today.schedule?.nextEvent ? (
                 <ScheduledEventActions
+                  key={`${today.schedule.nextEvent.id}/${today.schedule.nextEvent.revision}`}
                   eventId={today.schedule.nextEvent.id}
                   revision={today.schedule.nextEvent.revision}
                   eventKind={today.schedule.nextEvent.kind}
@@ -671,7 +699,19 @@ export default async function TodayPage({
                   allowComplete
                 />
               ) : (
-                <p className="text-sm leading-6 text-muted-foreground">Completed workouts and schedule outcomes remain in History. Create another schedule when you are ready.</p>
+                <>
+                  <p className="text-sm leading-6 text-muted-foreground">
+                    {today.schedule?.complete
+                      ? "Choose a start date and review the next cycle. Your past workouts stay in History."
+                      : "There’s no next day to show. Check your schedule before continuing."}
+                  </p>
+                  <Link
+                    href="/program/schedule"
+                    className={buttonVariants({ size: "touch", className: "w-full" })}
+                  >
+                    {today.schedule?.complete ? "Plan next cycle" : "View schedule"}
+                  </Link>
+                </>
               )}
               <TodayDecisionSignal
                 insight={todayInsight}
@@ -684,8 +724,9 @@ export default async function TodayPage({
 
       <section
         aria-label="Add supporting training"
-        className="flex justify-end pt-1"
+        className="grid gap-2 pt-1 sm:grid-cols-2"
       >
+        <TodayQuickLog />
         <TodayAddMenu />
       </section>
     </main>

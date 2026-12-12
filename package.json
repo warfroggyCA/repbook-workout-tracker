@@ -12,6 +12,7 @@
     "test": "node scripts/run-unit-tests.mjs",
     "test:coverage": "vitest run --coverage",
     "test:coverage:ci": "vitest run --coverage --exclude tests/unit/performance-budgets-db.test.ts",
+    "test:performance:bundles": "node scripts/check-route-bundles.mjs",
     "test:performance:isolated": "vitest run tests/unit/performance-budgets-db.test.ts --maxWorkers=1 --no-file-parallelism",
     "test:selection": "node scripts/check-test-selection.mjs",
     "ci:browser-groups:check": "node scripts/check-production-browser-groups.mjs",
@@ -84,6 +85,7 @@
     "verify:core-loop-neon": "node --conditions=react-server --import tsx scripts/verify-core-loop-neon.mjs",
     "test:e2e:workout-field-fixes": "playwright test --config=playwright.workout-field-fixes.config.ts",
     "test:e2e:workout-feedback": "playwright test --config=playwright.workout-feedback.config.ts --project=chromium && WORKOUT_FEEDBACK_PORT=3193 playwright test --config=playwright.workout-feedback.config.ts --project=webkit",
+    "test:e2e:workout-rehearsal": "playwright test --config=playwright.workout-rehearsal.config.ts --project=chromium && WORKOUT_REHEARSAL_PORT=3198 playwright test --config=playwright.workout-rehearsal.config.ts --project=webkit",
     "test:e2e:system-theme": "playwright test --config=playwright.system-theme.config.ts --project=desktop-chromium && SYSTEM_THEME_PORT=3197 playwright test --config=playwright.system-theme.config.ts --project=narrow-mobile-webkit"
   },
   "dependencies": {
@@ -110,7 +112,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.4",
+    "@electric-sql/pglite": "^0.5.17",
     "@playwright/test": "^1.61.1",
     "@repbook/next-eslint": "file:tools/next-eslint",
     "@tailwindcss/postcss": "^4",

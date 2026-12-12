@@ -720,20 +720,48 @@ test("full replacement creates a reviewable Program proposal without auto-publis
     ),
   ].join("\n");
   expect(longFormPlan.length).toBeGreaterThan(6_000);
+  const prompt = page.getByLabel("What should change?");
+  const oversized = "x".repeat(20_000) + "preserve this ending";
+  await prompt.fill(oversized);
+  await expect(prompt).toHaveValue(oversized);
+  await expect(page.getByText("Shorten your request", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Compare and propose changes" })).toBeDisabled();
   await page.getByLabel("Create full replacement").check();
-  await page.getByLabel("What should change?").fill(longFormPlan);
-  await page
-    .getByRole("button", { name: "Compare and propose changes", exact: true })
-    .click();
-  await expect(page.getByText("Proposal ready to review", { exact: true }))
-    .toBeVisible();
-  await expect(page.getByText(/0 added · 1 changed/)).toBeVisible();
+  const send = page.getByRole("button", { name: "Send to AI for a proposal", exact: true });
+  await expect(send).toBeDisabled();
+  await expect(prompt).toHaveValue(oversized);
+  await prompt.fill(longFormPlan);
+  await expect(page.getByText(/including pain thresholds and notes/)).toBeVisible();
+  await send.click();
+  const preview = page.getByRole("region", { name: "Proposed replacement" });
+  const selection = page.getByLabel(/Select change: Replace the entire Program/);
+  const apply = page.getByRole("button", { name: "Apply selected changes", exact: true });
+  await expect(preview).toContainText("replaces your entire draft");
+  await expect(preview.getByRole("heading", { name: /^Day 1 ·/ })).toBeVisible();
+  await expect(preview.getByRole("listitem").first()).toContainText("4 sets · 5 reps");
+  await expect(preview).not.toContainText("Unavailable exercise");
+  await expect(selection).not.toBeChecked();
+  await expect(apply).toBeDisabled();
 
-  await page.getByLabel(/Select change: Replace the entire Program/).check();
+  // A reviewed proposal cannot overwrite newer edits, even after autosave.
+  await selection.check();
+  const name = page.getByLabel("Program name", { exact: true });
+  const editedName = "Draft changed after AI reply";
+  await name.fill(editedName);
+  await expectSaved(page);
+  await apply.click();
+  await expect(page.getByText(/Your draft or selected day changed/)).toBeVisible();
+  await expect(preview).toHaveCount(0);
+  await expect(name).toHaveValue(editedName);
+  await expect(prompt).toHaveValue(longFormPlan);
+  const saved = await (await page.request.get("/api/program/draft")).json();
+  expect(saved.draft.document.name).toBe(editedName);
 
-  await page
-    .getByRole("button", { name: "Apply selected changes", exact: true })
-    .click();
+  await send.click();
+  await expect(preview).toBeVisible();
+  await expect(selection).not.toBeChecked();
+  await selection.check();
+  await apply.click();
   await expect(
     page.getByText("Proposal applied to the draft", { exact: true }),
   ).toBeVisible();
@@ -1219,4 +1247,51 @@ test("free-form warmup edits carry pasted text into a reviewed draft and preserv
   await page.screenshot({ path: testInfo.outputPath("text-edit-desktop.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("ignores a late review and retains the draft after an incomplete publication reply", async ({ page }) => {
+  await signIn(page);
+  await page.goto("/program/edit");
+  await expectSaved(page);
+  const name = page.getByLabel("Program name");
+  const reviewButton = page.getByRole("button", { name: "Review changes", exact: true });
+  await name.fill("First saved version");
+  await expectSaved(page);
+
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let reviewReady = false;
+  await page.route("**/api/program/draft/review", async (route) => {
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    reviewReady = true;
+    await pending;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await reviewButton.click();
+  try {
+    await expect.poll(() => reviewReady).toBe(true);
+    await name.fill("Later edit to keep");
+  } finally {
+    release();
+  }
+  await expect(reviewButton).toBeEnabled();
+  await expect(page.getByRole("tab", { name: "Edit", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(name).toHaveValue("Later edit to keep");
+  await reviewButton.click();
+  const publish = page.getByRole("button", { name: "Publish future Program", exact: true });
+  await expect(publish).toBeEnabled();
+  // A successful transport without a receipt cannot confirm publication.
+  await page.route("**/api/program/draft/publish", (route) => route.fulfill({
+    status: 200, json: { status: "published", version: {} },
+  }), { times: 1 });
+  await publish.click();
+  await expect(page.getByText(/Publication could not be confirmed/)).toBeVisible();
+  await expect(page.getByText("Future Program published", { exact: true })).toHaveCount(0);
+  await expect(publish).toBeEnabled();
+  await page.reload();
+  await expect(name).toHaveValue("Later edit to keep");
+  await page.getByRole("button", { name: "Discard draft", exact: true }).click();
+  await page.getByRole("button", { name: "Discard draft", exact: true }).last().click();
+  await expect(page).toHaveURL(/\/program$/);
 });

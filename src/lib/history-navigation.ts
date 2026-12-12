@@ -24,6 +24,7 @@ export type HistoryInsightLens = (typeof HISTORY_INSIGHT_LENSES)[number];
 export type HistoryExerciseEvidenceTier =
   (typeof HISTORY_EXERCISE_EVIDENCE_TIERS)[number];
 export type SearchParamValue = string | string[] | undefined;
+export type HistoryEvidencePage = `${"older" | "newer"}.${string}`;
 
 function dateKey(date: Date) {
   return date.toISOString().slice(0, 10);
@@ -56,7 +57,8 @@ export function historyCalendarWindow(
     view === "month"
       ? new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), 1, 12))
       : anchor;
-  const start = addUtcDays(first, -((first.getUTCDay() + 6) % 7));
+  // The History grid runs Sunday through Saturday, including adjacent months.
+  const start = addUtcDays(first, -first.getUTCDay());
   return {
     start: dateKey(start),
     end: dateKey(addUtcDays(start, view === "month" ? 41 : 6)),
@@ -111,6 +113,17 @@ export function parseHistoryExerciseId(value: SearchParamValue): string | null {
     : null;
 }
 
+/** A page is relative to one saved set. Its sort keys are resolved by the owner-scoped read. */
+export function parseHistoryEvidencePage(value: SearchParamValue): HistoryEvidencePage | null {
+  const candidate = firstSearchParam(value);
+  if (!candidate || candidate.length !== 42) return null;
+  const direction = candidate.slice(0, 5);
+  const id = parseHistoryExerciseId(candidate.slice(6));
+  return (direction === "older" || direction === "newer") && candidate[5] === "." && id
+    ? `${direction}.${id}`
+    : null;
+}
+
 export function parseHistoryCalendarDate(
   value: SearchParamValue,
 ): string | null {
@@ -134,6 +147,7 @@ export type HistoryContext = {
   calendarDate?: string | null;
   exerciseId?: string | null;
   evidenceTier?: HistoryExerciseEvidenceTier;
+  evidencePage?: HistoryEvidencePage | null;
 };
 
 function contextParams({
@@ -144,6 +158,7 @@ function contextParams({
   calendarDate,
   exerciseId,
   evidenceTier = "all",
+  evidencePage,
 }: HistoryContext) {
   const params = new URLSearchParams({ range });
   if (view !== "calendar") params.set("view", view);
@@ -154,22 +169,46 @@ function contextParams({
   if (view === "exercises" && evidenceTier !== "all") {
     params.set("evidenceTier", evidenceTier);
   }
+  if (view === "exercises" && evidencePage) params.set("evidencePage", evidencePage);
   return params;
+}
+
+const REVIEW_RECOMMENDATION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function reviewDecisionAnchor(id: string | null | undefined) {
+  return id && REVIEW_RECOMMENDATION_ID.test(id) ? "recommendation-" + id.toLowerCase() : null;
+}
+
+/** Accept only fragments owned by the exercise workspace, never a redirect. */
+export function historyRecordAnchor(value: SearchParamValue) {
+  const match = /^history-(set|trend|best|comparison)-([a-f0-9-]{36})$/i.exec(
+    firstSearchParam(value) ?? "",
+  );
+  return match && parseHistoryExerciseId(match[2]) ? match[0].toLowerCase() : null;
 }
 
 export function buildHistoryHref(
   context: HistoryContext,
-  options: { focusCalendar?: boolean } = {},
+  options: { focusCalendar?: boolean; returnRow?: SearchParamValue } = {},
 ) {
-  const hash = options.focusCalendar ? "#history-calendar" : "";
+  const row = context.view === "exercises" && historyRecordAnchor(options.returnRow);
+  const hash = options.focusCalendar ? "#history-calendar" : row ? `#${row}` : "";
   return `/history?${contextParams(context).toString()}${hash}`;
 }
 
 export function buildWorkoutHistoryHref(
   workoutId: string,
   context: HistoryContext,
+  returnRow?: string,
 ) {
-  return `/history/${encodeURIComponent(workoutId)}?${contextParams(context).toString()}`;
+  const params = contextParams(context);
+  const row = context.view === "exercises" && historyRecordAnchor(returnRow);
+  if (row) params.set("returnRow", row);
+  const hash = row && row.startsWith("history-set-")
+    ? `#performed-set-${row.slice("history-set-".length)}`
+    : "";
+  return `/history/${encodeURIComponent(workoutId)}?${params.toString()}${hash}`;
 }
 
 export function buildActivityHistoryHref(
@@ -213,7 +252,7 @@ export function historyReturnContext(value: unknown): HistoryContext {
     !value.startsWith("/history?")
   )
     return fallback;
-  const query = new URLSearchParams(value.slice("/history?".length));
+  const query = new URLSearchParams(value.slice("/history?".length).split("#", 1)[0]);
   const range = query.get("range") ?? "12w";
   return {
     range: ["4w", "12w", "6m", "1y", "all"].includes(range) ? range : "12w",
@@ -229,5 +268,6 @@ export function historyReturnContext(value: unknown): HistoryContext {
     evidenceTier: parseHistoryExerciseEvidenceTier(
       query.get("evidenceTier") ?? undefined,
     ),
+    evidencePage: parseHistoryEvidencePage(query.get("evidencePage") ?? undefined),
   };
 }

@@ -19,11 +19,11 @@ import {
 import {
   selectCableLoad,
   selectCombinedIndependentCableLoad,
-  type CableLoadConfig,
 } from "@/engine/cable-load-selection";
+import { cableConfigFromSnapshot } from "@/lib/cable-load-guidance";
 import type { PlateMathConfig } from "@/engine/plate-math";
 import { formatPlateLoadGuidance } from "@/lib/exercise-card";
-import type { SessionEquipmentGeometrySnapshot } from "@/lib/session-equipment-snapshot-contract";
+import { cableEquipmentGeometrySnapshotSchema, type SessionEquipmentGeometrySnapshot } from "@/lib/session-equipment-snapshot-contract";
 import { resolveProspectiveMachinePlates } from "@/lib/machine-plate-compatibility";
 import { convertWeight, type LoadUnit } from "@/lib/units";
 import type { LoadedEquipmentLoadProfile } from "@/services/equipment-load-profiles";
@@ -128,38 +128,15 @@ function guidanceForGeometry(
       ? "Use a recorded stack position. Pulley ratio is unknown, so effective load remains unknown."
       : "Use a recorded stack position; enter a target to calculate the exact pin setting.";
   }
-  const schedules = Array.from(
-    new Set(geometry.stackSteps.map((step) => step.stackIndex)),
-  ).map((stackOrdinal) => ({
-    stackOrdinal,
-    steps: geometry.stackSteps
-      .filter((step) => step.stackIndex === stackOrdinal)
-      .map((step) => ({
-        stepIndex: step.stepIndex,
-        displayedLoad: step.displayedLoad,
-        positionLabel: step.positionLabel,
-      })),
-  }));
-  const config: CableLoadConfig = {
-    geometryStatus: geometry.geometryCertainty,
-    stackCount: geometry.stackCount,
-    topology: geometry.topology,
-    unit: geometry.displayedUnit,
-    schedules,
-    ratio: geometry.ratioStatus === "known" &&
-      geometry.ratioNumerator != null && geometry.ratioDenominator != null
-      ? {
-          status: "known",
-          numerator: geometry.ratioNumerator,
-          denominator: geometry.ratioDenominator,
-        }
-      : { status: "unknown" },
-  };
+  const config = cableConfigFromSnapshot(geometry);
   if (
     geometry.topology === "independent_per_stack" &&
     loadEntryMeaning === "combined_stacks"
   ) {
     const combined = selectCombinedIndependentCableLoad(target, config);
+    if (combined.status === "unavailable" && combined.reason === "search_limit_exceeded") {
+      return "There are too many pin combinations to check. Enter the total shown on the stacks.";
+    }
     if (combined.status === "unavailable") {
       return "Cable stack positions are not fully recorded, so exact combined pin guidance is unavailable.";
     }
@@ -168,26 +145,26 @@ function guidanceForGeometry(
       setup: NonNullable<typeof combined.exact>,
     ) => {
       const pins = setup.selections.map(({ stackOrdinal, step }) =>
-        `stack ${stackOrdinal} ${step.displayedLoad} ${combined.unit}${step.positionLabel ? ` (${step.positionLabel})` : ""}`,
+        `${step.displayedLoad} ${combined.unit} on stack ${stackOrdinal}${step.positionLabel ? ` (${step.positionLabel})` : ""}`,
       ).join(" + ");
-      return `${label} ${setup.displayedTotal} ${combined.unit}: ${pins}`;
+      return `${label} ${setup.displayedTotal} ${combined.unit} combined · ${pins}`;
     };
     const setupText = combined.exact
-      ? describe("Combined exact", combined.exact)
+      ? describe("One option for", combined.exact)
       : [
           combined.nearestBelow
-            ? describe("combined nearest lower", combined.nearestBelow)
+            ? describe("Next lower total", combined.nearestBelow)
             : null,
           combined.nearestAbove
-            ? describe("combined nearest upper", combined.nearestAbove)
+            ? describe("Next higher total", combined.nearestAbove)
             : null,
         ].filter((value): value is string => value != null).join(" · ");
     if (geometry.ratioStatus === "unknown") {
-      return `${setupText}. Pulley ratio is unknown, so effective load remains unknown.`;
+      return `${setupText}. The pulley ratio is unknown, so we can’t estimate the resistance at the handles.`;
     }
     const selected = combined.exact ?? null;
     return selected?.nominalHandleResistanceTotal != null
-      ? `${setupText} · nominal combined handle resistance ${selected.nominalHandleResistanceTotal} ${combined.unit}; this is not measured force.`
+      ? `${setupText}. Estimated total resistance at the handles is ${selected.nominalHandleResistanceTotal} ${combined.unit} based on the pulley ratio.`
       : `${setupText}.`;
   }
 
@@ -411,6 +388,7 @@ export function buildSessionEquipmentPresentation(input: {
   profiles: LoadedEquipmentLoadProfile[];
   inventory: InventoryItem[];
   plates: EquipmentPresentationPlate[];
+  cableGeometryRevision?: (geometry: SessionEquipmentGeometrySnapshot) => string;
   /** Optional retained-evidence fence for every primary equipment candidate. */
   primaryEquipmentAllowed?: (equipmentItemId: string) => boolean;
 }): { setup: SessionEquipmentSetup | null; plateConfig: PlateMathConfig | null } {
@@ -479,6 +457,8 @@ export function buildSessionEquipmentPresentation(input: {
     eligible = [];
   }
 
+  const selected = exercise.currentSelection;
+  let matchingCable = false;
   const options = eligible.flatMap((primary) => {
     const geometry = geometryForProfile(primary.profile, plates);
     if (!geometry) return [];
@@ -495,6 +475,16 @@ export function buildSessionEquipmentPresentation(input: {
         loadEntryMeaningChoices: load.choices,
       }];
     }
+    const cableRevision = input.cableGeometryRevision?.(geometry);
+    if (selected?.equipmentItemId === primary.equipmentItemId &&
+        selected.geometrySnapshot.kind === "cable_machine") {
+      // Compare only the canonical fields of the selected machine. A settings
+      // edit can replace its entire pin schedule without changing the item ID.
+      matchingCable = input.cableGeometryRevision
+        ? cableRevision === input.cableGeometryRevision(selected.geometrySnapshot)
+        : JSON.stringify(cableEquipmentGeometrySnapshotSchema.parse(geometry)) ===
+          JSON.stringify(cableEquipmentGeometrySnapshotSchema.parse(selected.geometrySnapshot));
+    }
     const attachments = primary.profile.compatibleAttachmentItemIds
       .map((id) => profiles.find((entry) => entry.equipmentItemId === id))
       .filter((entry): entry is LoadedEquipmentLoadProfile =>
@@ -508,6 +498,7 @@ export function buildSessionEquipmentPresentation(input: {
     const load = loadMeaningForGeometry(geometry);
     return choices.map((attachment) => ({
       key: `${primary.equipmentItemId}:${attachment?.equipmentItemId ?? "none"}`,
+      ...(cableRevision && { cableRevision }),
       equipmentItemId: primary.equipmentItemId,
       equipmentLabel: primary.itemLabel,
       attachmentItemId: attachment?.equipmentItemId ?? null,
@@ -518,7 +509,13 @@ export function buildSessionEquipmentPresentation(input: {
     }));
   });
 
-  const current = exercise.currentSelection;
+  const selectedOptionAvailable = selected != null && options.some((option) =>
+    option.equipmentItemId === selected.equipmentItemId &&
+    option.attachmentItemId === selected.attachmentItemId
+  );
+  const cableSetupChanged = selected?.geometrySnapshot.kind === "cable_machine" &&
+    (!matchingCable || !selectedOptionAvailable);
+  const current = cableSetupChanged ? null : selected;
   const currentGuidance = current
     ? guidanceForGeometry(exercise, current.geometrySnapshot)
     : null;
@@ -537,10 +534,7 @@ export function buildSessionEquipmentPresentation(input: {
             ) ?? "",
         }
       : {};
-  const currentSelectionAvailable = current != null && options.some((option) =>
-    option.equipmentItemId === current.equipmentItemId &&
-    option.attachmentItemId === current.attachmentItemId
-  );
+  const currentSelectionAvailable = selectedOptionAvailable && !cableSetupChanged;
   const incompleteIds = new Set(
     exactResolution.configurationIncompleteEquipmentItemIds,
   );
@@ -590,10 +584,11 @@ export function buildSessionEquipmentPresentation(input: {
         ? "available"
         : "unavailable",
       configurationIssues,
-      selectionRequired: current == null && options.length > 1,
-      currentSnapshotId: current?.id ?? null,
-      currentEquipmentLabel: current?.equipmentLabel ?? null,
-      currentAttachmentLabel: current?.attachmentLabel ?? null,
+      selectionRequired: selected == null && options.length > 1,
+      currentSnapshotId: selected?.id ?? null,
+      currentEquipmentLabel: selected?.equipmentLabel ?? null,
+      currentAttachmentLabel: selected?.attachmentLabel ?? null,
+      ...(cableSetupChanged && { cableSetupChanged }),
       currentGuidance,
       currentGuidanceByLoadEntryMeaning,
       currentSelectionAvailable,
@@ -604,6 +599,10 @@ export function buildSessionEquipmentPresentation(input: {
           ? ["per_stack", "combined_stacks"]
           : [],
       machineLoadConfig: machineConfigForGeometry(current?.geometrySnapshot),
+      cableLoadConfig: currentSelectionAvailable && current?.geometrySnapshot.kind === "cable_machine" &&
+        current.geometrySnapshot.geometryCertainty === "known"
+        ? cableConfigFromSnapshot(current.geometrySnapshot)
+        : null,
       options,
     },
     plateConfig,

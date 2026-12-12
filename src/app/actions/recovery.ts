@@ -10,8 +10,8 @@ import {
 
 export async function runRecoveryChecks() {
   const user = await getCurrentUser();
-  const db = await getDb();
   try {
+    const db = await getDb();
     const [application, snapshots] = await Promise.all([
       runApplicationIntegrityCheck(db, user.id),
       runSnapshotIntegrityCheck(db, user.id),
@@ -26,13 +26,10 @@ export async function runRecoveryChecks() {
           ? "Application and snapshot integrity checks passed."
           : `${attentionCount} item${attentionCount === 1 ? " needs" : "s need"} review.`,
     };
-  } catch (error) {
+  } catch {
     return {
       ok: false as const,
-      reason:
-        error instanceof Error
-          ? error.message.slice(0, 500)
-          : "Recovery checks could not be completed.",
+      reason: "Recovery checks could not finish. Refresh Recovery and try again.",
     };
   }
 }

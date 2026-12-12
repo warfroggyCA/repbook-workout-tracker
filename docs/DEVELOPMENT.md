@@ -16,6 +16,26 @@ npm run dev
 With no `DATABASE_URL`, development uses PGlite. `db:push` is only for local,
 disposable data. Existing databases use `npm run db:migrate`.
 
+Keep timezone data current in Node, the embedded development database and
+PostgreSQL. Before a runtime change, compare `workoutLocalDate` and
+`timezone(zone, instant::timestamptz)::date` for the same instants on both
+sides of local midnight and offset changes. Include `America/Vancouver`
+at 07:30 UTC in December 2026. If the dates differ, align the runtime
+timezone data and repeat the check. Preserve recorded dates and the existing
+backup and restore validation.
+
+Use the Quick log, session lifecycle and session compiler characterization
+tests for calendar disagreement and retry. The active workout Phase 5 browser
+suite covers a second tab entering a set during an interrupted setup update.
+Verify the saved weight and reps again after reloading the workout.
+
+For a workout with three planned sets at 100 lb, log 150 lb on the last
+set. Add an extra set and return to Today before logging it. Check that
+Today and the workout show **Extra set 1** and that the copied weight
+does not appear as a target. Verify the editable weight separately for
+matching and changed equipment. The session lifecycle, Resume position,
+active set ledger and workout feedback suites cover these distinctions.
+
 ## Normal application checks
 
 ```bash
@@ -23,8 +43,45 @@ npm run test
 npm run typecheck
 npm run lint
 npm run build
+npm run test:performance:bundles
 npm run docs:check
 npm run audit:check
+```
+
+Run `npm run test:performance:isolated` on an idle machine. It includes a
+5,000 to 10,000 set comparison for each History view with a synthetic signed-in
+owner. The query counts in `docs/production-performance-budgets.json` cover the
+page reads after authentication. Imported exercise names may need an additional
+owner mapping read on Exercises or Insights. The original read-only baseline
+is separate from these synthetic limits.
+
+After `npm run build`, `npm run test:performance:bundles` checks six routes.
+It sums gzip bytes for shared runtime and initial JavaScript and CSS chunks,
+counting a shared file once per route. It excludes deferred imports, HTML,
+data, fonts, media and prefetches. If Next changes its manifest format, check
+the file paths against the built routes before updating the reader. Investigate
+a budget failure before raising a limit.
+
+For setup, decimal input, activity times and restore previews, run these
+focused checks against synthetic data after the local build.
+
+```bash
+npx vitest run tests/unit/setup-activation-action-db.test.ts tests/unit/set-entry-number.test.ts tests/unit/activities.test.ts tests/unit/device-storage-unavailable.test.ts tests/unit/snapshot-row-comparison.test.ts
+npm run test:e2e:superset-prep
+npm run test:e2e:v2-t01
+npx vitest run tests/unit/activities-db.test.ts tests/unit/record-versions-db.test.ts tests/unit/json-backup-db.test.ts tests/unit/snapshots-db.test.ts
+npm run test:e2e:history-calendar -- --grep "manual activity saves|manual activity time|exact local times"
+npx playwright test tests/e2e/workout-smoke.spec.ts --grep "first-time setup|keeps unreadable device copies"
+```
+
+For activity archives, sample history, note delivery and report labels, also run
+these checks. Use a fresh local PostgreSQL 18 test database for the concurrency
+suite as described below. Use only synthetic records.
+
+```bash
+npx vitest run tests/unit/bulk-archive-db.test.ts tests/unit/bulk-activity-archive-action-db.test.ts tests/unit/bulk-activity-archive-button.test.tsx tests/unit/archive-db.test.ts tests/unit/workout-test-data.test.ts tests/unit/workout-test-data-db.test.ts
+npx vitest run tests/unit/contextual-notes-db.test.ts tests/unit/contextual-note-outbox-sync.test.ts tests/unit/training-report-digest-db.test.ts tests/unit/progression-jobs-db.test.ts
+npm run test:e2e:history-calendar -- --grep "manual activity bulk archive|sample history loads"
 ```
 
 The unified device-command queue has focused concurrency and recovery gates:
@@ -51,16 +108,19 @@ also verifies the recorded set. Run it with
 The migration-free PII-01A Program-intake gate is:
 
 ```bash
-npx vitest run tests/unit/ai-import-contracts.test.ts tests/unit/routine-import-resilience.test.ts tests/unit/routine-import-stage.test.ts tests/unit/routine-import-confirm-db.test.ts tests/unit/routine-import-component.test.tsx tests/unit/program-text-import-feature.test.ts
+npx vitest run tests/unit/ai-import-contracts.test.ts tests/unit/routine-import-resilience.test.ts tests/unit/routine-import-stage.test.ts tests/unit/routine-import-confirm-db.test.ts tests/unit/routine-import-component.test.tsx tests/unit/routine-import-requests.test.ts tests/unit/program-text-import-feature.test.ts
 npx vitest run tests/unit/program-document.test.ts tests/unit/session-occurrences-data01.test.ts tests/unit/v2-t04-warmup-occurrences-db.test.ts tests/unit/session-compiler-db.test.ts tests/unit/setup-safety-db.test.ts
 npx vitest run tests/unit/snapshots-db.test.ts -t "round-trips a current lift-anchored warm-up through snapshot restore"
 npm run test:e2e:pii01
+E2E_AI_DISABLED=1 npm run test:e2e:pii01
 ```
 
 The focused browser gate owns one fresh disposable database per browser project
 so Chromium and mobile WebKit cannot inherit each other's Program rotation or
-workout state. It covers a
-multi-day paste through reviewed schema-3 publication, 390×844 layout,
+workout state. The default run checks that cancelling AI sends no parse request.
+The disabled run checks that the manual workflow remains available. Chromium
+also drops the reply to a committed publication and checks for recovery through
+a different, read-only action. The journey covers a multi-day paste through reviewed schema-3 publication, 390×844 layout,
 keyboard operation, ordered warm-up acknowledgement, a working set, History,
 JSON export, enlarged text, ambiguity, and discard. PGlite tests cover malformed
 and oversized input, unsupported equipment, exact retry, changed replay, stale
@@ -839,6 +899,20 @@ npm run test:e2e:v2-d02
 npm run test:e2e:v2-r01
 ```
 
+For Finish and Discard recovery, run the following after the local build.
+
+```bash
+npx vitest run tests/unit/workout-finish-recovery.test.ts tests/unit/session-runner-exit.test.ts tests/unit/active-workout-discard.test.ts tests/unit/reporting-session-outcomes-db.test.ts
+npm run test:e2e:post-v2-p1-timing
+npx playwright test -c playwright.active-workout-north-star.config.ts tests/e2e/active-workout-north-star-phase5.spec.ts --grep "keeps device copies|keeps a device set"
+```
+
+The timing suite exercises a retained Finish, a timing rejection after an
+interruption, an overlong note, a committed save with a lost reply, and a
+different copy in another tab. The Discard tests interrupt a request both
+before and after server processing. Use disposable synthetic fixtures only.
+An emulated browser cannot establish physical phone sleep or process recovery.
+
 The general workout smoke suite owns the Review decision hierarchy, the concise
 empty Review state at 390 by 844, and disclosure access at narrow enlarged text.
 `test:e2e:history-workspace` owns the three History destinations and
@@ -846,6 +920,28 @@ conclusion-before-evidence hierarchy. `test:e2e:history-calendar` owns the
 single supported action signal above the calendar and proves that History never
 renders more than one such signal. Focused unit coverage for that deterministic
 selection lives in `tests/unit/history-calendar-workspace.test.ts`.
+
+The saved text size check in `test:e2e:workout-rehearsal` starts pressing
+Resume with the app scripts held back. It releases the scripts before
+lifting the pointer and checks that the original workout opens even with a
+different size in device storage.
+
+`test:e2e:program-editor-cross-browser` uses a separate disposable database
+for Chromium, Firefox and WebKit. The schedule case records attendance and
+saves the following cycle. Reusing that state would change the next browser's
+starting schedule. Use `PROGRAM_EDITOR_CHROMIUM_PORT`, `PROGRAM_EDITOR_FIREFOX_PORT`
+and `PROGRAM_EDITOR_WEBKIT_PORT` to override ports 3190, 3191 and 3195.
+
+The main smoke suite runs on loopback port 3101. The standard Program
+editor suite uses 3100. If a port is busy, rerun the affected checks with
+a fresh disposable database once the port is free. Never reuse the other
+suite’s server.
+
+Run the calendar suite with `npm run test:e2e:history-calendar`. Restoring
+sample workouts queues progression jobs. The smoke suite needs exactly one
+ready job to verify concurrent processing. Each calendar browser uses its own
+disposable database. Set `HISTORY_CALENDAR_PORT` and
+`HISTORY_CALENDAR_WEBKIT_PORT` to override ports 3188 and 3189.
 
 Run the smallest affected browser suite first, then the complete protected
 workflow for a merge candidate. Protected CI runs the authoritative inventory
@@ -950,6 +1046,44 @@ The application must not be released before migration 0087 is installed through
 its own authorized gate. Do not downgrade after new timed records are written.
 
 
+### Archive deletion across an upgrade
+
+Run `npx vitest run tests/unit/permanent-delete` for old grants, simultaneous
+tabs, replaced selections with unchanged counts, owner-only status checks
+and verified recovery. The lifecycle browser suite checks unavailable deletion
+previews. With a disposable local database, interrupt the final reply after
+the server has completed a deletion. Verify that “Check deletion status”
+performs a read without resubmitting. Confirm one verified backup, one used
+approval and removal of only the selected records.
+The upgrade test starts with a populated database at 0087, checks that the app
+refuses an unguarded deletion, applies 0088, rejects the old grant and verifies
+recovery from the encrypted safety copy after a fresh authorization. Install
+0088 through the authorized migration process before releasing this version.
+Keep the database guard in place on rollback. A fallback build must retain
+the sign-in and review checks or keep permanent deletion unavailable.
+
+Exercise both Archive and restore with the following local checks.
+
+```sh
+npx vitest run tests/unit/permanent-delete-safety-restore-db.test.ts tests/unit/snapshot-workout-calendar-db.test.ts
+npx vitest run tests/unit/archive-list-dates-db.test.tsx
+```
+
+Filter Archive by the day shown on the card, in the profile time zone.
+Check both clock changes and a record just before local midnight. Change the
+record type and confirm both dates stay in place. Clear the dates and verify
+the fields and results agree. Invalid or repeated dates must show an error.
+
+Verify a finished workout with a later correction. Archive it, delete it
+with its own safety copy, then inspect both restore scopes. History must
+refuse to separate an archived item from its action. Full restore should
+make the action available in Archive again. Undo it there and verify the
+original set, Finish receipt and correction. Also restore a copy from
+before the workout, then reverse the restore with its new safety copy.
+The PostgreSQL integration suite rejects a companion receipt to prove
+both writes roll back. Test only on an empty, isolated database.
+Check the fallback reader before enabling restore or permanent deletion.
+
 ### AI brief and loaded-time recovery checks
 
 Run the focused report/copy, HTTP route, digest integration, and exercise-card
@@ -991,11 +1125,15 @@ The end-position regression checks that a paused seek cannot advance a tip or
 resume playback, and that the next complete replay advances guidance once.
 Another case retains a paused near-end frame through highlight-mode changes and
 expansion, then verifies that explicit resume progresses to the next tip.
+A separate test forces the expanded decoder back to zero and verifies the
+chosen frame, speed and cue, followed by a deliberate seek to zero.
 Playback completion uses the media `ended` event rather than native looping or
 an elapsed wall-clock timer.
 Frozen visible playback gets two bounded recovery attempts: pause/resume, then
 reload at the retained position. Persistent stalls expose Retry and the written
-tips. Recovery never advances guidance and pauses while hidden or user-paused.
+tips. Playback recovery never advances guidance and pauses while hidden or
+user-paused. A visible paused frame can make two corrective seeks without
+starting playback. A new scrub supersedes the earlier position.
 Fault-injection browser cases cover recovery, unchanged tips, bounded failure,
 explicit retry and preserving Pause for longer than the recovery interval.
 
@@ -1076,6 +1214,46 @@ optional record details. Copy edits preserve stored enums, IDs, calculations,
 saving behavior, and historical text. Browser selectors may follow new labels;
 assertions about state and record integrity must stay intact.
 
+### Check a version change locally
+
+When modelling a deployment, use the same synthetic `VERCEL_DEPLOYMENT_ID`
+for the build and its running server. A missing or different runtime value can
+cause a full page load during an ordinary refresh. Use distinct values between
+builds. Keep the same disposable database, browser origin, synthetic login
+and local encryption settings. Run one server at a time. Queue a set offline
+before the switch. After reconnection, confirm the update notice, no repeated
+attempts in the stale document, and one saved set with the original key, load,
+unit and reps after reloading. Check the database separately. This rehearsal
+does not establish installed-device acceptance.
+
+### Preview a shorter workout
+
+Run `npx vitest run tests/unit/workout-rehearsal tests/unit/active-set-drafts`
+and, after an optimized build, `npm run test:e2e:workout-rehearsal`.
+Each browser uses a fresh, local workout with reviewed priorities and enough
+plates for the sample loads. Today labels the plan separately from the
+editable weight that Resume can recall from the same set. The test
+compares canonical snapshot digests and browser storage, exercises offline
+drafts and verifies that a second tab changing rest invalidates the preview.
+The digest is available only to an authenticated user in the guarded disposable
+fixture. The workout demo uses a fixed synthetic email. The prefill also
+requires the exact local test database, the single example account and the
+workout fixture flag. Authentication and allowlist checks still run.
+
+The same browser suite checks the Coach weight comparison and all six linked
+History records. It also opens Recovery in a second tab and verifies offline
+note review, cancellation, explicit discard and reconnection with one saved note.
+A separate case holds the delivery lock while two Settings tabs choose conflicting
+sign-out options. Keeping the copies must cancel the waiting discard. Other
+cases interrupt the request or let it time out. Check that the private
+controls stay hidden and only explicit retry completes sign-out. Run this
+suite with its dedicated fixture in the workout-remediation group. The generic
+browser suite uses a different sign-in fixture.
+Run `npm run test:e2e:active-workout-add-exercise` for interrupted review and
+`npm run test:e2e:failed-set-recovery` for large text. Focused tests include
+`reviewed-load-comparisons-db`, `review-outcomes`, `workout-command-delivery`,
+`device-save-status`, `sign-out-device-work` and `active-workout-discard`.
+
 ### Workout scrolling, inline preparation, and shared pulley regression
 
 Run `npm run test:e2e:workout-feedback` after the production build. Its isolated
@@ -1085,6 +1263,23 @@ capability matching, total-added-plate stepping and per-side math, inline warm-u
 rest-before-preparation controls, correction-dialog return, manual-scroll ownership
 during viewport resize and timer ticks, and reload recovery. The suite is registered
 in the protected workout-remediation browser group.
+
+The same test finishes a workout and starts the next one. It checks each
+editable load against the corresponding saved set. It verifies the Plan,
+Last comparable and This set values with details closed, checks the original
+workout link and setup, switches views with a manual edit and verifies the
+saved value after reload. Run `npm run test:e2e:v2-u01` for keyboard order,
+comparison details and the fixed Log action at enlarged text. Run
+`npm run test:e2e:v2-t03` for skip, undo and isolation of unfinished fields.
+Chromium and WebKit use separate disposable databases because the final case
+leaves a workout in progress. Set `V2_T03_PORT` and `V2_T03_WEBKIT_PORT` to
+override their default ports of 3132 and 3194. Run
+`npm run test:e2e:active-workout-add-exercise` for blank reps and offline
+recovery. For the read path and draft protections, run
+
+```bash
+npx vitest run tests/unit/previous-comparable-sets-db.test.ts tests/unit/set-starting-load.test.ts tests/unit/active-set-drafts.test.ts tests/unit/exercise-card-component.test.tsx tests/unit/active-set-ledger-component.test.tsx tests/unit/active-workout-view-model.test.ts
+```
 
 Also retain the warm-up save/undo/offline checks in `test:e2e:v2-t04`, imported
 preparation ordering in `test:e2e:pii01`, and focus-dock checks. Run each focus-dock
@@ -1165,3 +1360,19 @@ Run the source/archive/trust/dependency guards with:
 ```bash
 npx vitest run tests/unit/packaging-source-policy.test.ts tests/unit/candidate-dependency-audit-policy.test.ts
 ```
+
+## Checking the migration journal
+
+Run `npm run db:verify` for a disposable replay and
+`npx vitest run tests/unit/neon-migrator-guard.test.ts` for missing, reordered,
+altered and duplicate migration evidence. The guarded upgrade script requires
+an existing journal matching the reviewed files in application order. The
+default schema must be `public`. The runner checks it alongside every
+timestamp and hash at entry and exit and under lock on both sides of each
+migration. It limits name lookup to `public, pg_temp` within the transaction
+so that a missing object cannot silently resolve in another application schema.
+The script cannot initialize a database. An interrupted response leaves the
+outcome uncertain. Reconcile the entire journal before any further attempt.
+Verify the affected objects separately. For 0088 confirm that both unqualified
+Archive functions resolve to their reviewed public definitions before and
+after the upgrade. A matching journal alone cannot establish this.

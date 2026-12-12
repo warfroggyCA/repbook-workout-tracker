@@ -1,7 +1,8 @@
 import { MainShell } from "@/components/nav/main-shell";
 import { FontSizeInitializer } from "@/components/settings/font-size-initializer";
 import { normalizeFontSize } from "@/lib/font-size";
-import { getCurrentUser } from "@/lib/user";
+import { DeviceSessionBoundary } from "@/components/device-session-boundary";
+import { getCurrentUser, readCurrentSession } from "@/lib/user";
 import { Toaster } from "@/components/ui/sonner";
 import { LiveCoachOutboxSync } from "@/components/session/live-coach-outbox-sync";
 import { after } from "next/server";
@@ -19,6 +20,7 @@ export default async function MainLayout({
   children: React.ReactNode;
 }) {
   const user = await getCurrentUser();
+  const signedInAt = (await readCurrentSession()).lastProviderSignInAt ?? 0;
   after(async () => {
     try {
       const db = await getDb();
@@ -29,24 +31,28 @@ export default async function MainLayout({
     }
   });
   return (
-    <>
+    <DeviceSessionBoundary key={signedInAt} signedInAt={signedInAt}>
       <FontSizeInitializer
         profileSize={normalizeFontSize(user.profile.fontSize)}
       />
       <MainShell
         userName={user.name ?? undefined}
         userEmail={user.email}
+        deviceSaves={
+          <>
+            <WorkoutSetOutboxSync ownerId={user.id} />
+            <OccurrenceMutationOutboxSync ownerId={user.id} />
+            <LiveCoachOutboxSync ownerId={user.id} />
+          </>
+        }
       >
         <DeploymentUpdateNotice />
         <ContextualNoteProvider ownerId={user.id}>
           <WorkoutCommandQueueSync ownerId={user.id} />
-          <WorkoutSetOutboxSync ownerId={user.id} />
           {children}
         </ContextualNoteProvider>
       </MainShell>
-      <OccurrenceMutationOutboxSync ownerId={user.id} />
-      <LiveCoachOutboxSync ownerId={user.id} />
       <Toaster position="top-center" richColors />
-    </>
+    </DeviceSessionBoundary>
   );
 }

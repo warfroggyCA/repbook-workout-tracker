@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { froggyClipCompleted } from "@/lib/froggy-playback";
+import { froggyClipCompleted, froggyPausedSeekTarget } from "@/lib/froggy-playback";
 import { hasFinePlateSteps, stepPlateEntryLoad } from "@/lib/load-entry-step";
 import { ensureRestAudioProgress } from "@/lib/rest-audio-health";
 import { cancelRestTonePatterns, playRestTonePattern, REST_COMPLETION_TONE_PATTERN } from "@/lib/rest-alert-preference";
@@ -35,6 +35,24 @@ describe("workout weight entry", () => {
 
 describe("Froggy media completion", () => {
   const playing = { duration: 6, currentTime: 5.999999999, ended: false, paused: false, seeking: false };
+  it("restores a paused decoder reset without mistaking a later scrub for drift", () => {
+    const reset = { ...playing, currentTime: 0, paused: true };
+    expect(froggyPausedSeekTarget(reset, 5.96)).toBe(5.96);
+    expect(froggyPausedSeekTarget(reset, 6)).toBe(5.999);
+    expect(froggyPausedSeekTarget({ ...reset, currentTime: 5.959 }, 5.96)).toBeNull();
+    expect(froggyPausedSeekTarget({ ...reset, currentTime: 5.96 }, 0)).toBe(0);
+    expect(froggyPausedSeekTarget(reset, 0)).toBeNull();
+  });
+  it("leaves active playback, pending seeks and unready metadata alone", () => {
+    const reset = { ...playing, currentTime: 0, paused: true };
+    for (const patch of [{ paused: false }, { seeking: true }, { duration: NaN },
+      { duration: 0 }, { duration: Infinity }, { currentTime: NaN }]) {
+      expect(froggyPausedSeekTarget({ ...reset, ...patch }, 5.96)).toBeNull();
+    }
+    for (const target of [NaN, Infinity, -1]) {
+      expect(froggyPausedSeekTarget(reset, target)).toBeNull();
+    }
+  });
   it("recognizes the observed WebKit endpoint without an ended event", () => {
     expect(froggyClipCompleted(playing)).toBe(true);
     expect(froggyClipCompleted({ ...playing, ended: true, paused: true, currentTime: 6 })).toBe(true);

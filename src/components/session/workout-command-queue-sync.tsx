@@ -16,10 +16,8 @@ import {
 } from "@/lib/workout-set-outbox";
 import { releaseQueuedEquipmentSelectionBackoff } from "@/lib/equipment-selection-outbox";
 import { releaseOccurrenceMutationBackoff } from "@/lib/occurrence-mutation-outbox";
-import {
-  getLiveCoachOutboxSnapshot,
-  retryLiveCoachMessage,
-} from "@/lib/live-coach-outbox";
+import { getLiveCoachOutboxSnapshot } from "@/lib/live-coach-outbox";
+import { recoverDeviceSave } from "@/lib/device-save-recovery";
 import { syncNextEntry } from "@/components/session/workout-set-outbox-sync";
 import { syncNextOccurrenceMutation } from "@/components/session/occurrence-mutation-outbox-sync";
 import { syncContextualNoteEntry } from "@/components/contextual-notes/contextual-note-outbox-sync";
@@ -141,7 +139,7 @@ export function WorkoutCommandQueueSync({ ownerId }: { ownerId: string }) {
           .entries.filter(
             (entry) => entry.ownerId === ownerId && entry.status === "queued",
           )
-          .map((entry) => retryLiveCoachMessage(entry.clientKey)),
+          .map((entry) => recoverDeviceSave({ kind: "coach", entry }, "retry")),
       ]);
       wake();
     }
@@ -152,7 +150,9 @@ export function WorkoutCommandQueueSync({ ownerId }: { ownerId: string }) {
         void online().catch(wake);
       },
     );
-    wake();
+    // Child effects can run before the protected layout registers the sign-in.
+    // Wait for this commit to finish. A discarded mount's drain checks stopped.
+    queueMicrotask(wake);
     return () => {
       stopped = true;
       clearTimeout(timer);

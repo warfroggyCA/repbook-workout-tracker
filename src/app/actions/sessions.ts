@@ -1,7 +1,7 @@
 "use server";
 
 import { and, desc, eq, isNull } from "drizzle-orm";
-import { revalidatePath } from "next/cache";
+import { refresh, revalidatePath } from "next/cache";
 import { redirect, RedirectType } from "next/navigation";
 import { after } from "next/server";
 import { z } from "zod";
@@ -36,6 +36,7 @@ import {
   type ExerciseAlternativeReason,
 } from "@/lib/exercise-alternatives";
 import { isValidIanaTimezone } from "@/lib/workout-calendar";
+import { WorkoutCalendarError } from "@/services/workout-calendar-guard";
 import {
   abandonWorkoutSession,
   addWorkoutExercise,
@@ -55,6 +56,7 @@ import { addWorkoutExerciseInputSchema } from "@/lib/add-workout-exercise";
 import { workoutReplacementUnavailableReason } from "@/lib/exercise-replacements";
 import { processProgressionJob } from "@/services/progression-jobs";
 import { sessionTimeBudgetSchema } from "@/lib/session-time-budget";
+import { WORKOUT_FINISH_NOTE_LIMIT } from "@/lib/workout-finish-command";
 import { actionFailure } from "@/lib/action-results";
 import {
   categorizeDiagnosticError,
@@ -214,6 +216,15 @@ export async function startSession(
       }
     );
   } catch (error) {
+    if (error instanceof WorkoutCalendarError) {
+      return {
+        status: "error" as const,
+        code: "not_created" as const,
+        message: error.message,
+        workoutCreated: false as const,
+        startRequestKey,
+      };
+    }
     if (error instanceof StaleWorkoutTemplateError) {
       logDiagnosticEvent("session.start_rejected", {
         rejection: "program_updated",
@@ -273,12 +284,9 @@ export async function startSession(
         startRequestKey,
       };
     }
+    let active;
     try {
-      const active = await findOwnedActiveWorkout(db, user.id);
-      if (active) {
-        revalidatePath("/today");
-        return redirect("/today?start=active", RedirectType.replace);
-      }
+      active = await findOwnedActiveWorkout(db, user.id);
     } catch (reconciliationError) {
       logDiagnosticEvent("session.start_reconciliation_failed", {
         reconciliation: "active_workout_status_unknown",
@@ -294,6 +302,11 @@ export async function startSession(
         workoutCreated: null,
         startRequestKey,
       };
+    }
+    // Next throws to redirect. Only a failed lookup means status is unknown.
+    if (active) {
+      revalidatePath("/today");
+      return redirect("/today?start=active", RedirectType.replace);
     }
     return {
       status: "error" as const,
@@ -325,6 +338,21 @@ export async function startSession(
   );
 }
 
+// Return the fresh ledger in this action response. A separate client RSC
+// refresh can turn a dropped connection into a full document navigation.
+export async function refreshActiveWorkout(sessionId: string) {
+  if (!z.string().uuid().safeParse(sessionId).success) return false;
+  try {
+    const ownerId = await getCurrentUserIdFast();
+    const active = await findOwnedActiveWorkout(await getDb(), ownerId);
+    if (active?.id !== sessionId) return false;
+    refresh();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // --- Set logging (the hot path) ---
 
 export type LogSetResult =
@@ -351,6 +379,7 @@ const equipmentSelectionSchema = z.discriminatedUnion("operation", [
     sessionExerciseId: z.string().uuid(),
     equipmentItemId: z.string().uuid(),
     attachmentItemId: z.string().uuid().nullable(),
+    expectedCableRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     expectedCurrentSnapshotId: z.string().uuid().nullable(),
     clientKey: z.string().uuid(),
     provenance: z.enum(["auto_unique", "user_selected"]),
@@ -372,7 +401,7 @@ export async function setSessionEquipmentSelection(
   if (!parsed.success) return { outcome: "invalid_setup" as const };
   const user = await getCurrentUser();
   const db = await getDb();
-  const result = await mutateSessionEquipmentSelection(db, user.id, parsed.data);
+  const result = await mutateSessionEquipmentSelection(db, user.id, parsed.data, "device");
   if (
     result.outcome === "applied" ||
     result.outcome === "no_change" ||
@@ -711,13 +740,10 @@ export async function skipExercise(input: z.infer<typeof skipSchema>) {
       continue;
     }
     if (!updated.ok) {
-      return actionFailure(
-        updated.reason.includes("saved workout changed") ||
-            updated.code === "equipment_source_conflict"
-          ? "skip_stale"
-          : "skip_rejected",
-        updated.reason,
-      );
+      const stale = updated.reason.includes("saved workout changed") ||
+        updated.code === "equipment_source_conflict";
+      if (stale) refresh();
+      return actionFailure(stale ? "skip_stale" : "skip_rejected", updated.reason);
     }
     if (updated.historyRevision == null) {
       return actionFailure(
@@ -728,6 +754,7 @@ export async function skipExercise(input: z.infer<typeof skipSchema>) {
     revalidatePath(`/session/${sessionExercise.sessionId}`);
     return { ...updated, historyRevision: updated.historyRevision };
   }
+  refresh();
   return actionFailure(
     "skip_stale",
     "The available equipment kept changing. Review the current setup before trying again.",
@@ -1279,7 +1306,7 @@ export async function saveExerciseNote(sessionExerciseId: string, note: string) 
 
 const completeSchema = z.object({
   sessionId: z.string().uuid(),
-  note: z.string().max(2000).optional(),
+  note: z.string().max(WORKOUT_FINISH_NOTE_LIMIT).optional(),
   fatigue: z.number().int().min(1).max(5).optional(),
   durationDecision: z
     .discriminatedUnion("basis", [

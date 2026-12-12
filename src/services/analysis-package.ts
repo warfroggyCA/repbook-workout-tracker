@@ -12,6 +12,7 @@ import {
   ANALYSIS_PACKAGE_RETENTION_DAYS,
   ANALYSIS_PACKAGE_SCHEMA_VERSION,
   ANALYSIS_PACKAGE_SEMANTIC_VERSION,
+  ANALYSIS_PACKAGE_SOURCE_REVISION_FIELDS,
   ANALYSIS_QUESTIONS,
   analysisPackageCoreSchema,
   analysisPackageSchema,
@@ -243,6 +244,7 @@ export function analysisSourceRowContentHash(
 export type AnalysisSourceBindingState = {
   entity: AnalysisPackageSourceBindingEntity;
   id: string;
+  revision: number | null;
   versionToken: string;
   contentHash: string;
 };
@@ -255,23 +257,31 @@ export async function loadAnalysisSourceBindingState(
   }>,
 ): Promise<AnalysisSourceBindingState[]> {
   if (bindings.length === 0) return [];
-  const selects = bindings.map((sourceBinding) => sql`
-    SELECT ${sourceBinding.entity}::text AS entity,
-           source.id::text AS id,
-           source.xmin::text AS version_token,
-           to_jsonb(source) AS source_row
-    FROM ${sql.raw(`"${sourceBinding.entity}"`)} source
-    WHERE source.id IN (
-      SELECT value::uuid
-      FROM jsonb_array_elements_text(${JSON.stringify(sourceBinding.ids)}::jsonb)
-    )
-  `);
+  const selects = bindings.map(({ entity, ids }) => {
+    // Drivers can return the JSON row as text. Project the revision separately
+    // so the original row bytes used for existing hashes stay untouched.
+    const field = ANALYSIS_PACKAGE_SOURCE_REVISION_FIELDS[entity];
+    const revision = field ? sql`source.${sql.identifier(field)}` : sql`NULL::integer`;
+    return sql`
+      SELECT ${entity}::text AS entity,
+             source.id::text AS id,
+             ${revision} AS revision,
+             source.xmin::text AS version_token,
+             to_jsonb(source) AS source_row
+      FROM ${sql.identifier(entity)} source
+      WHERE source.id IN (
+        SELECT value::uuid
+        FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb)
+      )
+    `;
+  });
   const loaded = resultRows(await db.execute(
     sql.join(selects, sql` UNION ALL `),
   )) as Array<Record<string, unknown>>;
   return loaded.map((row) => ({
     entity: row.entity as AnalysisPackageSourceBindingEntity,
     id: String(row.id),
+    revision: number(row, "revision"),
     versionToken: String(row.version_token),
     contentHash: analysisSourceRowContentHash(
       row.entity as AnalysisPackageSourceBindingEntity,

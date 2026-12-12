@@ -160,6 +160,7 @@ describe("automatic snapshot lifecycle", () => {
       where: eq(dataSnapshots.id, target.id),
     })).toMatchObject({
       deletionStatus: "delete_failed",
+      deletionFailureReason: "Snapshot removal could not be confirmed. Cleanup will retry.",
       deletionAttempts: 1,
     });
     expect(store.objects.has(target.objectPath)).toBe(true);

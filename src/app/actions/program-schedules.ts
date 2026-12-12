@@ -10,7 +10,7 @@ import {
   publishProgramSchedule,
 } from "@/services/program-schedules";
 
-const publishSchema = z
+const scheduleFields = z
   .object({
     programId: z.string().uuid(),
     sourceProgramVersionId: z.string().uuid(),
@@ -19,6 +19,16 @@ const publishSchema = z
     document: z.unknown(),
   })
   .strict();
+
+const publishSchema = z.union([
+  scheduleFields,
+  scheduleFields.extend({
+    mode: z.literal("append"),
+    expectedCurrentScheduleVersionId: z.string().uuid(),
+    expectedOwnerRevision: z.string().regex(/^\d{1,20}$/u),
+    reviewedTimezone: z.string().min(1).max(100),
+  }),
+]);
 
 export async function publishProgramScheduleAction(input: z.infer<typeof publishSchema>) {
   const parsed = publishSchema.safeParse(input);

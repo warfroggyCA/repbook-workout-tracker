@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useSyncExternalStore } from "react";
+import { Fragment, useSyncExternalStore } from "react";
 import { usePathname } from "next/navigation";
 import { BottomTabs } from "@/components/nav/bottom-tabs";
 import { cn } from "@/lib/utils";
@@ -32,10 +32,12 @@ function subscribeToSidebar(onStoreChange: () => void) {
 
 export function MainShell({
   children,
+  deviceSaves,
   userName,
   userEmail,
 }: {
   children: ReactNode;
+  deviceSaves: ReactNode;
   userName?: string;
   userEmail?: string;
 }) {
@@ -46,6 +48,17 @@ export function MainShell({
     getSidebarSnapshot,
     getServerSnapshot
   );
+
+  // Only the live logger measures a dock. On other pages, floating queue
+  // controls could cover the last action even at the end of the scroll.
+  // Today has its own Resume status. Keep its primary action steady while
+  // local copies load and clear. Keys keep the sync workers mounted.
+  const saves = (
+    <div key="saves" className={workoutMode ? "contents" : "device-save-actions"}>
+      {deviceSaves}
+    </div>
+  );
+  const page = <Fragment key="page">{children}</Fragment>;
 
   function toggleSidebar() {
     try {
@@ -76,7 +89,7 @@ export function MainShell({
         onCollapseToggle={toggleSidebar}
       />
       <div className="mx-auto min-h-dvh max-w-[1180px] pb-20 lg:pb-8">
-        {children}
+        {pathname === "/today" ? [page, saves] : [saves, page]}
       </div>
     </div>
   );

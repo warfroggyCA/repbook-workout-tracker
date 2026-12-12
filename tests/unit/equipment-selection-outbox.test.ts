@@ -258,7 +258,7 @@ describe("equipment selection browser outbox", () => {
     let sets = readWorkoutSetOutbox(storage).entries;
     expect(nextWorkoutCommand(ids.owner, sets, selections)?.entry.clientKey).toBe(ids.selectionA);
 
-    expect(bindWorkoutSetEntriesToEquipmentSelection(storage, ids.selectionA, ids.snapshotA).ok).toBe(true);
+    expect(bindWorkoutSetEntriesToEquipmentSelection(storage, selections[0], ids.snapshotA).ok).toBe(true);
     expect(acknowledgeEquipmentSelectionOutboxEntry(storage, ids.selectionA, ids.snapshotA).ok).toBe(true);
     selections = readEquipmentSelectionOutbox(storage).entries;
     sets = readWorkoutSetOutbox(storage).entries;
@@ -274,6 +274,39 @@ describe("equipment selection browser outbox", () => {
     });
     expect(nextWorkoutCommand(ids.owner, sets, selections)?.entry.clientKey).toBe(ids.setA);
   });
+
+  it.each(["ownerId", "sessionId", "sessionExerciseId"] as const)(
+    "does not rebind a waiting set or later choice with a different %s",
+    (field) => {
+      const storage = new MemoryStorage();
+      const selected = selection(ids.selectionA, ids.equipmentA, null);
+      const different = { [field]: crypto.randomUUID() };
+      expect(enqueueEquipmentSelectionOutboxEntry(storage, selected, 1000).ok).toBe(true);
+      expect(enqueueWorkoutSetOutboxEntry(storage, { ...pendingSet(), ...different }, true).ok).toBe(false);
+      // Older device data can retain a dangling reference to an unrelated choice.
+      expect(enqueueWorkoutSetOutboxEntry(storage, {
+        ...pendingSet({ occurrenceId: ids.occurrenceA, expectedOccurrenceRevision: 1 }),
+        ...different,
+      }).ok).toBe(true);
+      expect(enqueueEquipmentSelectionOutboxEntry(storage, {
+        ...selection(ids.selectionB, ids.equipmentB, ids.selectionA), ...different,
+      }, 1002).ok).toBe(true);
+      const [waiting] = readWorkoutSetOutbox(storage).entries;
+      const [, later] = readEquipmentSelectionOutbox(storage).entries;
+      expect(enqueueWorkoutSetOutboxEntry(storage, {
+        ...pendingSet(), clientKey: crypto.randomUUID(), setNo: 2,
+        createdAtISO: new Date(1003).toISOString(),
+      }, true).ok).toBe(true);
+      const revisions = [{ id: ids.occurrenceA, revision: 2 }];
+      expect(bindWorkoutSetEntriesToEquipmentSelection(storage, selected, ids.snapshotA, revisions).ok).toBe(true);
+      expect(acknowledgeEquipmentSelectionOutboxEntry(storage, ids.selectionA, ids.snapshotA, revisions).ok).toBe(true);
+      expect(readWorkoutSetOutbox(storage).entries).toEqual([
+        waiting,
+        expect.objectContaining({ equipmentSelectionClientKey: null, equipmentSnapshotId: ids.snapshotA }),
+      ]);
+      expect(readEquipmentSelectionOutbox(storage).entries).toEqual([later]);
+    },
+  );
 
   it("rebases a late exact-fenced set from its acknowledged equipment receipt", () => {
     const storage = new MemoryStorage();
@@ -525,6 +558,7 @@ describe("equipment selection browser outbox", () => {
       storage,
       quarantined.quarantineKey,
       quarantined.raw,
+      ids.owner,
     )).toMatchObject({ ok: false, reason: expect.stringContaining("saved set") });
 
     const independent = new MemoryStorage();
@@ -537,11 +571,13 @@ describe("equipment selection browser outbox", () => {
       independent,
       independentCopy.quarantineKey,
       { clientKey: "changed" },
+      ids.owner,
     )).toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
     expect(discardQuarantinedEquipmentSelectionOutboxEntry(
       independent,
       independentCopy.quarantineKey,
       independentCopy.raw,
+      ids.owner,
     ).ok).toBe(true);
     expect(readEquipmentSelectionOutbox(independent).quarantined).toEqual([]);
   });

@@ -17,6 +17,10 @@ import {
   SET_CORRECTION_WRITER_VERSION,
   type SetCorrectionCategory,
 } from "@/lib/set-correction";
+import {
+  activityReceipt, activityRevisionSql, executeActivityWrite, getEditableActivity,
+  type ActivityEdit, type ActivityWriteResult,
+} from "@/services/activity-writes";
 import type { NormalizedActivity } from "@/services/activities";
 import { historyRevisionLockSql } from "@/services/history-revision-lock";
 import { restoreWorkoutTimingVersion } from "@/services/workout-timing-corrections";
@@ -130,8 +134,41 @@ export async function updateActivityWithVersion(
   db: Db,
   userId: string,
   activityId: string,
-  values: NormalizedActivity
-): Promise<VersionedEditResult> {
+  values: NormalizedActivity,
+  edit: ActivityEdit,
+): Promise<ActivityWriteResult> {
+  const request = activityReceipt(edit.clientMutationId, values, {
+    id: activityId, expectedRevision: edit.expectedRevision,
+  });
+  // Derive intent from the server's projection, never from client dirty flags.
+  // The write checks the same exact revision again after any competing edit.
+  const reviewed = await getEditableActivity(db, userId, activityId);
+  const before = reviewed?.values;
+  const original = values.originalMetrics;
+  const distanceChanged = before?.distanceValue !== (original.distanceValue ?? null) ||
+    (original.distanceValue != null && before?.distanceUnit !== original.distanceUnit);
+  const elevationChanged = before?.elevationValue !== (original.elevationValue ?? null) ||
+    (original.elevationValue != null && before?.elevationUnit !== original.elevationUnit);
+  let metrics = sql`current.original_metrics`;
+  if (distanceChanged) {
+    const { distanceValue, distanceUnit } = original;
+    metrics = sql`((${metrics} - ARRAY['distanceValue','distanceUnit'])
+      || ${JSON.stringify({ distanceValue, distanceUnit })}::jsonb)`;
+  }
+  if (elevationChanged) {
+    const { elevationValue, elevationUnit } = original;
+    metrics = sql`((${metrics} - ARRAY['elevationValue','elevationUnit'])
+      || ${JSON.stringify({ elevationValue, elevationUnit })}::jsonb)`;
+  }
+  const paceChanged = distanceChanged || before?.durationSeconds !== values.durationSeconds;
+  const pace = paceChanged ? sql`${values.averagePaceSecondsPerKm}::double precision`
+    : sql`current.average_pace_seconds_per_km`;
+  const fingerprint = paceChanged || before?.activityType !== values.activityType ||
+    before?.startedAtISO !== values.startedAt.toISOString()
+    ? sql`${values.fingerprint}::text` : sql`current.fingerprint`;
+  const start = sql`CASE WHEN date_trunc('milliseconds', current.started_at)
+      = ${values.startedAt.toISOString()}::timestamptz THEN current.started_at
+      ELSE ${values.startedAt.toISOString()}::timestamptz END`;
   const versionId = randomUUID();
   const query = sql`
     WITH current_record AS MATERIALIZED (
@@ -141,24 +178,25 @@ export async function updateActivityWithVersion(
         AND ha.user_id = ${userId}::uuid
         AND ha.source = 'manual'
         AND ha.archived_at IS NULL
+        AND ${reviewed?.revision === edit.expectedRevision}::boolean
+        AND ${activityRevisionSql("ha")} = ${edit.expectedRevision}
       FOR UPDATE
     ), updated AS (
       UPDATE health_activities ha
       SET activity_type = ${values.activityType},
           title = ${values.title},
-          started_at = ${values.startedAt.toISOString()}::timestamptz,
+          started_at = ${start},
           timezone = ${values.timezone},
           duration_seconds = ${values.durationSeconds},
           distance_km = ${values.distanceKm},
-          average_pace_seconds_per_km = ${values.averagePaceSecondsPerKm},
+          average_pace_seconds_per_km = ${pace},
           intensity = ${values.intensity},
           elevation_gain_m = ${values.elevationGainM},
           average_heart_rate_bpm = ${values.averageHeartRateBpm},
           energy_kcal = ${values.energyKcal},
           notes = ${values.notes},
-          source_metadata = ${JSON.stringify(values.sourceMetadata)}::jsonb,
-          original_metrics = ${JSON.stringify(values.originalMetrics)}::jsonb,
-          fingerprint = ${values.fingerprint},
+          original_metrics = ${metrics},
+          fingerprint = ${fingerprint},
           updated_at = now()
       FROM current_record current
       WHERE ha.id = current.id
@@ -175,25 +213,23 @@ export async function updateActivityWithVersion(
           current.average_heart_rate_bpm,
           current.energy_kcal,
           current.notes,
-          current.source_metadata,
           current.original_metrics,
           current.fingerprint
         ) IS DISTINCT FROM ROW(
           ${values.activityType},
           ${values.title},
-          ${values.startedAt.toISOString()}::timestamptz,
+          ${start},
           ${values.timezone},
           ${values.durationSeconds},
           ${values.distanceKm},
-          ${values.averagePaceSecondsPerKm},
+          ${pace},
           ${values.intensity},
           ${values.elevationGainM},
           ${values.averageHeartRateBpm},
           ${values.energyKcal},
           ${values.notes},
-          ${JSON.stringify(values.sourceMetadata)}::jsonb,
-          ${JSON.stringify(values.originalMetrics)}::jsonb,
-          ${values.fingerprint}
+          ${metrics},
+          ${fingerprint}
         )
       RETURNING ha.*
     ), versioned AS (
@@ -222,7 +258,7 @@ export async function updateActivityWithVersion(
       RETURNING id, changed_fields
     ), audited AS (
       INSERT INTO audit_logs (
-        user_id, actor_type, action, entity_type, entity_id, summary, cause_ref
+        user_id, actor_type, action, entity_type, entity_id, summary, cause_ref, idempotency_key
       )
       SELECT
         ${userId}::uuid,
@@ -230,10 +266,16 @@ export async function updateActivityWithVersion(
         'activity.update',
         'health_activity',
         current.id::text,
-        'Updated activity and retained the previous values',
-        jsonb_build_object('versionId', versioned.id, 'changedFields', versioned.changed_fields)
+        CASE WHEN updated.id IS NULL THEN 'Confirmed activity without changes'
+             ELSE 'Updated activity and retained the previous values' END,
+        jsonb_build_object('versionId', versioned.id, 'changedFields', versioned.changed_fields,
+          'commandHash', ${request.commandHash}::text, 'revision',
+          CASE WHEN updated.id IS NULL THEN ${edit.expectedRevision}::text
+               ELSE ${activityRevisionSql("updated")} END),
+        ${request.key}
       FROM current_record current
-      JOIN versioned ON TRUE
+      LEFT JOIN updated ON updated.id = current.id
+      LEFT JOIN versioned ON TRUE
     )
     SELECT
       current.id,
@@ -243,7 +285,7 @@ export async function updateActivityWithVersion(
     LEFT JOIN updated ON updated.id = current.id
     LEFT JOIN versioned ON TRUE
   `;
-  return editResult(await db.execute(query), "Activity not found.");
+  return executeActivityWrite(db, userId, values.fingerprint, request, query);
 }
 
 export async function updateSetWithVersion(

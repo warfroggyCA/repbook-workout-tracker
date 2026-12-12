@@ -508,7 +508,7 @@ describe("LIVE-03 History reconstruction", () => {
     const html = renderToStaticMarkup(page);
 
     expect(html).toContain(
-      "1 exercise · 1 working set · 1 completed warm-up · Active time unavailable · wall clock 30 min · older time record",
+      "1 exercise · 1 working set · 1 skipped (reason unknown) · 1 unfinished (reason unknown) · 1 completed warm-up · Active time unavailable · wall clock 30 min · older time record",
     );
     expect(html).not.toContain("at target");
     expect(html).toContain(

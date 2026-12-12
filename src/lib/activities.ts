@@ -1,3 +1,5 @@
+import { resolveWallTime, type WallTimeResolution } from "@/lib/wall-time";
+
 export const ACTIVITY_TYPES = [
   { id: "walk", label: "Walk" },
   { id: "hike", label: "Hike" },
@@ -51,6 +53,13 @@ export type ActivityInput = ActivityInputBase & (
       durationMinutes: number;
     }
 );
+
+export type ActivityFields = Extract<ActivityInput, { durationSeconds: number }>;
+export type ActivityReview = {
+  revision: string;
+  values: ActivityFields;
+  measurementWarning?: boolean;
+};
 
 export function activityTypeLabel(value: string) {
   return ACTIVITY_TYPES.find((option) => option.id === value)?.label ?? value;
@@ -163,32 +172,28 @@ export function formatDateTimeLocalInZone(date: Date, timeZone: string) {
   return `${year}-${month}-${day}T${hour}:${minute}`;
 }
 
-export function dateTimeLocalInZoneToDate(value: string, timeZone: string) {
-  const match =
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value.trim());
-  if (!match) return null;
-  const [, year, month, day, hour, minute] = match;
-  const desiredWallTime = Date.UTC(
-    Number(year),
-    Number(month) - 1,
-    Number(day),
-    Number(hour),
-    Number(minute)
-  );
-  let instant = desiredWallTime;
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const observed = dateTimePartsInZone(new Date(instant), timeZone);
-    const observedWallTime = Date.UTC(
-      Number(observed.year),
-      Number(observed.month) - 1,
-      Number(observed.day),
-      Number(observed.hour),
-      Number(observed.minute)
-    );
-    instant += desiredWallTime - observedWallTime;
+export function resolveActivityStart(
+  value: string,
+  timeZone: string,
+  originalISO?: string,
+): WallTimeResolution | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return null;
+  try {
+    // Minute-only controls cannot express the original seconds or UTC offset.
+    if (originalISO) {
+      const instant = new Date(originalISO);
+      if (formatDateTimeLocalInZone(instant, timeZone) === value) {
+        return { outcome: "unique", instant };
+      }
+    }
+    const [localDate, localTime] = value.split("T");
+    return resolveWallTime({ localDate, localTime, timezone: timeZone });
+  } catch {
+    return null;
   }
+}
 
-  const result = new Date(instant);
-  return formatDateTimeLocalInZone(result, timeZone) === value ? result : null;
+export function dateTimeLocalInZoneToDate(value: string, timeZone: string) {
+  const result = resolveActivityStart(value, timeZone);
+  return result?.outcome === "unique" ? result.instant : null;
 }

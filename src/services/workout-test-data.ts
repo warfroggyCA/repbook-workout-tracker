@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { and, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import {
   completedSets,
@@ -10,9 +10,32 @@ import {
   sessionNotes,
   workoutSessions,
 } from "@/db/schema";
-import { workoutLocalDate } from "@/lib/workout-calendar";
+import { addLocalDays, localWeekStart, workoutLocalDate } from "@/lib/workout-calendar";
+import { resolveWallTime } from "@/lib/wall-time";
+import {
+  SAMPLE_WORKOUT_KEY_PREFIX,
+  SAMPLE_WORKOUT_SOURCE,
+  TEST_DATA_PREFIX,
+} from "@/lib/sample-workout";
+import { resultRows } from "@/db/result";
+import { withDbTransaction } from "@/db/transaction";
+import { acquireHistoryRevisionLock } from "@/services/history-revision-lock";
+import { audit } from "@/services/audit";
 
-export const TEST_DATA_PREFIX = "Sample data · ";
+export { TEST_DATA_PREFIX };
+
+// Shared by Settings, History, generation and archive. Import lineage or a
+// missing/mismatched key disqualifies a row even if its source looks right.
+export const activeSampleWorkoutsSql = (userId: string) => sql`
+  SELECT id, history_revision, xmin::text AS row_version
+  FROM workout_sessions
+  WHERE user_id = ${userId}::uuid
+    AND source = ${SAMPLE_WORKOUT_SOURCE}
+    AND source_workout_key = ${SAMPLE_WORKOUT_KEY_PREFIX} || id::text
+    AND import_batch_id IS NULL
+    AND status IN ('completed', 'abandoned')
+    AND archived_at IS NULL
+`;
 
 type Unit = "lb" | "kg";
 
@@ -89,19 +112,6 @@ type TestDataBundle = {
   notes: Array<typeof sessionNotes.$inferInsert>;
 };
 
-function addDays(date: Date, days: number) {
-  const result = new Date(date);
-  result.setDate(result.getDate() + days);
-  return result;
-}
-
-function startOfWeek(date: Date) {
-  const result = new Date(date);
-  result.setHours(0, 0, 0, 0);
-  result.setDate(result.getDate() - ((result.getDay() + 6) % 7));
-  return result;
-}
-
 function loadForUnit(loadLb: number, unit: Unit) {
   const value = unit === "kg" ? loadLb * 0.453592 : loadLb;
   return Math.round(value / 2.5) * 2.5;
@@ -138,30 +148,35 @@ export function buildWorkoutTestData({
     pain: [],
     notes: [],
   };
-  const firstWeek = addDays(startOfWeek(now), -11 * 7);
+  const firstWeek = addLocalDays(localWeekStart(workoutLocalDate(now, timezone)), -11 * 7);
   let sessionIndex = 0;
 
   for (let weekIndex = 0; weekIndex < 12; weekIndex += 1) {
     for (const [templateIndex, dayOffset] of [0, 2, 5].entries()) {
       const template = templates[templateIndex];
-      const startedAt = addDays(firstWeek, weekIndex * 7 + dayOffset);
-      startedAt.setHours(17 + templateIndex, 15, 0, 0);
-      if (startedAt.getTime() > now.getTime()) continue;
+      const localDate = addLocalDays(firstWeek, weekIndex * 7 + dayOffset);
+      const start = resolveWallTime({ localDate, localTime: `${17 + templateIndex}:15`, timezone });
+      if (start.outcome !== "unique") continue;
+      const startedAt = start.instant;
 
       const sessionId = crypto.randomUUID();
       const abandoned = sessionIndex === 16;
       const durationMin = abandoned ? 19 : 38 + ((sessionIndex * 7) % 16);
       const finishedAt = new Date(startedAt.getTime() + durationMin * 60_000);
+      if (finishedAt.getTime() > now.getTime()) continue;
       bundle.sessions.push({
         id: sessionId,
         userId,
+        source: SAMPLE_WORKOUT_SOURCE,
+        sourceWorkoutKey: SAMPLE_WORKOUT_KEY_PREFIX + sessionId,
+        importBatchId: null,
         templateName: template.name,
         status: abandoned ? "abandoned" : "completed",
         timeBudgetMin: 45,
         startedAt,
         finishedAt,
         timezone,
-        localDate: workoutLocalDate(startedAt, timezone),
+        localDate,
       });
 
       template.slots.forEach((slot, slotIndex) => {
@@ -296,17 +311,10 @@ export function buildWorkoutTestData({
 }
 
 export async function getWorkoutTestDataCount(db: Db, userId: string) {
-  const rows = await db
-    .select({ id: workoutSessions.id })
-    .from(workoutSessions)
-    .where(
-      and(
-        eq(workoutSessions.userId, userId),
-        like(workoutSessions.templateName, `${TEST_DATA_PREFIX}%`),
-        isNull(workoutSessions.archivedAt)
-      )
-    );
-  return rows.length;
+  const [row] = resultRows(await db.execute(sql`
+    SELECT count(*)::int AS workouts FROM (${activeSampleWorkoutsSql(userId)}) active
+  `));
+  return Number(row.workouts);
 }
 
 export async function insertWorkoutTestData(
@@ -316,72 +324,89 @@ export async function insertWorkoutTestData(
   timezone: string,
   now = new Date()
 ) {
-  const exerciseRows = await db.query.exercises.findMany({
-    where: inArray(exercises.name, TEST_DATA_EXERCISE_NAMES),
-    columns: {
-      id: true,
-      name: true,
-      loadType: true,
-      loadSemantics: true,
-      metricType: true,
-    },
-  });
-  const data = buildWorkoutTestData({
-    userId,
-    unit,
-    timezone,
-    exerciseRows,
-    now,
-  });
+  return withDbTransaction(db, async (tx) => {
+    // Acquire in its own statement. Under READ COMMITTED a waiting loader
+    // must see the previous holder's commit before deciding to generate.
+    await acquireHistoryRevisionLock(tx, userId);
+    if ((await getWorkoutTestDataCount(tx, userId)) > 0) return 0;
 
-  await db.insert(workoutSessions).values(data.sessions);
-  await db.insert(sessionExercises).values(data.sessionExercises);
-  await db.insert(completedSets).values(data.sets);
-  const exerciseById = new Map(
-    data.sessionExercises.map((exercise) => [exercise.id, exercise]),
-  );
-  const nextSequenceBySession = new Map<string, number>();
-  const occurrences = [...data.sets]
-    .sort((left, right) => {
-      const leftExercise = exerciseById.get(left.sessionExerciseId)!;
-      const rightExercise = exerciseById.get(right.sessionExerciseId)!;
-      if (leftExercise.sessionId !== rightExercise.sessionId) {
-        return leftExercise.sessionId.localeCompare(rightExercise.sessionId);
-      }
-      return (
-        (leftExercise.orderIdx ?? 0) - (rightExercise.orderIdx ?? 0) ||
-        left.setNo - right.setNo
-      );
-    })
-    .map((set) => {
-      const exercise = exerciseById.get(set.sessionExerciseId)!;
-      const sequenceIdx = nextSequenceBySession.get(exercise.sessionId) ?? 0;
-      nextSequenceBySession.set(exercise.sessionId, sequenceIdx + 1);
-      return {
-        sessionId: exercise.sessionId,
-        sessionExerciseId: exercise.id,
-        kind: "working_set",
-        origin: "legacy",
-        sequenceIdx,
-        kindOrdinal: set.setNo - 1,
-        plannedExerciseId:
-          exercise.substitutedForExerciseId ?? exercise.exerciseId,
-        plannedRepsMin: exercise.targetRepsMin,
-        plannedRepsMax: exercise.targetRepsMax,
-        plannedLoad: exercise.targetLoad,
-        plannedLoadUnit: exercise.targetLoadUnit,
-        plannedRestSec: exercise.restSec,
-        plannedNote: exercise.notes,
-        outcome: "completed",
-        revision: 1,
-        resolvedAt: set.loggedAt,
-        completedSetId: set.id,
-      } as const;
+    const exerciseRows = await tx.query.exercises.findMany({
+      where: and(
+        isNull(exercises.userId),
+        inArray(exercises.name, TEST_DATA_EXERCISE_NAMES),
+      ),
+      columns: {
+        id: true,
+        name: true,
+        loadType: true,
+        loadSemantics: true,
+        metricType: true,
+      },
     });
-  if (occurrences.length) await db.insert(sessionOccurrences).values(occurrences);
-  await db.insert(fatigueLogs).values(data.fatigue);
-  await db.insert(painLogs).values(data.pain);
-  await db.insert(sessionNotes).values(data.notes);
+    const data = buildWorkoutTestData({
+      userId,
+      unit,
+      timezone,
+      exerciseRows,
+      now,
+    });
 
-  return data.sessions.length;
+    await tx.insert(workoutSessions).values(data.sessions);
+    await tx.insert(sessionExercises).values(data.sessionExercises);
+    await tx.insert(completedSets).values(data.sets);
+    const exerciseById = new Map(
+      data.sessionExercises.map((exercise) => [exercise.id, exercise]),
+    );
+    const nextSequenceBySession = new Map<string, number>();
+    const occurrences = [...data.sets]
+      .sort((left, right) => {
+        const leftExercise = exerciseById.get(left.sessionExerciseId)!;
+        const rightExercise = exerciseById.get(right.sessionExerciseId)!;
+        if (leftExercise.sessionId !== rightExercise.sessionId) {
+          return leftExercise.sessionId.localeCompare(rightExercise.sessionId);
+        }
+        return (
+          (leftExercise.orderIdx ?? 0) - (rightExercise.orderIdx ?? 0) ||
+          left.setNo - right.setNo
+        );
+      })
+      .map((set) => {
+        const exercise = exerciseById.get(set.sessionExerciseId)!;
+        const sequenceIdx = nextSequenceBySession.get(exercise.sessionId) ?? 0;
+        nextSequenceBySession.set(exercise.sessionId, sequenceIdx + 1);
+        return {
+          sessionId: exercise.sessionId,
+          sessionExerciseId: exercise.id,
+          kind: "working_set",
+          origin: "legacy",
+          sequenceIdx,
+          kindOrdinal: set.setNo - 1,
+          plannedExerciseId:
+            exercise.substitutedForExerciseId ?? exercise.exerciseId,
+          plannedRepsMin: exercise.targetRepsMin,
+          plannedRepsMax: exercise.targetRepsMax,
+          plannedLoad: exercise.targetLoad,
+          plannedLoadUnit: exercise.targetLoadUnit,
+          plannedRestSec: exercise.restSec,
+          plannedNote: exercise.notes,
+          outcome: "completed",
+          revision: 1,
+          resolvedAt: set.loggedAt,
+          completedSetId: set.id,
+        } as const;
+      });
+    if (occurrences.length) await tx.insert(sessionOccurrences).values(occurrences);
+    await tx.insert(fatigueLogs).values(data.fatigue);
+    await tx.insert(painLogs).values(data.pain);
+    await tx.insert(sessionNotes).values(data.notes);
+
+    await audit(tx, {
+      userId,
+      actorType: "user",
+      action: "history.test_data.load",
+      entityType: "workout_history",
+      summary: `Loaded ${data.sessions.length} clearly labelled sample workout sessions`,
+    });
+    return data.sessions.length;
+  });
 }

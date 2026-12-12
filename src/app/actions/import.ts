@@ -8,6 +8,8 @@ import {
   aiParsingEvents,
   constraints,
   importEvents,
+  programs,
+  programVersions,
   equipmentItems,
   plateInventory,
 } from "@/db/schema";
@@ -96,13 +98,15 @@ export type RoutineParseResponse =
       /** Active Program version observed when parsing began; null means none. */
       baseProgramVersionId: string | null;
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; discarded?: true };
 
 const routineTextSchema = z.string().trim().min(1).max(20_000);
 const routineParseRequestSchema = z
   .object({
     text: routineTextSchema,
     clientImportId: z.string().uuid(),
+    // Absent on older clients. A provider must never be an implicit fallback.
+    allowAI: z.boolean().optional(),
   })
   .strict();
 
@@ -171,6 +175,7 @@ async function failRoutineParse(
   logRoutineParseFailure(input.text, input.startedAt, category);
   return {
     ok: false,
+    ...(discarded ? { discarded: true as const } : {}),
     reason: discarded
       ? routineImportFailureMessage(category)
       : "Your current Program was not changed. Repbook could not immediately discard the failed paste; automatic privacy retention will remove it. Retry later.",
@@ -178,11 +183,9 @@ async function failRoutineParse(
 }
 
 /**
- * Plan §5 pipeline, first two states: ImportEvent(raw) → parsed. Contract 3
- * (routine_parse) runs first with rawNames verbatim; contract 4
- * (exercise_map) then chooses ONLY among deterministic candidates from
- * the owner-visible exercise library. Nothing touches program tables here — that requires
- * confirmImport.
+ * Always try the structured format first. Only an explicit opt-in permits
+ * remote interpretation or remote matching against owner-visible candidates.
+ * Only confirmImport can publish the reviewed result.
  */
 export async function parseRoutineText(
   input: RoutineParseRequest,
@@ -205,10 +208,13 @@ export async function parseRoutineText(
       reason:
         typeof text === "string" && text.trim().length === 0
           ? "Paste a routine before parsing."
-          : "Routine text must be 20,000 characters or fewer.",
+          : typeof text === "string" && text.trim().length > 20_000
+            ? "Routine text must be 20,000 characters or fewer."
+            : "Check the pasted text and choose how to read it again.",
     };
   }
-  const { text, clientImportId } = validated.data;
+  const { text, clientImportId, allowAI } = validated.data;
+  const user = await getCurrentUser();
   const deterministicAttempt = parseCanonicalRoutineTextWithDiagnostics(text);
   if (deterministicAttempt.invalidExerciseNotes) {
     return {
@@ -218,10 +224,15 @@ export async function parseRoutineText(
     };
   }
   const deterministicEnvelope = deterministicAttempt.envelope;
-  const user = await getCurrentUser();
-  const db = await getDb();
 
-  if (!deterministicEnvelope && !isAIAvailable()) {
+  if (!deterministicEnvelope && !allowAI) {
+    return {
+      ok: false,
+      reason:
+        "Use the example format with a day heading and one exercise per line. Include sets, reps and rest. Nothing was sent to AI.",
+    };
+  }
+  if (allowAI && !isAIAvailable()) {
     return {
       ok: false,
       reason:
@@ -229,6 +240,7 @@ export async function parseRoutineText(
     };
   }
 
+  const db = await getDb();
   const parseStartedAt = Date.now();
   const payloadSha256 = sensitiveTextSha256(text);
   const activeAtParse = await getActiveProgramVersion(db, user.id);
@@ -289,6 +301,7 @@ export async function parseRoutineText(
           ok: false,
           reason:
             "This paste attempt was discarded. Retry it as a new review.",
+          discarded: true,
         };
       }
       const claim = existing.parsedPayload as {
@@ -490,7 +503,7 @@ export async function parseRoutineText(
   // AI tier of contract 4 — batch, candidates only. A failure here degrades
   // gracefully: rows stay "none" and the user picks manually in review.
   let mapEventId: string | null = null;
-  if (mapRequest.length > 0) {
+  if (allowAI && mapRequest.length > 0) {
     try {
       const mapInput = JSON.stringify(mapRequest);
       const result = await runControlledStructuredGeneration(db, user.id, {
@@ -781,16 +794,29 @@ async function readExactConfirmedImport(
   userId: string,
   parsed: ConfirmImportParsed,
 ): Promise<{ ok: true; programVersionId: string } | null> {
-  const completed = await db.query.importEvents.findFirst({
-    where: and(
+  // The result pointer has no foreign key. Verify both directions of the
+  // import lineage and the owner, even after a different version is active.
+  const [completed] = await db
+    .select({
+      confirmedPayload: importEvents.confirmedPayload,
+      resultProgramVersionId: programVersions.id,
+    })
+    .from(importEvents)
+    .innerJoin(programVersions, and(
+      eq(programVersions.id, importEvents.resultProgramVersionId),
+      eq(programVersions.sourceImportEventId, importEvents.id),
+    ))
+    .innerJoin(programs, eq(programs.id, programVersions.programId))
+    .where(and(
       eq(importEvents.id, parsed.importEventId),
       eq(importEvents.userId, userId),
-    ),
-  });
+      eq(importEvents.source, "paste"),
+      eq(importEvents.status, "confirmed"),
+      eq(programs.userId, userId),
+    ));
   const normalizedReceipt = confirmSchema.safeParse(completed?.confirmedPayload);
   if (
-    completed?.status !== "confirmed" ||
-    !completed.resultProgramVersionId ||
+    !completed ||
     !normalizedReceipt.success ||
     canonicalJson(normalizedReceipt.data) !== canonicalJson(parsed)
   ) {
@@ -803,6 +829,21 @@ async function readExactConfirmedImport(
 }
 
 /**
+ * A lost acknowledgment can be checked even when new imports are disabled.
+ * Missing, different and unavailable receipts all mean "unconfirmed" here.
+ * Never rerun activation, take a snapshot, or reveal any other review.
+ */
+export async function checkImportPublication(
+  input: ConfirmImportInput,
+): Promise<{ ok: true; programVersionId: string } | { ok: false }> {
+  const user = await getCurrentUser();
+  const validation = confirmSchema.safeParse(input);
+  if (!validation.success) return { ok: false };
+  const receipt = await readExactConfirmedImport(await getDb(), user.id, validation.data);
+  return receipt ?? { ok: false };
+}
+
+/**
  * The confirmation gate (plan §5/§13): the ONLY writer of imported program
  * data. Server re-validates everything the review table promised — every
  * exercise exists and is equipment-legal — then creates
@@ -811,7 +852,10 @@ async function readExactConfirmedImport(
  */
 export async function confirmImport(
   input: ConfirmImportInput,
-): Promise<{ ok: true; programVersionId: string } | { ok: false; reason: string }> {
+): Promise<
+  | { ok: true; programVersionId: string }
+  | { ok: false; reason: string; uncertain?: true }
+> {
   const validation = confirmSchema.safeParse(input);
   if (!validation.success) {
     return {
@@ -844,7 +888,8 @@ export async function confirmImport(
   const event = await db.query.importEvents.findFirst({
     where: and(
       eq(importEvents.id, parsed.importEventId),
-      eq(importEvents.userId, user.id)
+      eq(importEvents.userId, user.id),
+      eq(importEvents.source, "paste"),
     ),
   });
   if (!event) return { ok: false, reason: "Import not found." };
@@ -855,9 +900,9 @@ export async function confirmImport(
       normalizedReceipt.success &&
       canonicalJson(normalizedReceipt.data) === canonicalJson(parsed)
     ) {
-      return {
-        ok: true,
-        programVersionId: event.resultProgramVersionId,
+      return (await readExactConfirmedImport(db, user.id, parsed)) ?? {
+        ok: false,
+        reason: "Repbook could not verify this earlier publication. Open Program to check it.",
       };
     }
     return {
@@ -1081,7 +1126,9 @@ export async function confirmImport(
   if (!controlled.ok) {
     const duplicateResult = await readExactConfirmedImport(db, user.id, parsed);
     if (duplicateResult) return duplicateResult;
-    return { ok: false, reason: controlled.reason };
+    // The original delivery may still be committing. Keep the same review
+    // locked rather than treating a busy lease as a failed publication.
+    return { ok: false, reason: controlled.reason, uncertain: true };
   }
   return controlled.value;
 }
@@ -1100,6 +1147,7 @@ export async function discardImport(
       where: and(
         eq(importEvents.id, id),
         eq(importEvents.userId, user.id),
+        eq(importEvents.source, "paste"),
       ),
     });
     if (!event) return { ok: false };
@@ -1117,6 +1165,7 @@ export async function discardImport(
         FROM import_events
         WHERE id = ${id}::uuid
           AND user_id = ${user.id}::uuid
+          AND source = 'paste'
           AND status = 'parsed'
         FOR UPDATE
       ), redacted_ai_events AS (

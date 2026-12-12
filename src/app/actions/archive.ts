@@ -20,7 +20,7 @@ export async function restoreArchiveOperation(operationId: string) {
   if (!safety.ok) {
     return {
       ok: false as const,
-      reason: `Nothing was restored because the safety snapshot could not be verified: ${safety.reason}`,
+      reason: `Nothing was restored because the safety snapshot could not be verified. ${safety.reason}`,
     };
   }
   const result = await restoreOperation(db, user.id, id);
@@ -29,6 +29,9 @@ export async function restoreArchiveOperation(operationId: string) {
     revalidatePath("/history");
     revalidatePath("/today");
     revalidatePath("/coach");
+    revalidatePath("/settings");
+    revalidatePath("/session/[id]", "page");
+    revalidatePath("/history/[id]", "page");
     revalidatePath("/program");
     revalidatePath("/export");
     revalidatePath("/recovery");

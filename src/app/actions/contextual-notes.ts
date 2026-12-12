@@ -58,6 +58,7 @@ function revalidateAllContextualNoteDestinations(note?: ContextualNoteRecord) {
 
 export async function createContextualNoteAction(
   rawInput: ContextualNoteCreateInput,
+  expectedOwnerId: string,
 ): Promise<CreateContextualNoteActionResult> {
   const parsed = contextualNoteCreateInputSchema.safeParse(rawInput);
   if (!parsed.success) {
@@ -70,6 +71,15 @@ export async function createContextualNoteAction(
 
   try {
     const user = await getCurrentUser();
+    // An older tab may still hold a queued general note after a sign-in
+    // change. General notes have no parent record to enforce ownership.
+    if (user.id !== expectedOwnerId) {
+      return {
+        ok: false,
+        reason: "The account changed. Sign back in to the original account to retry this note.",
+        retryable: false,
+      };
+    }
     const db = await getDb();
     const result = await createContextualNote(db, user.id, parsed.data);
     if (result.outcome === "not_found") {

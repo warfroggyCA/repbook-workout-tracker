@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildWorkoutSummaryViewModel,
+  describePlannedWork,
   type WorkoutSummaryInput,
 } from "@/lib/workout-summary";
 
@@ -41,6 +42,30 @@ function input(
 }
 
 describe("WorkoutSummaryViewModel", () => {
+  it("keeps unassessed targets, unfinished work and unclear pain separate", () => {
+    const base = {
+      kind: "working_set", origin: "planned", outcome: "skipped",
+      resolutionSemanticsVersion: 1, resolutionReasonCode: "fatigue", completedSetId: null,
+    };
+    const plannedWork = describePlannedWork([
+      base, base,
+      { ...base, outcome: "abandoned", resolutionReasonCode: "interruption" },
+      { ...base, outcome: "legacy_unrecorded", resolutionSemanticsVersion: null },
+      { ...base, outcome: "completed", completedSetId: "timed" },
+      { ...base, origin: "ad_hoc" },
+      { ...base, kind: "day_warmup" },
+    ], new Set(["timed"]), 5);
+    const summary = buildWorkoutSummaryViewModel(input({
+      plannedWork,
+      targetOutcomes: { below: 0, at: 0, above: 0, unknown: 5, supported: 0 },
+      painEvidenceUnknown: true, hasUnclearPainEntry: true,
+    }));
+    expect(summary.happened.detail).toContain("2 skipped (Fatigue) · 1 unfinished (Interruption) · 1 outcome unknown");
+    expect(summary.changed.detail).toContain("1 planned set could not be assessed");
+    expect(summary.notable.value).toBe("Pain status unknown");
+    expect(summary.notable.detail).toContain("could not be interpreted");
+  });
+
   it("answers the four post-workout questions from supported completed evidence", () => {
     const summary = buildWorkoutSummaryViewModel(
       input({

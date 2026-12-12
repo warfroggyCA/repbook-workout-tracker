@@ -131,6 +131,14 @@ test("keeps warm-up actions singular, reversible, durable, and usable with minim
   expect(focusClearance.overflow).toBeLessThanOrEqual(1);
   if (originalViewport) await page.setViewportSize(originalViewport);
 
+  // A correct initial focus can still be followed by a lost fragment when
+  // the workout refreshes. Check the actual return destination as well.
+  await page.waitForLoadState("networkidle");
+  await expect(page).toHaveURL(new RegExp(`#${firstWarmupId}$`));
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(firstWarmupCheckbox).toBeFocused();
+  await expect(page).toHaveURL(new RegExp(`#${firstWarmupId}$`));
+
   const dayOverview = BA_WORKOUT_FIXTURE.program.days[0].warmupNotes;
   await expect(page.getByText(dayOverview, { exact: true })).toHaveCount(1);
   await expect(page.getByText(dayOverview, { exact: true })).not.toBeVisible();

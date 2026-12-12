@@ -102,10 +102,6 @@ function yearMonthCells(year: number, month: number) {
   });
 }
 
-function shortRecordName(name: string) {
-  return name.replace(/^Sample data · /, "Sample · ");
-}
-
 function fullDateLabel(day: Date) {
   return day.toLocaleDateString(undefined, {
     weekday: "long",
@@ -119,18 +115,74 @@ function recordDateKey(record: CalendarRecord) {
   return record.calendarDateKey;
 }
 
-function recordTimeLabel(record: CalendarRecord) {
-  if (
-    record.recordType === "workout" &&
-    record.performedTimePrecision === "date_only"
-  ) {
-    return "Time unknown";
-  }
-  return new Date(record.startedAtISO).toLocaleTimeString(undefined, {
+// Pairs that look the same at minute precision can still be distinct starts.
+// Never use a date-only workout's technical timestamp to distinguish it.
+function recordClock(record: CalendarRecord) {
+  if ((record.recordType === "workout" && record.performedTimePrecision !== "instant") ||
+      !record.timezone || !/T.*(?:Z|[+-]\d\d:\d\d)$/i.test(record.startedAtISO)) return null;
+  const instant = new Date(record.startedAtISO);
+  if (!Number.isFinite(instant.getTime())) return null;
+
+  const format = (seconds = false, offset = false) => instant.toLocaleTimeString(undefined, {
+    timeZone: record.timezone,
     hour: "numeric",
     minute: "2-digit",
-    timeZone: record.timezone,
+    second: seconds && instant.getUTCSeconds() ? "2-digit" : undefined,
+    timeZoneName: offset ? "longOffset" : undefined,
   });
+  try {
+    return { minute: format(), format };
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+}
+
+function dayRecordChoices(records: CalendarRecord[], unit: string) {
+  const rows = records.map((record, index) => {
+    const clock = recordClock(record);
+    const type = record.recordType === "workout" ? "Workout" : activityTypeLabel(record.activityType);
+    const name = record.name.trim().replace(/\s+/g, " ").normalize();
+    const workout = record.recordType === "workout";
+    const abandoned = workout && record.status === "abandoned";
+    const enteredLater = workout && record.source === "history_manual";
+    const pain = workout && record.painEvents > 0;
+    const sets = workout ? record.sets : null;
+    const metric = workout
+      ? (record.hasLoadedVolume ? `${number.format(record.volume)} ${unit} lifted` : null)
+      : (record.distanceKm == null ? null : formatActivityDistance(record.distanceKm));
+    // Hidden values and digits rounded away on screen cannot disambiguate a link.
+    const summary = JSON.stringify([name, type, abandoned, enteredLater, pain, record.durationMin, sets, metric]);
+    return {
+      record, type, abandoned, enteredLater, pain, metric, clock, summary, index,
+      time: clock?.minute ?? "Time unknown", position: "",
+    };
+  });
+
+  function ties() {
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const key = `${row.summary} ${row.time}`;
+      const group = groups.get(key);
+      if (group) group.push(row);
+      else groups.set(key, [row]);
+    }
+    return [...groups.values()].filter(group => group.length > 1);
+  }
+
+  for (const group of ties()) {
+    // Show the offset for a repeated local hour, even within one timezone.
+    const offset = new Set(group.map(row => row.clock?.format(false, true))).size > 1;
+    const seconds = new Set(group.map(row => row.clock?.format(true))).size > 1;
+    for (const row of group) {
+      if (row.clock) row.time = row.clock.format(seconds, offset);
+    }
+  }
+  // These positions refer to choices in the list, never to performance order.
+  for (const group of ties()) {
+    for (const row of group) row.position = `Record ${row.index + 1} of ${rows.length}`;
+  }
+  return rows;
 }
 
 function CalendarDayAction({
@@ -270,7 +322,8 @@ export function HistoryDayRecordList({
 }) {
   return (
     <div className="min-w-0 divide-y overflow-hidden rounded-xl border px-3">
-      {records.map((record) => {
+      {dayRecordChoices(records, unit).map((choice) => {
+        const { record, type, time, position, abandoned, enteredLater, pain, metric } = choice;
         const context = {
           range,
           calendarView: view,
@@ -288,56 +341,32 @@ export function HistoryDayRecordList({
           >
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="truncate font-medium group-hover:text-primary">
+                <p className="min-w-0 font-medium [overflow-wrap:anywhere] group-hover:text-primary">
                   {record.name}
                 </p>
-                <Badge variant="outline">
-                  {record.recordType === "workout"
-                    ? "Workout"
-                    : activityTypeLabel(record.activityType)}
-                </Badge>
-                {record.recordType === "workout" &&
-                  record.status === "abandoned" && (
-                    <Badge variant="outline">abandoned</Badge>
-                  )}
-                {record.recordType === "workout" &&
-                  record.source === "history_manual" && (
-                    <Badge variant="outline">Entered later</Badge>
-                  )}
-                {record.recordType === "workout" && record.painEvents > 0 && (
-                  <Badge variant="destructive">pain</Badge>
-                )}
+                <Badge variant="outline">{type}</Badge>
+                {abandoned && <Badge variant="outline">abandoned</Badge>}
+                {enteredLater && <Badge variant="outline">Entered later</Badge>}
+                {pain && <Badge variant="destructive">pain</Badge>}
               </div>
               <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                <span>
-                  {recordTimeLabel(record)}
-                </span>
+                <span>{time}</span>
+                {position && <span className="font-medium text-foreground">{position}</span>}
                 {record.durationMin != null && (
                   <span className="flex items-center gap-1">
                     <Clock3 className="size-3" /> {record.durationMin} min
                   </span>
                 )}
                 {record.recordType === "workout" ? (
-                  <>
-                    <span className="flex items-center gap-1">
-                      <Dumbbell className="size-3" /> {record.sets} sets
-                    </span>
-                    <span className="tabular-nums">
-                      {number.format(record.volume)} {unit}
-                    </span>
-                  </>
+                  <span className="flex items-center gap-1">
+                    <Dumbbell className="size-3" /> {record.sets} sets
+                  </span>
                 ) : (
-                  <>
-                    <span className="flex items-center gap-1">
-                      <Footprints className="size-3" /> Activity
-                    </span>
-                    {record.distanceKm != null && (
-                      <span className="tabular-nums">
-                        {formatActivityDistance(record.distanceKm)}
-                      </span>
-                    )}
-                  </>
+                  <span className="flex items-center gap-1">
+                    <Footprints className="size-3" /> Activity
+                  </span>
                 )}
+                {metric && <span className="tabular-nums">{metric}</span>}
               </p>
             </div>
             <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
@@ -543,7 +572,7 @@ export function HistoryCalendar({
             Today
           </Button>
           <div
-            className="flex rounded-lg bg-muted p-0.5"
+            className="flex flex-wrap rounded-lg bg-muted p-0.5"
             role="group"
             aria-label="Calendar view"
           >
@@ -551,6 +580,7 @@ export function HistoryCalendar({
               <Button
                 key={option}
                 size="sm"
+                className="min-w-[44px] px-2"
                 variant={view === option ? "default" : "ghost"}
                 aria-pressed={view === option}
                 onClick={() => changeView(option)}
@@ -565,19 +595,21 @@ export function HistoryCalendar({
           </div>
         </div>
       </CardHeader>
-      <CardContent onKeyDown={handleCalendarKeyDown}>
+      <CardContent className="@container" onKeyDown={handleCalendarKeyDown}>
         <div className="mb-3 flex items-center justify-between gap-2">
           <Button
             size="icon-sm"
+            className="min-w-[44px]"
             variant="outline"
             aria-label={`Previous ${view}`}
             onClick={() => move(-1)}
           >
             <ChevronLeft className="size-4" />
           </Button>
-          <h3 className="text-center text-sm font-semibold">{anchorLabel}</h3>
+          <h3 className="text-center text-sm font-semibold [overflow-wrap:anywhere]">{anchorLabel}</h3>
           <Button
             size="icon-sm"
+            className="min-w-[44px]"
             variant="outline"
             aria-label={`Next ${view}`}
             onClick={() => move(1)}
@@ -630,7 +662,7 @@ export function HistoryCalendar({
                               onNavigate={prepareDirectNavigation}
                               onFocus={setFocusedKey}
                               className={cn(
-                                "relative flex aspect-square min-w-0 items-center justify-center rounded-md text-[0.58rem] tabular-nums transition-shadow",
+                                "relative flex min-h-11 min-w-0 items-center justify-center rounded-md text-[0.58rem] tabular-nums transition-shadow",
                                 (dayRecords.length > 0 || key <= ownerToday) &&
                                   "outline-none hover:bg-muted focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-ring",
                                 dayRecords.length === 0 &&
@@ -689,7 +721,7 @@ export function HistoryCalendar({
             <div className="grid grid-cols-7 border-b text-center text-[0.625rem] font-medium uppercase tracking-wide text-muted-foreground sm:text-xs">
               {weekdays.map((day) => (
                 <div key={day} className="py-1.5">
-                  {day}
+                  {day.slice(0, 2)}<span className="sr-only @min-[13rem]:not-sr-only">{day.slice(2)}</span>
                 </div>
               ))}
             </div>
@@ -729,7 +761,7 @@ export function HistoryCalendar({
                     onNavigate={prepareDirectNavigation}
                     onFocus={setFocusedKey}
                     className={cn(
-                      "relative min-h-16 border-r border-b p-1.5 text-left transition-shadow last:border-r-0 sm:min-h-24 sm:p-2",
+                      "relative flex min-h-16 min-w-0 flex-col border-r border-b py-1 text-left transition-shadow last:border-r-0 @min-[27rem]:min-h-24 @min-[27rem]:p-1.5",
                       (dayRecords.length > 0 || key <= ownerToday) &&
                         "outline-none hover:bg-muted/55 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-ring",
                       dayRecords.length === 0 &&
@@ -743,10 +775,10 @@ export function HistoryCalendar({
                       key === todayKey && !selected && "bg-accent/40"
                     )}
                   >
-                    <div className="flex items-start justify-between gap-1">
+                    <div className="flex flex-col items-center gap-0.5 @min-[27rem]:flex-row @min-[27rem]:flex-wrap @min-[27rem]:justify-between">
                       <span
                         className={cn(
-                          "flex size-5 items-center justify-center rounded-full text-[0.6875rem] tabular-nums sm:size-6 sm:text-xs",
+                          "flex size-5 shrink-0 items-center justify-center rounded-full text-[0.6875rem] tabular-nums @min-[27rem]:size-6 @min-[27rem]:text-xs",
                           key === todayKey &&
                             "bg-primary font-semibold text-primary-foreground"
                         )}
@@ -754,14 +786,14 @@ export function HistoryCalendar({
                         {day.getDate()}
                       </span>
                       {dayRecords.length > 0 && (
-                        <span className="rounded-full bg-primary/12 px-1.5 py-0.5 text-[0.5625rem] font-semibold text-primary sm:text-[0.625rem]">
+                        <span className="max-w-full rounded-full bg-primary/12 px-1 py-0.5 text-[0.5625rem] font-semibold text-primary [overflow-wrap:anywhere] @min-[27rem]:text-[0.625rem]">
                           {dayRecords.length}
                         </span>
                       )}
                     </div>
                     {dayRecords.length > 0 && (
                       <>
-                        <div className="mt-1 flex gap-1 sm:hidden">
+                        <div className="mt-1 flex flex-wrap justify-center gap-0.5 @min-[27rem]:hidden">
                           {dayRecords.map((record) => (
                             <span
                               key={record.id}
@@ -776,7 +808,7 @@ export function HistoryCalendar({
                             />
                           ))}
                         </div>
-                        <div className="mt-1 hidden space-y-1 sm:block">
+                        <div className="mt-1 hidden min-w-0 space-y-1 [overflow-wrap:anywhere] @min-[27rem]:block">
                           {dayRecords
                             .slice(0, view === "week" ? 3 : 2)
                             .map((record) => (
@@ -791,7 +823,7 @@ export function HistoryCalendar({
                                     "bg-amber-500/10 text-amber-700 dark:text-amber-400"
                                 )}
                               >
-                                {shortRecordName(record.name)}
+                                {record.name}
                               </p>
                             ))}
                           <p className="text-[0.5625rem] tabular-nums text-muted-foreground">
@@ -820,7 +852,7 @@ export function HistoryCalendar({
         >
           <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-x-hidden overflow-y-auto sm:max-w-lg">
             <DialogHeader>
-              <DialogTitle>
+              <DialogTitle className="pr-8 leading-snug">
                 {chooserRecords.length > 0 ? "Choose a record" : "Add to this day"}
               </DialogTitle>
               <DialogDescription>

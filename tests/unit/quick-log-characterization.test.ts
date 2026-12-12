@@ -1,7 +1,9 @@
 // Intent suite: proves reviewed quick logs apply atomically, replay by durable
 // identity, retain parse provenance, and respect visibility and ordering.
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as calendar from "@/lib/workout-calendar";
+import { buildJsonBackup } from "@/services/export";
 import { eq } from "drizzle-orm";
 import {
   aiParsingEvents,
@@ -124,6 +126,67 @@ describe("quick-log all-or-nothing application", () => {
       audits: audits.length,
     };
   }
+
+  it("keeps a winter Vancouver quick log compatible with the full backup", async () => {
+    const { db } = database;
+    const timezone = "America/Vancouver";
+    await db.update(userProfiles).set({ timezone }).where(eq(userProfiles.userId, userId));
+    const input = await createParsingEvent();
+    const instant = new Date("2026-12-12T07:12:12.123Z");
+    const expected = calendar.workoutLocalDate(instant, timezone);
+    const sqlDate = (await database.client.query<{ day: string }>(
+      "SELECT timezone($1, $2::timestamptz)::date::text AS day", [timezone, instant.toISOString()],
+    )).rows[0].day;
+    const result = await applyQuickLogToDatabase(db, userId, input, { now: () => instant });
+    if (sqlDate !== expected) {
+      expect(result).toMatchObject({ ok: false, reason: expect.stringMatching(/timezone/i) });
+      expect((await durableCounts()).sessions).toBe(0);
+    } else {
+      expect(result.ok).toBe(true);
+    }
+    // Both old and new Vancouver rules agree on the afternoon date. The same parse is
+    // retryable after a refusal or replays the exact earlier accepted log.
+    const retryAt = new Date("2026-12-12T20:00:00Z");
+    const retry = await applyQuickLogToDatabase(db, userId, input, { now: () => retryAt });
+    expect(retry.ok).toBe(true);
+    if (result.ok) expect(retry).toEqual(result);
+    const backup = await buildJsonBackup(db, userId);
+    const sessions = backup.canonical.tables.workout_sessions;
+    expect(sessions).toMatchObject([{ timezone, local_date: calendar.workoutLocalDate(result.ok ? instant : retryAt, timezone) }]);
+    expect(new Date((sessions[0] as { started_at: string }).started_at)).toEqual(result.ok ? instant : retryAt);
+  });
+
+  it("does not bind a pending quick log to a profile timezone changed during confirmation", async () => {
+    const input = await createParsingEvent();
+    const { db } = database;
+    const result = await applyQuickLogToDatabase(db, userId, input, {
+      checkpoint: async (boundary) => {
+        if (boundary !== "quick-log-ready") return;
+        await db.update(userProfiles).set({ timezone: "Asia/Tokyo" }).where(eq(userProfiles.userId, userId));
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: expect.stringMatching(/timezone/i) });
+    expect((await durableCounts()).sessions).toBe(0);
+    expect(await applyQuickLogToDatabase(db, userId, input)).toMatchObject({ ok: true });
+    expect(await db.query.workoutSessions.findFirst()).toMatchObject({ timezone: "Asia/Tokyo" });
+  });
+
+  it("holds a quick log when calendar rules disagree without consuming the parse", async () => {
+    const input = await createParsingEvent();
+    const now = () => new Date("2026-12-12T07:12:12Z");
+    const mismatch = vi.spyOn(calendar, "workoutLocalDate").mockReturnValue("2026-12-10");
+    try {
+      const result = await applyQuickLogToDatabase(database.db, userId, input, { now });
+      expect(result).toMatchObject({ ok: false, reason: expect.stringMatching(/timezone/i) });
+      expect(await durableCounts()).toMatchObject({ sessions: 0, sets: 0, occurrences: 0, audits: 0 });
+      expect(await database.db.query.aiParsingEvents.findFirst()).toMatchObject({
+        confirmed: false, resultSessionId: null, rawInput: "reviewed quick log",
+      });
+    } finally {
+      mismatch.mockRestore();
+    }
+    expect(await applyQuickLogToDatabase(database.db, userId, input, { now })).toMatchObject({ ok: true });
+  });
 
   it("converges simultaneous confirmation on one complete result", async () => {
     const input = await createParsingEvent([
@@ -721,9 +784,14 @@ describe("quick-log all-or-nothing application", () => {
     });
     const input = await createParsingEvent();
 
-    await expect(
-      applyQuickLogToDatabase(database.db, userId, input)
-    ).resolves.toEqual({ ok: true, sessionId: session.id });
+    const mismatch = vi.spyOn(calendar, "workoutLocalDate").mockReturnValue("1999-12-31");
+    try {
+      await expect(
+        applyQuickLogToDatabase(database.db, userId, input)
+      ).resolves.toEqual({ ok: true, sessionId: session.id });
+    } finally {
+      mismatch.mockRestore();
+    }
     const rows = await database.db.query.sessionExercises.findMany({
       where: eq(sessionExercises.sessionId, session.id),
       orderBy: sessionExercises.orderIdx,

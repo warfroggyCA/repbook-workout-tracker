@@ -51,6 +51,30 @@ test("reviews and publishes a multi-day Program into an ordered active workout",
   const fullImport = page.getByRole("button", { name: "Import a complete routine instead", exact: true });
   if (await fullImport.isVisible()) { await expect(page.getByLabel("What should change?")).toBeVisible(); await fullImport.click(); }
   const paste = page.getByLabel("Paste your Program");
+  const freeText = "Please create a routine from my notes.";
+  await paste.fill(freeText);
+  const parsePosts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.headers()["next-action"] &&
+        new URL(request.url()).pathname === "/program/import") {
+      parsePosts.push(request.headers()["next-action"]);
+    }
+  });
+  if (process.env.E2E_AI_DISABLED === "1") {
+    await expect(page.getByText(/AI import is unavailable/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review AI option" })).toHaveCount(0);
+  } else {
+    await page.getByRole("button", { name: "Review AI option" }).click();
+    const dialog = page.getByRole("dialog", { name: "Send this routine to AI?" });
+    await expect(dialog.getByLabel("Text to import")).toHaveText(freeText);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect(parsePosts).toEqual([]);
+    await expect(paste).toHaveValue(freeText);
+  }
+  await page.getByRole("button", { name: "Parse for review", exact: true }).click();
+  await expect(page.getByText(/Use the example format with a day heading/)).toBeVisible();
+  await expect(paste).toHaveValue(freeText);
   await paste.fill(PROGRAM_TEXT);
   await expect(page.getByText("0 / 20,000 characters", { exact: false })).toHaveCount(0);
   await page.getByRole("button", { name: "Parse for review", exact: true }).click();
@@ -161,8 +185,23 @@ test("reviews and publishes a multi-day Program into an ordered active workout",
   await expect(publish).toBeEnabled();
   await publish.focus();
   await expect(publish).toBeFocused();
+  const publicationRequests = parsePosts.length;
+  if (browserName === "chromium") {
+    // Let the server commit, then drop the reply before it reaches React.
+    await page.route("**/program/import", async (route) => {
+      if (!route.request().headers()["next-action"]) return route.continue();
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      await route.abort("failed");
+    }, { times: 1 });
+  }
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/program$/);
+  if (browserName === "chromium") {
+    const actions = parsePosts.slice(publicationRequests);
+    expect(actions).toHaveLength(2);
+    expect(actions[1]).not.toBe(actions[0]);
+  }
   await expect(page.getByRole("heading", { name: "Two-day integrity plan", exact: true })).toBeVisible();
 
   await page.goto("/today");

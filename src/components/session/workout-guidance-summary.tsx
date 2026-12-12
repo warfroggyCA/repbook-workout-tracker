@@ -66,6 +66,15 @@ export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
         className="ui-surface min-w-0 px-3 py-2"
       >
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+          {deferCurrentActionToCockpit && guidance.currentAction?.kind === "working_set" && (
+            <span
+              className="min-w-0 flex-1 truncate font-semibold"
+              title={guidance.currentAction.actualExerciseName}
+              data-testid="sticky-current-exercise"
+            >
+              {guidance.currentAction.actualExerciseName}
+            </span>
+          )}
           <span className="min-w-0 max-w-full font-semibold tabular-nums">
             {guidance.totals.plannedPerformed}/{guidance.totals.planned} planned
             {guidance.totals.extraPerformed > 0

@@ -31,6 +31,10 @@ describe("pickNextTemplateId (rotation rule)", () => {
     expect(pickNextTemplateId(templates, ["tpl-old-program"])).toBe(A);
   });
 
+  it("continues after the last current day even when a newer day was retired", () => {
+    expect(pickNextTemplateId(templates, ["retired", null, B, A])).toBe(C);
+  });
+
   it("keeps a single-day Program on its only day", () => {
     expect(pickNextTemplateId([A], [A])).toBe(A);
   });

@@ -689,8 +689,10 @@ export function clearRestTimerForExactSourceClientKey(
   storage: RestTimerStorage,
   identity: RestTimerIdentity,
   sourceClientKey: string,
+  stillCurrent?: () => boolean,
 ) {
   return withRestTimerLock(() => {
+    if (stillCurrent && !stillCurrent()) return "cancelled" as const;
     let current: RestTimerRestoreResult;
     try {
       current = parseStoredRestTimer(

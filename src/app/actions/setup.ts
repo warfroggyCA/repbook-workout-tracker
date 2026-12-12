@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getDb, type Db } from "@/db";
@@ -52,6 +52,8 @@ import { BODY_REGION_PATTERNS, type SetupStepSlug } from "@/lib/setup-steps";
 import { getLibraryWithAvailability } from "@/services/routine-import";
 import { createAutomaticSafetySnapshot } from "@/services/snapshots";
 import {
+  completedStepsExpression,
+  setupRoutineReviewDigest,
   saveConstraintsWithVersions,
   saveInventoryWithVersions,
 } from "@/services/setup-persistence";
@@ -65,24 +67,34 @@ import {
   runControlledStructuredGeneration,
 } from "@/services/ai-control";
 
-/** Append a completed step to the profile's setup state (idempotent). */
-async function markStepComplete(
+// Merge with the locked row instead of replaying an earlier read of setup_state.
+async function saveOnboardingStep(
   db: Db,
   user: CurrentUser,
-  slug: SetupStepSlug,
-  extra?: Partial<SetupState>
+  slug: Extract<SetupStepSlug, "profile" | "routine" | "coaching">,
+  fields: Partial<Pick<typeof userProfiles.$inferInsert,
+    "ageRange" | "experience" | "goals" | "sessionLengthMin" | "weeklyFrequency" | "unit" | "coachingPrefs">>,
+  routineDraft?: NonNullable<SetupState["routineDraft"]>,
 ) {
-  const state = user.profile.setupState;
-  const completedSteps = state.completedSteps.includes(slug)
-    ? state.completedSteps
-    : [...state.completedSteps, slug];
-  await db
+  const progress = completedStepsExpression(slug);
+  const [updated] = await db
     .update(userProfiles)
     .set({
-      setupState: { ...state, ...extra, completedSteps },
+      ...fields,
+      setupState: routineDraft
+        ? sql`jsonb_set(${progress}, '{routineDraft}', ${JSON.stringify(routineDraft)}::jsonb, true)`
+        : progress,
       updatedAt: new Date(),
     })
-    .where(eq(userProfiles.id, user.profile.id));
+    .where(and(
+      eq(userProfiles.id, user.profile.id),
+      eq(userProfiles.userId, user.id),
+      isNull(userProfiles.setupCompletedAt),
+    ))
+    .returning({ id: userProfiles.id });
+  return updated
+    ? { ok: true as const }
+    : { ok: false as const, reason: "Setup is no longer open. Review your settings before making changes." };
 }
 
 // ---------------------------------------------------------------------------
@@ -106,12 +118,7 @@ export async function saveProfileStep(
   const user = await getCurrentUser();
   const db = await getDb();
 
-  await db
-    .update(userProfiles)
-    .set({ ...parsed.data, updatedAt: new Date() })
-    .where(eq(userProfiles.id, user.profile.id));
-  await markStepComplete(db, user, "profile");
-  return { ok: true };
+  return saveOnboardingStep(db, user, "profile", parsed.data);
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +480,8 @@ export async function saveRoutineDraft(
     };
   }
 
-  await markStepComplete(db, user, "routine", { routineDraft: parsed.data });
+  const result = await saveOnboardingStep(db, user, "routine", {}, parsed.data);
+  if (!result.ok) return result;
   revalidatePath("/setup");
   return { ok: true };
 }
@@ -931,11 +939,8 @@ export async function saveCoachingPrefs(
   const user = await getCurrentUser();
   const db = await getDb();
 
-  await db
-    .update(userProfiles)
-    .set({ coachingPrefs: parsed.data, updatedAt: new Date() })
-    .where(eq(userProfiles.id, user.profile.id));
-  await markStepComplete(db, user, "coaching");
+  const result = await saveOnboardingStep(db, user, "coaching", { coachingPrefs: parsed.data });
+  if (!result.ok) return result;
   revalidatePath("/setup");
   return { ok: true };
 }
@@ -948,7 +953,7 @@ export async function saveCoachingPrefs(
  * Turns the confirmed routine draft into ProgramVersion v1 (plan §4 step 6).
  * Archives any previously active program so exactly one is active.
  */
-export async function activateSetupProgram(): Promise<
+export async function activateSetupProgram(reviewDigest: string): Promise<
   { ok: true } | { ok: false; reason: string }
 > {
   const user = await getCurrentUser();
@@ -968,6 +973,9 @@ export async function activateSetupProgram(): Promise<
   const draft = routineDraftSchema.safeParse(user.profile.setupState.routineDraft);
   if (!draft.success) {
     return { ok: false, reason: "Build your routine (step 4) before activating." };
+  }
+  if (reviewDigest !== setupRoutineReviewDigest(user.id, user.profile.setupState.routineDraft)) {
+    return { ok: false, reason: "Your routine changed. Reload this page and review it again before activating." };
   }
 
   const safety = await createAutomaticSafetySnapshot(
@@ -1003,6 +1011,7 @@ export async function activateSetupProgram(): Promise<
         repMin: exercise.repMin,
         repMax: exercise.repMax,
         targetLoad: exercise.targetLoad,
+        targetLoadUnit: exercise.targetLoadUnit,
         restSec: exercise.restSec,
         supersetKey:
           exercise.supersetGroup &&

@@ -50,7 +50,7 @@ export function ProgramEditor({
   });
   const {
     draft, document, revision, pendingMutationId, status, message, conflictDraft,
-    review, activeTab, discarding, restoringId, confirmDiscard, confirmRestore,
+    review, activeTab, publishing, discarding, restoringId, confirmDiscard, confirmRestore,
     publishedVersion, conflictCopyMessage, revisionRef, pendingMutationRef,
     dirtyRef, setRevision, setPendingMutationId, setStatus, setMessage,
     setConflictDraft, setActiveTab, setConfirmDiscard, setConfirmRestore,
@@ -102,14 +102,16 @@ export function ProgramEditor({
 
   const documentValidation = programDocumentV3Schema.safeParse(document);
   const canReview =
-    documentValidation.success && !pendingMutationId && status === "saved";
-  const currentReview = review?.reviewedRevision === revision ? review : null;
+    documentValidation.success && !pendingMutationId && !conflictDraft &&
+    !discarding && !restoringId && status === "saved";
+  const currentReview = canReview && review?.reviewedRevision === revision ? review : null;
 
   return (
-    <ProgramEditorDocumentContext.Provider value={{ draft, document, revision, pendingMutationId, dirty: pendingMutationId != null, review }}>
+    <ProgramEditorDocumentContext.Provider value={{ draft, document, revision, pendingMutationId, dirty: pendingMutationId != null, review: currentReview }}>
     <ProgramEditorStatusContext.Provider value={{ status, message, conflictDraft }}>
     <main className="p-3 pb-24 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-6xl [&_button]:min-h-11 [&_input]:min-h-11 [&_select]:min-h-11">
+      {publishing && <p role="status">Publishing the reviewed Program…</p>}
+      <div inert={publishing} className="mx-auto max-w-6xl [&_button]:min-h-11 [&_input]:min-h-11 [&_select]:min-h-11">
         <header className="mb-5 flex flex-col gap-4 2xl:flex-row 2xl:items-end 2xl:justify-between">
           <div>
             <Button
@@ -314,7 +316,7 @@ export function ProgramEditor({
             <Check />
             <AlertTitle>Future Program published</AlertTitle>
             <AlertDescription>
-              Version {publishedVersion || "created"} is now used for workouts
+              Version {publishedVersion} is now used for workouts
               started from this point forward. Any workout already in progress,
               History, and earlier versions remain unchanged.{" "}
               <Link className="font-medium underline" href="/program">

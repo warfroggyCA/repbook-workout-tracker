@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { refresh, revalidatePath } from "next/cache";
 import {
   completedSets,
   equipmentItems,
@@ -60,7 +61,7 @@ vi.mock("@/lib/user-id-cache", () => ({
   }),
 }));
 
-vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("next/cache", () => ({ refresh: vi.fn(), revalidatePath: vi.fn() }));
 vi.mock("next/navigation", () => ({ redirect: vi.fn() }));
 vi.mock("next/server", () => ({ after: vi.fn() }));
 
@@ -71,6 +72,7 @@ import {
   correctWorkoutActiveDuration,
   mutateOccurrence,
   replaceExercise,
+  refreshActiveWorkout,
   skipExercise,
 } from "@/app/actions/sessions";
 
@@ -78,6 +80,7 @@ describe("session action named results", () => {
   let database: TestDatabase;
   let ownerId: string;
   let otherUserId: string;
+  let activeSessionId: string;
   let activeExerciseId: string;
   let completedSessionId: string;
   let completedExerciseId: string;
@@ -85,6 +88,8 @@ describe("session action named results", () => {
   let completedSetId: string;
 
   beforeEach(async () => {
+    vi.mocked(refresh).mockClear();
+    vi.mocked(revalidatePath).mockClear();
     database = await createMigratedTestDatabase();
     actionContext.database = database.db;
     [{ id: ownerId }, { id: otherUserId }] = await database.db
@@ -184,6 +189,7 @@ describe("session action named results", () => {
         },
       ])
       .returning({ id: sessionExercises.id });
+    activeSessionId = activeSession.id;
     activeExerciseId = insertedExercises[0].id;
     completedSessionId = completedSession.id;
     completedExerciseId = insertedExercises[1].id;
@@ -252,6 +258,25 @@ describe("session action named results", () => {
     actionContext.database = null;
     actionContext.user = null;
     await database.close();
+  });
+
+  it("can refresh only the authenticated owner’s open workout without changing its revision", async () => {
+    const foreign = await database.db.query.workoutSessions.findFirst({
+      where: eq(workoutSessions.userId, otherUserId), columns: { id: true },
+    });
+    for (const id of ["invalid", foreign!.id, completedSessionId]) {
+      expect(await refreshActiveWorkout(id)).toBe(false);
+    }
+    expect(refresh).not.toHaveBeenCalled();
+    expect(await refreshActiveWorkout(activeSessionId)).toBe(true);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(revalidatePath).not.toHaveBeenCalled();
+    expect(await database.db.query.workoutSessions.findFirst({
+      where: eq(workoutSessions.id, activeSessionId), columns: { historyRevision: true },
+    })).toEqual({ historyRevision: 0 });
+    actionContext.user = null;
+    expect(await refreshActiveWorkout(activeSessionId)).toBe(false);
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it("returns a named failure instead of throwing for a completed workout", async () => {
@@ -746,18 +771,21 @@ describe("session action named results", () => {
     })).resolves.toEqual({ historyRevision: 1 });
   });
 
-  it("rejects a stale replay after the original skip fence wins", async () => {
+  it("returns the ledger in the skip response and checks it again on a stale replay", async () => {
     await expect(skipExercise({
       sessionExerciseId: activeExerciseId,
       reason: "equipment",
       expectedHistoryRevision: 0,
     })).resolves.toMatchObject({ ok: true, historyRevision: 1 });
+    expect(revalidatePath).toHaveBeenCalledWith(`/session/${activeSessionId}`);
+    expect(refresh).not.toHaveBeenCalled();
 
     await expect(skipExercise({
       sessionExerciseId: activeExerciseId,
       reason: "equipment",
       expectedHistoryRevision: 0,
     })).resolves.toMatchObject({ ok: false, code: "skip_stale" });
+    expect(refresh).toHaveBeenCalledOnce();
 
     await expect(database.db.query.sessionExercises.findFirst({
       where: eq(sessionExercises.id, activeExerciseId),

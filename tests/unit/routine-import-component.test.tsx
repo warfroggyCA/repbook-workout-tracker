@@ -7,10 +7,12 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("@/app/actions/import", () => ({
   parseRoutineText: vi.fn(),
+  checkImportPublication: vi.fn(),
   confirmImport: vi.fn(),
   discardImport: vi.fn(),
 }));
 
+import { parseRoutineText } from "@/app/actions/import";
 import { parseCanonicalRoutineText } from "@/ai/tasks/routine-parse/deterministic";
 import { RoutineImport } from "@/components/import/routine-import";
 
@@ -25,6 +27,32 @@ describe("Program paste review", () => {
     expect(html).toContain("General preparation and lift ramp-ups");
     expect(html).toContain("Exercise notes stay with that movement");
     expect(html).toContain("Parse for review");
+    expect(html).toContain("sends your text to Repbook without using AI");
+    expect(html).toContain("AI import is unavailable.");
+    expect(html).not.toContain("Review AI option");
+    expect(html).toContain("Example format for importing without AI");
+    expect(html).toContain("Bench press 3x8");
+  });
+
+  it("offers a separate AI review without sending pasted content on render", () => {
+    const html = renderToStaticMarkup(
+      <RoutineImport aiAvailable initialInput="Synthetic free-form day" />,
+    );
+    expect(html).toContain("Parse for review");
+    expect(html).toContain("Review AI option");
+    expect(html).not.toContain("Send to AI");
+    expect(parseRoutineText).not.toHaveBeenCalled();
+  });
+
+  it("preserves an oversized paste and prevents either action from sending a partial routine", () => {
+    const text = "x".repeat(20_000) + "end-marker";
+    const html = renderToStaticMarkup(<RoutineImport aiAvailable initialInput={text} />);
+    expect(html).toContain(text);
+    expect(html).not.toContain('maxLength="20000"');
+    expect(html).toContain("Shorten your text");
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Parse for review/);
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Review AI option/);
+    expect(parseRoutineText).not.toHaveBeenCalled();
   });
 
   it("shows every warm-up with timing controls and honest editable intent", () => {

@@ -9,20 +9,15 @@ import {
   completedSets,
   sessionExerciseGroups,
   sessionOccurrences,
-  equipmentItems,
-  plateInventory,
-  exerciseExecutionRequirements,
-  constraints as constraintsTable,
   exercises as exercisesTable,
   recordVersions,
   painLogs,
 } from "@/db/schema";
 import { getCurrentUser } from "@/lib/user";
 import {
-  getPreviousComparableSets,
   PREVIOUS_COMPARABLE_SET_UNAVAILABLE,
 } from "@/services/previous-comparable-sets";
-import { patternFlags } from "@/engine/constraint-filter";
+import { sessionEquipmentGuidance } from "@/services/session-equipment-guidance";
 import { SessionRunner } from "@/components/session/session-runner";
 import { listLiveCoachMessages } from "@/services/live-coaching";
 import { getApprovedExerciseMedia } from "@/services/exercise-media";
@@ -30,10 +25,6 @@ import type {
   SessionExerciseData,
   SessionRunnerProps,
 } from "@/components/session/types";
-import type { PlateMathConfig } from "@/engine/plate-math";
-import { loadEquipmentLoadProfiles } from "@/services/equipment-load-profiles";
-import { buildSessionEquipmentPresentation } from "@/lib/session-equipment-presentation";
-import { sessionEquipmentGeometrySnapshotSchema } from "@/lib/session-equipment-snapshot-contract";
 import { isPhase0StartDisposableAcceptanceRuntime } from "@/lib/acceptance-runtime";
 import {
   categorizeDiagnosticError,
@@ -52,13 +43,8 @@ import {
 import { classifyActiveSessionTiming } from "@/lib/active-session-timing";
 import { acceptanceWorkoutNow } from "@/lib/acceptance-workout-clock";
 import {
-  parseSessionEquipmentRequirementsEvidence,
-  retainedPrimaryEquipmentCandidateMatchesBroad,
-} from "@/lib/session-equipment-requirements";
-import {
   resolveSessionPreparationEquipmentProjection,
 } from "@/services/session-equipment-requirements";
-import { mergeIncrementalEquipmentConfigs } from "@/services/progression";
 import { activeSetVersionEvidenceFromActions } from "@/lib/active-set-version-evidence";
 
 function techniqueIssue(value: string | null): TechniqueIssue | null {
@@ -180,37 +166,17 @@ async function renderSessionPage(
         .filter((value): value is string => value != null)
     ),
   ];
-  const exerciseIds = session.exercises.map((exercise) => exercise.exerciseId);
-
   const [
-    plates,
-    equipment,
-    equipmentProfiles,
-    exactRequirements,
-    userConstraints,
+    {
+      flags, equipmentSetups, plateConfigs, incrementals,
+      previousComparableByExercise, previousCombinedByExercise, rehearsalSource,
+    },
     coachMessages,
     plannedExercises,
     sessionPreparation,
   ] =
     await Promise.all([
-      db.query.plateInventory.findMany({
-        where: eq(plateInventory.userId, user.id),
-      }),
-      db.query.equipmentItems.findMany({
-        where: eq(equipmentItems.userId, user.id),
-      }),
-      loadEquipmentLoadProfiles(db, user.id),
-      exerciseIds.length > 0
-        ? db.query.exerciseExecutionRequirements.findMany({
-            where: inArray(
-              exerciseExecutionRequirements.exerciseId,
-              exerciseIds,
-            ),
-          })
-        : Promise.resolve([]),
-      db.query.constraints.findMany({
-        where: eq(constraintsTable.userId, user.id),
-      }),
+      sessionEquipmentGuidance(db, user.id, user.profile.unit, session),
       listLiveCoachMessages(db, user.id, session.id),
       plannedExerciseIds.length > 0
         ? db.query.exercises.findMany({
@@ -298,116 +264,6 @@ async function renderSessionPage(
     occurrences: session.occurrences,
   });
 
-  const exactByExercise = new Map(
-    exactRequirements.map((requirement) => [requirement.exerciseId, requirement]),
-  );
-  const plateConfigs: Record<string, PlateMathConfig> = {};
-  const equipmentSetups: SessionRunnerProps["equipmentSetups"] = {};
-  const equipmentById = new Map(equipment.map((item) => [item.id, item]));
-  for (const sessionExercise of session.exercises) {
-    const usesPrescribedMeaning =
-      sessionExercise.prescribedSemanticsVersion === 1 &&
-      sessionExercise.modificationType !== "substituted" &&
-      sessionExercise.modificationType !== "added";
-    const retainedRequirements = parseSessionEquipmentRequirementsEvidence(
-      sessionExercise.equipmentRequirementsSemanticsVersion,
-      sessionExercise.equipmentRequirementsSnapshot,
-      sessionExercise.exerciseId,
-    );
-    const retainedSnapshot = retainedRequirements.state === "retained"
-      ? retainedRequirements.snapshot
-      : null;
-    const legacyExact = usesPrescribedMeaning
-      ? null
-      : exactByExercise.get(sessionExercise.exerciseId) ?? null;
-    const exact = retainedSnapshot?.exact ?? legacyExact;
-    const presentation = buildSessionEquipmentPresentation({
-      exercise: {
-        id: sessionExercise.id,
-        exerciseId: sessionExercise.exerciseId,
-        loadType: usesPrescribedMeaning
-          ? sessionExercise.prescribedLoadType!
-          : sessionExercise.exercise.loadType,
-        targetLoad: sessionExercise.targetLoad,
-        targetLoadUnit: sessionExercise.targetLoadUnit,
-        requirements: retainedSnapshot
-          ? retainedSnapshot.broad.map((requirement) => ({
-              equipmentType: requirement.equipmentType,
-              minWeight: requirement.minWeight,
-            }))
-          : usesPrescribedMeaning
-            ? []
-            : sessionExercise.exercise.equipmentRequirements.map((requirement) => ({
-                equipmentType: requirement.equipmentType,
-                minWeight: requirement.minWeight,
-              })),
-        exactRequirement: exact ? {
-          requiredProfileKind: exact.requiredProfileKind,
-          requiredEquipmentDefinitionId:
-            "requiredEquipmentDefinition" in exact
-              ? exact.requiredEquipmentDefinition?.id ?? null
-              : exact.requiredEquipmentDefinitionId,
-          requiredAttachmentKind: exact.requiredAttachmentKind,
-          requiredAttachmentDefinitionId:
-            "requiredAttachmentDefinition" in exact
-              ? exact.requiredAttachmentDefinition?.id ?? null
-              : exact.requiredAttachmentDefinitionId,
-          requiresKnownGeometry: exact.requiresKnownGeometry,
-        } : null,
-        currentSelection: sessionExercise.currentEquipmentSnapshot ? {
-          id: sessionExercise.currentEquipmentSnapshot.id,
-          equipmentItemId: sessionExercise.currentEquipmentSnapshot.equipmentItemId,
-          attachmentItemId: sessionExercise.currentEquipmentSnapshot.attachmentItemId,
-          equipmentLabel: sessionExercise.currentEquipmentSnapshot.equipmentLabel,
-          attachmentLabel: sessionExercise.currentEquipmentSnapshot.attachmentLabel,
-          geometrySnapshot: sessionEquipmentGeometrySnapshotSchema.parse(
-            sessionExercise.currentEquipmentSnapshot.geometrySnapshot,
-          ),
-        } : null,
-      },
-      profiles: equipmentProfiles,
-      inventory: equipment.map((item) => ({
-        type: item.type,
-        available: item.available,
-        attrs: item.attrs,
-      })),
-      plates: plates.map((plate) => ({
-        id: plate.id,
-        denomination: plate.denomination,
-        quantity: plate.quantity,
-        unit: plate.unit,
-      })),
-      primaryEquipmentAllowed: retainedSnapshot
-        ? (equipmentItemId) => {
-            const item = equipmentById.get(equipmentItemId);
-            return item != null && retainedPrimaryEquipmentCandidateMatchesBroad(
-              retainedSnapshot.broad,
-              {
-                equipmentType: item.type,
-                equipmentDefinitionId: item.definitionId,
-                attrs: item.attrs,
-              },
-            );
-          }
-        : undefined,
-    });
-    if (presentation.setup) equipmentSetups[sessionExercise.id] = presentation.setup;
-    if (presentation.plateConfig) plateConfigs[sessionExercise.id] = presentation.plateConfig;
-  }
-
-  const incrementals = mergeIncrementalEquipmentConfigs(equipment, user.profile.unit);
-
-  const previousComparableByExercise = await getPreviousComparableSets(
-    db,
-    user.id,
-    session.exercises.map((exercise) => ({
-      sessionExerciseId: exercise.id,
-      loadEntryMeaning: equipmentSetups[exercise.id]?.loadEntryMeaning ?? null,
-      targetLoadUnit: user.profile.unit,
-    })),
-  );
-
-  const flags = patternFlags(userConstraints);
   const mediaByExercise = await getApprovedExerciseMedia(
     db,
     session.exercises.map((se) => ({
@@ -481,6 +337,8 @@ async function renderSessionPage(
           id: s.id,
           clientKey: s.clientKey,
           setNo: s.setNo,
+          equipmentSnapshotId: s.equipmentSnapshotId,
+          loadEntryMeaning: s.loadEntryMeaning,
           weight: s.weight,
           weightUnit: s.weightUnit,
           reps: s.reps,
@@ -516,6 +374,7 @@ async function renderSessionPage(
     acceptanceWorkoutNow("finish")?.() ?? new Date(),
   );
   const runnerProps: SessionRunnerProps = {
+    rehearsalSource,
     ownerId: user.id,
     sessionId: session.id,
     historyRevision: session.historyRevision,
@@ -566,6 +425,7 @@ async function renderSessionPage(
     exercises,
     plateConfigs,
     equipmentSetups,
+    previousCombinedByExercise,
     sessionPreparation,
     incrementals,
     unit: user.profile.unit,

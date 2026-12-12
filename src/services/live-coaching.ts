@@ -9,6 +9,8 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@/db";
+import { withDbTransaction } from "@/db/transaction";
+import { acquireHistoryRevisionLock } from "@/services/history-revision-lock";
 import { camelRow, databaseConstraint, resultRows } from "@/db/result";
 import {
   coachingInsights,
@@ -281,6 +283,15 @@ function rowFromSql(row: Record<string, unknown>, prefix: "user" | "response") {
   return parseLiveCoachInsightRow(value);
 }
 
+// Queue only the short database write behind history changes. Provider
+// requests and streaming must never keep the owner's transaction lock open.
+async function writeLiveCoachTurn(db: Db, userId: string, query: ReturnType<typeof sql>) {
+  return withDbTransaction(db, async (tx) => {
+    await acquireHistoryRevisionLock(tx, userId);
+    return resultRows(await tx.execute(query))[0];
+  });
+}
+
 export async function startLiveCoachTurn(
   db: Db,
   userId: string,
@@ -336,6 +347,8 @@ export async function startLiveCoachTurn(
       SELECT ci.* FROM coaching_insights ci
       WHERE ci.user_id = ${userId}::uuid
         AND ci.kind = 'live_user'
+        AND ci.archived_at IS NULL
+        AND EXISTS (SELECT 1 FROM owned)
         AND ci.client_key = ${input.clientKey}
         AND ci.session_id = ${input.sessionId}::uuid
         AND ci.session_exercise_id IS NOT DISTINCT FROM ${input.sessionExerciseId ?? null}::uuid
@@ -361,6 +374,7 @@ export async function startLiveCoachTurn(
         AND NOT EXISTS (
           SELECT 1 FROM coaching_insights existing
           WHERE existing.reply_to_id = u.id
+            AND existing.user_id = u.user_id
             AND existing.kind = 'live_assistant'
             AND existing.response_status IN ('pending', 'generating', 'completed')
         )
@@ -372,6 +386,8 @@ export async function startLiveCoachTurn(
       SELECT ci.* FROM coaching_insights ci
       JOIN selected_user u ON u.id = ci.reply_to_id
       WHERE ci.kind = 'live_assistant'
+        AND ci.user_id = u.user_id AND ci.session_id = u.session_id
+        AND ci.archived_at IS NULL
         AND ci.response_status IN ('pending', 'generating', 'completed')
         AND NOT EXISTS (SELECT 1 FROM inserted_response)
       ORDER BY created_at DESC
@@ -400,7 +416,7 @@ export async function startLiveCoachTurn(
       (SELECT to_jsonb(r) FROM selected_response r LIMIT 1) AS response_row
     FROM selected_user u
   `;
-  const row = resultRows(await db.execute(query))[0];
+  const row = await writeLiveCoachTurn(db, userId, query);
   if (!row) {
     throw new Error(
       "This message could not be matched to the saved workout. Reload and try again."
@@ -1180,7 +1196,14 @@ export async function createLiveCoachRetry(
         AND ci.user_id = ${userId}::uuid
         AND ci.kind = 'live_user'
         AND ci.message_kind = 'question'
+        AND (ci.completed_set_id IS NULL OR EXISTS (
+          SELECT 1 FROM completed_sets cs
+          JOIN session_exercises se ON se.id = cs.session_exercise_id
+          WHERE cs.id = ci.completed_set_id AND cs.archived_at IS NULL
+            AND se.session_id = ws.id
+        ))
         AND ci.archived_at IS NULL
+        AND ws.user_id = ci.user_id
         AND ws.archived_at IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM coaching_insights active_response
@@ -1219,7 +1242,7 @@ export async function createLiveCoachRetry(
   `;
   let raw: Record<string, unknown> | undefined;
   try {
-    raw = resultRows(await db.execute(query))[0];
+    raw = await writeLiveCoachTurn(db, userId, query);
   } catch (error) {
     if (
       databaseConstraint(error) !==
@@ -1234,6 +1257,11 @@ export async function createLiveCoachRetry(
     await db.execute(sql`
       SELECT response.*
       FROM coaching_insights response
+      JOIN coaching_insights question ON question.id = response.reply_to_id
+        AND question.user_id = response.user_id AND question.session_id = response.session_id
+        AND question.kind = 'live_user' AND question.archived_at IS NULL
+      JOIN workout_sessions ws ON ws.id = question.session_id
+        AND ws.user_id = question.user_id AND ws.archived_at IS NULL
       WHERE response.user_id = ${userId}::uuid
         AND response.reply_to_id = ${userMessageId}::uuid
         AND response.kind = 'live_assistant'

@@ -6,6 +6,7 @@ import { getDb } from "@/db";
 import { getCurrentUser } from "@/lib/user";
 import { isSessionCompilerEnabled } from "@/lib/session-compiler-feature";
 import { getOwnedSessionCompilerProposal } from "@/services/session-compiler";
+import { WORKOUT_CALENDAR_UNAVAILABLE } from "@/services/workout-calendar-guard";
 import { CompilerAcceptForm } from "@/components/session/compiler-accept-form";
 import { CompilerExecutionDetails } from "@/components/session/compiler-execution-details";
 import { discardCompilerProposal } from "@/app/actions/session-compiler";
@@ -46,6 +47,7 @@ export default async function ReviewCompilerProposalPage(props: PageProps<"/prog
         </header>
         {query.status === "stale" && <div className="rounded-xl border border-amber-500/50 bg-amber-50 p-3 text-sm dark:bg-amber-950/20">Your plan or training records have changed. Create a new suggestion.</div>}
         {query.status === "not_ready" && <div className="rounded-xl border border-amber-500/50 bg-amber-50 p-3 text-sm dark:bg-amber-950/20">This proposal is no longer available to accept.</div>}
+        {query.status === "calendar_unavailable" && <p role="alert" className="rounded-xl border border-amber-500/50 bg-amber-50 p-3 text-sm dark:bg-amber-950/20">{WORKOUT_CALENDAR_UNAVAILABLE}</p>}
         {output.status === "unable" ? (
           <section className="rounded-2xl border border-amber-500/50 bg-card p-5">
             <AlertTriangle className="size-5 text-amber-700 dark:text-amber-300" />

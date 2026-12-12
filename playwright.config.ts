@@ -1,15 +1,23 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const isCI = Boolean(process.env.CI);
+// Program tests use 3100. Concurrent readiness checks must never share their
+// stateful server, including when two fresh web servers start at once.
+const port = 3101;
+const baseURL = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: "./tests/e2e",
   testIgnore: [
     "system-theme.spec.ts",
     "workout-feedback.spec.ts",
+    "workout-rehearsal.spec.ts",
     "froggy-playback.spec.ts",
     "production-recovery.spec.ts",
     "optimized-route-matrix.spec.ts",
+    // Restoring sample History queues progression jobs. The smoke suite
+    // needs exactly the one seeded job for its concurrent drainers.
+    "history-calendar.spec.ts",
     "history-workspace.spec.ts",
     "program-editor.spec.ts",
     "program-editor-core.spec.ts",
@@ -64,7 +72,7 @@ export default defineConfig({
   reporter: [["list"]],
   use: {
     ...devices["Desktop Chrome"],
-    baseURL: "http://127.0.0.1:3100",
+    baseURL,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     video: "retain-on-failure",
@@ -73,9 +81,9 @@ export default defineConfig({
     // Next recommends exercising Playwright against the production build. It
     // also keeps Fast Refresh from invalidating server actions mid-journey.
     command:
-      "env AUTH_GITHUB_ID=local-e2e-client AUTH_GITHUB_SECRET=local-e2e-secret node scripts/run-e2e-server.mjs --production",
+      `env E2E_PORT=${port} AUTH_GITHUB_ID=local-e2e-client AUTH_GITHUB_SECRET=local-e2e-secret node scripts/run-e2e-server.mjs --production`,
     gracefulShutdown: { signal: "SIGTERM", timeout: 5_000 },
-    url: "http://127.0.0.1:3100/sign-in",
+    url: `${baseURL}/sign-in`,
     reuseExistingServer: false,
     timeout: 180_000,
   },

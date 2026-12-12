@@ -21,6 +21,7 @@ import {
   parseProgramDraftResponse,
   parseProgramHistory,
   parseProgramReviewResponse,
+  parseProgramPublication,
   programDocumentFromRoutineDraft,
   programEditorResponseJson,
   programEditorSafeFilePart,
@@ -97,6 +98,20 @@ function document(): ProgramDocumentV3 {
 }
 
 describe("Program editor client rules", () => {
+  it("requires a publication receipt before clearing the device copy", () => {
+    const version = { id: IDs.version, versionNo: 2 };
+    expect(parseProgramPublication({ status: "published", version })).toEqual(version);
+    for (const reply of [
+      null, {}, { versionNo: 2 }, { status: "draft", version },
+      { status: "published", version: { ...version, id: "" } },
+      ...[0, -1, 1.5, "2"].map((versionNo) => ({
+        status: "published", version: { ...version, versionNo },
+      })),
+    ]) {
+      expect(() => parseProgramPublication(reply)).toThrow(/could not be confirmed/);
+    }
+  });
+
   it("reorders without mutating the source and keeps set cues aligned", () => {
     const source = ["a", "b", "c"];
     expect(moveItem(source, 2, 0)).toEqual(["c", "a", "b"]);

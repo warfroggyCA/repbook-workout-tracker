@@ -33,6 +33,32 @@ server. User-specific responses are not shared-cacheable. Logs and client error
 messages are redacted. Imports, exports, snapshots, restore, archive, and
 permanent deletion validate authorization and preserve audit boundaries.
 
+Repbook encrypts saved snapshots in private storage. Downloading a verified
+snapshot returns its original readable JSON. Downloading a current full backup
+returns a separate JSON export. Both files can include private notes, health
+records and Coach content. A snapshot can contain records deleted since it was
+saved. The app identifies the backup and explains that the file is unencrypted
+before offering the download. Cancel makes no download request. Treat these
+files as private even after records have been removed from Archive.
+
+Both download routes send private, non-cacheable attachments. The snapshot
+reader checks the account and directly owned rows in the decrypted file as
+well as its recorded checksums and row counts. The browser checks the response
+status, attachment name, JSON media type and SHA-256 of the original file bytes
+before offering a file. A changed sign-in, cancellation or incomplete response
+must never be treated as a successful download. The digest detects an incomplete
+or changed transfer. It does not establish ownership or verify storage on the
+recipient’s device.
+
+**Parse for review** processes a routine on the Repbook server. Neither parsing
+nor exercise matching contacts the AI provider in this mode. **Review AI option**
+shows the paste and describes the possible transfer. Only **Send to AI**
+opts into provider parsing or matching, which may send the paste with notes,
+exercise names and possible library matches with their IDs. The separate
+Program replacement action also discloses its additional context, including
+training preferences, constraints, pain thresholds and notes. A proposal
+still requires review and explicit approval to change the Program.
+
 Program paste intake accepts at most 20,000 characters and treats both parser
 output and browser review state as untrusted. The provider-facing schema has no
 identity fields. Server normalization derives package-local UUIDs from an
@@ -63,6 +89,13 @@ cross-owner sessions are indistinguishable from missing sessions, and a
 concurrent workout revision withholds stale preparation rows. Snapshot schema
 32 and record-version restore preserve this tuple under the existing private
 owner backup boundary; public tests use synthetic identities and inventory.
+
+The active editor can request equipment guidance at `GET /api/session/equipment`.
+The route authenticates the owner and checks the active workout, revision,
+profile unit and evidence revision before returning private, non-cacheable
+guidance. A missing, changed or foreign workout returns the same conflict.
+No equipment or history is written by this read. The editor discards late
+replies after a device session change.
 
 Versioned analysis packages are prepared only after an authenticated,
 same-origin owner request. The server allowlists purpose-bounded fields and
@@ -197,6 +230,45 @@ R01 tests cross-check those owners instead of creating another runtime copy.
 Diagnostics and local support artifacts stay explicitly outside snapshots,
 recovery, AI analysis, Review, and Coach.
 
+Protected tabs listen for a newer sign-in or a sign-out in another tab.
+The browser keeps a sign-in timestamp and a closed flag in
+`repbook:device-session:v1`. A storage event, a broadcast or a check on return
+can close the older view, including private dialogs and device save controls.
+The marker contains no account identifier, credential or workout. It cannot
+grant access. Server authentication and owner checks remain authoritative.
+If browser storage and broadcasts are both unavailable, cross-tab notification
+is best effort. Signing out can close unsubmitted edits in another tab.
+Keeping copies preserves queued saves. Sign-out checks for Finish copies
+using only storage keys for this account. They stay on the device for review
+from the workout or History, even after discarding the listed queue entries.
+If Finish storage cannot be checked, the bulk discard option stays unavailable.
+A discard waiting for a browser
+lock must still belong to the same open sign-in when the lock is granted.
+A new sign-in or a sign-out cancels the waiting discard, including when
+the browser receives only a broadcast.
+
+The tab that starts sign-out hides private controls immediately. Failed
+confirmation offers an explicit retry. If the request stalls or the document
+is out of date, a fresh public sign-in page checks the closed marker against
+the original sign-in time and the current session. Opening that link never
+signs out an account. Each submission rechecks the session on the server.
+
+Permanent deletion uses a separate, short-lived identity check. The
+callback must name the original Archive action. The confirmation page and
+the server action require the same provider sign-in and check the reviewed
+selection again. A review fingerprint is never a substitute for the
+HTTP-only cookie or the authenticated grant. Missing links and unverified
+previews show the same way back to Archive without disclosing any records.
+
+The next account can reuse the note storage slot only when the previous
+account left the exact empty version 1 record written by the app. A foreign
+record with any entries, extra fields or ambiguous encoding stays protected.
+
+A damaged workout-change queue can be discarded as a whole only if its
+original format and every row's owner can be verified. Discard checks the
+exact reviewed bytes and owner again under the lock. Mixed or unidentified
+copies stay in the browser and may still block workout completion.
+
 Security reports use the private process in `SECURITY.md`; public issues must
 contain synthetic data only.
 
@@ -211,3 +283,17 @@ using the same environment/database-name guards as synthetic preview login.
 It additionally requires `AI_FAKE=1`, displays an example-response notice, and
 cannot be selected by that preview path on a production deployment. No real
 provider key is required for this review environment.
+
+## Clearing AI and Coach history
+
+Settings previews only the signed-in owner's eligible Coach records and
+retained parsing inputs. The confirmation is bound to the exact records
+and their row versions. It expires on change. A verified safety copy must
+precede cleanup. Cleanup checks the selection again after serialization with
+History edits and Live Coach claims. It stops while a reply is in progress.
+
+Archive can restore saved Coach messages, answers and reviews. Clearing
+stored parsing inputs and results is irreversible. The safety copy excludes
+these fields. A cleanup of inputs alone creates an audit entry without an
+empty archive. Imported analysis receipts and Review proposals are outside
+this selection. No cleanup applies a suggestion or changes the Program.

@@ -78,14 +78,45 @@ describe("ActiveSetLedger", () => {
 
   it("keeps the current prescription separate from editable performed fields", () => {
     const html = renderFixture(SET_ROW_STATE_FIXTURES.current_editable.input);
-    expect(html).toContain("Target 8 reps · 95 lb");
+    expect(html).toContain('data-testid="current-set-target"');
+    expect(html).toContain(">Plan<");
+    expect(html).toContain("95 lb × 8 reps");
     expect(html).toContain("Editable fields");
     expect(html).toContain(
       '<section id="set-entry-40000000-0000-4000-8000-000000000001-60000000-0000-4000-8000-000000000001" data-testid="current-set-entry" data-active-workout-focus-target="true" tabindex="-1" aria-label="Barbell Back Squat, Set 1"',
     );
-    expect(html.indexOf("Target 8 reps · 95 lb")).toBeLessThan(
+    expect(html.indexOf("95 lb × 8 reps")).toBeLessThan(
       html.indexOf("Editable fields"),
     );
+  });
+
+  it.each([
+    { min: 6, max: null, percent: null, text: null, expected: "At least 6 reps · 95 lb" },
+    { min: null, max: 8, percent: 75, text: null, expected: "Up to 8 reps · 75%" },
+    { min: 1, max: 1, percent: null, text: "Light band", expected: "1 rep · Light band" },
+  ])("retains partial targets in the editable plan ($expected)", ({ min, max, percent, text, expected }) => {
+    const input = SET_ROW_STATE_FIXTURES.current_editable.input;
+    const numeric = percent == null && text == null;
+    const html = renderFixture({
+      ...input,
+      occurrences: [{
+        ...input.occurrences[0],
+        plannedRepsMin: min, plannedRepsMax: max,
+        plannedLoad: numeric ? 95 : null, plannedLoadUnit: numeric ? "lb" : null,
+        plannedLoadPercent: percent, plannedLoadText: text,
+      }],
+    });
+    expect(html).toContain(expected);
+  });
+
+  it("labels assistance in the current target", () => {
+    const input = SET_ROW_STATE_FIXTURES.current_editable.input;
+    const projection = projectActiveSetRows(input);
+    const html = renderToStaticMarkup(<ActiveSetLedger
+      exerciseId={input.exercise.id} exerciseName="Assisted pull-up"
+      metricType="assisted_reps" rows={projection.rows} diagnostics={projection.diagnostics}
+      renderCurrentRow={() => <p>Editable fields</p>} />);
+    expect(html).toContain("95 lb assistance × 8 reps");
   });
 
   it("keeps a frozen per-set note visible on a future planned row", () => {
@@ -127,6 +158,8 @@ describe("ActiveSetLedger", () => {
         plannedOccurrence,
         {
           ...extraOccurrence,
+          plannedLoad: 150,
+          plannedLoadUnit: "lb" as const,
           sequenceIdx: 20,
           kindOrdinal: 1,
         },
@@ -152,6 +185,9 @@ describe("ActiveSetLedger", () => {
     expect(html).toContain('data-testid="added-set-entry"');
     expect(html).toContain("Extra set 1");
     expect(html).toContain("Added to this workout");
+    expect(html).toContain("Workout target");
+    expect(html).toContain("Not set");
+    expect(html).not.toContain("150 lb");
     expect(html).not.toContain(ADDED_WORKOUT_SET_NOTE);
     expect(html).toContain("Extra set editor");
   });

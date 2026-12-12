@@ -13,6 +13,8 @@ import {
 } from "@/services/hevy-import-persist";
 import {
   archiveImportBatchRecord,
+  getImportBatchArchivePreview,
+  STALE_HEVY_ARCHIVE,
   type ImportBatchArchivePreview,
 } from "@/services/archive";
 import { createAutomaticSafetySnapshot } from "@/services/snapshots";
@@ -103,6 +105,7 @@ export async function discardHevyHistoryImport(importEventId: string) {
 }
 
 const archivePreviewSchema = z.object({
+  membershipDigest: z.string().regex(/^[0-9a-f]{64}$/),
   importBatches: z.number().int().nonnegative(),
   importFiles: z.number().int().nonnegative(),
   workouts: z.number().int().nonnegative(),
@@ -127,14 +130,39 @@ const archivePreviewSchema = z.object({
   warnings: z.number().int().nonnegative(),
 });
 
+export async function previewHevyHistoryImportArchive(batchId: string) {
+  const user = await getCurrentUser();
+  const id = z.string().uuid().safeParse(batchId);
+  if (!id.success) return { ok: false as const, reason: "Choose a saved Hevy import." };
+  const preview = archivePreviewSchema.safeParse(
+    await getImportBatchArchivePreview(await getDb(), user.id, id.data),
+  );
+  return preview.success
+    ? { ok: true as const, preview: preview.data }
+    : { ok: false as const, reason: "This import is unavailable. Refresh the list and check again." };
+}
+
 export async function removeHevyHistoryImport(
   batchId: string,
   expectedPreview: ImportBatchArchivePreview
 ) {
-  const id = z.string().uuid().parse(batchId);
-  const expected = archivePreviewSchema.parse(expectedPreview);
   const user = await getCurrentUser();
+  const batch = z.string().uuid().safeParse(batchId);
+  const preview = archivePreviewSchema.safeParse(expectedPreview);
+  if (!batch.success || !preview.success) {
+    return { ok: false as const, reason: STALE_HEVY_ARCHIVE };
+  }
+  const id = batch.data;
+  const expected = preview.data;
   const db = await getDb();
+  // Reject an unavailable or stale import before taking a backup. The locked
+  // statement below still verifies the counts and workout membership after the backup.
+  const live = await getImportBatchArchivePreview(db, user.id, id);
+  if (!live || Object.entries(expected).some(([key, value]) =>
+    live[key as keyof ImportBatchArchivePreview] !== value
+  )) {
+    return { ok: false as const, reason: STALE_HEVY_ARCHIVE };
+  }
   const safety = await createAutomaticSafetySnapshot(
     db,
     user.id,

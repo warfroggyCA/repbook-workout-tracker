@@ -33,6 +33,7 @@ describe("ResumeWorkoutStatus", () => {
 describe("readSessionDeviceWork", () => {
   it("reads two empty, readable queues as clear", () => {
     const work = readSessionDeviceWork(OWNER, SESSION, {
+      getItem: () => null,
       storageAvailable: () => true,
       sets: () => EMPTY_SETS,
       changes: () => EMPTY_CHANGES,
@@ -41,8 +42,28 @@ describe("readSessionDeviceWork", () => {
     expect(sessionDeviceWorkIsClear(work)).toBe(true);
   });
 
+  it.each(["v1", "v2"])("withholds Up next for a scoped %s finish copy without exposing its contents", (version) => {
+    const key = `workout-tracker:finish-recovery:${version}:${OWNER}:${SESSION}`;
+    const readers = {
+      storageAvailable: () => true,
+      getItem: (name: string) => name === key ? "private synthetic note" : null,
+      sets: () => EMPTY_SETS,
+      changes: () => EMPTY_CHANGES,
+    };
+    const work = readSessionDeviceWork(OWNER, SESSION, readers);
+    expect(work.hasFinishCopy).toBe(true);
+    expect(sessionDeviceWorkIsClear(work)).toBe(false);
+    expect(JSON.stringify(work)).not.toContain("private synthetic note");
+    expect(readSessionDeviceWork(SESSION, SESSION, readers)).toEqual(NO_SESSION_DEVICE_WORK);
+    expect(readSessionDeviceWork(OWNER, OWNER, readers)).toEqual(NO_SESSION_DEVICE_WORK);
+    expect(readSessionDeviceWork(OWNER, SESSION, {
+      ...readers, getItem: () => { throw new Error("refused"); },
+    }).storageUnavailable).toBe(true);
+  });
+
   it("does not mistake refused storage for empty queues", () => {
     const work = readSessionDeviceWork(OWNER, SESSION, {
+      getItem: () => null,
       storageAvailable: () => false,
       sets: () => EMPTY_SETS,
       changes: () => EMPTY_CHANGES,
@@ -53,6 +74,7 @@ describe("readSessionDeviceWork", () => {
 
   it("fails closed when a queue reader throws", () => {
     const work = readSessionDeviceWork(OWNER, SESSION, {
+      getItem: () => null,
       storageAvailable: () => true,
       sets: () => {
         throw new Error("synthetic storage failure");

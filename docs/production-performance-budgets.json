@@ -1,5 +1,14 @@
 {
-  "schemaVersion": 4,
+  "schemaVersion": 5,
+  "routeGzipBytes": {
+    "/today": 365000,
+    "/session/[id]": 485000,
+    "/history": 370000,
+    "/coach": 340000,
+    "/program": 395000,
+    "/program/import": 445000
+  },
+  "historyViewQueries": { "calendar": 3, "exercises": 3, "insights": 4 },
   "measuredAt": "2026-07-13",
   "productionReadOnlyBaseline": {
     "dashboard": { "queries": 1, "durationMs": 321.1, "bytes": 761 },

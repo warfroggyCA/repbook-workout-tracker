@@ -24,7 +24,7 @@ import {
 import { activateProgramAtomically } from "@/services/program-activation";
 import { createAnalysisPackage } from "@/services/analysis-package";
 import { importExternalAnalysisSelection } from "@/services/external-analysis-import";
-import { getExternalAnalysisSourceBindingFreshness } from "@/services/external-analysis-validation";
+import { getExternalAnalysisSourceBindingFreshness, getExternalAnalysisSourceBindingFreshnessBatch } from "@/services/external-analysis-validation";
 import {
   externalAnalysisImportDigestSchema,
   type ExternalAnalysisImportRequest,
@@ -36,7 +36,7 @@ import {
   rejectRecommendationDecision,
   resumeRecommendationDecision,
 } from "@/services/recommendation-decisions";
-import { resolveReviewEvidence } from "@/services/review-evidence";
+import { resolveReviewEvidence, resolveReviewEvidenceBatch } from "@/services/review-evidence";
 import { captureUserSnapshot } from "@/services/snapshot-capture";
 import {
   getSnapshotRestorePreview,
@@ -48,6 +48,19 @@ import { buildJsonBackup } from "@/services/export";
 import { MemorySnapshotObjectStore } from "@/services/snapshot-store";
 import { createDataSnapshot, type SnapshotKeyring } from "@/services/snapshots";
 import { ANALYSIS_PACKAGE_SOURCE_BINDING_ENTITIES } from "@/lib/analysis-package";
+import { archiveAIHistory, getAIHistoryArchivePreview } from "@/services/ai-privacy";
+import {
+  archiveActivityRecord,
+  archiveWorkoutRecord,
+  restoreArchiveOperation,
+} from "@/services/archive";
+import { runPrivacyRetention } from "@/services/privacy-retention";
+import {
+  createPermanentDeleteGrant,
+  getPermanentDeletePreview,
+  PERMANENT_DELETE_CONFIRMATION,
+  permanentlyDeleteArchiveOperation,
+} from "@/services/permanent-delete";
 import validFixture from "../fixtures/v2/a03-typed-response.json";
 
 describe("A05 selective external-analysis Review bridge", () => {
@@ -252,6 +265,156 @@ describe("A05 selective external-analysis Review bridge", () => {
     await expect(
       importExternalAnalysisSelection(db, ownerId, conflicting, { now: new Date("2026-08-08T18:00:00.000Z") }),
     ).resolves.toMatchObject({ ok: false, reason: "conflict" });
+  }, 30_000);
+
+  it("protects external Review evidence through Coach cleanup, Undo and replay", async () => {
+    const request = await createImportRequest();
+    const now = new Date("2026-08-08T18:00:00Z");
+    const imported = await importExternalAnalysisSelection(db, ownerId, request, { now });
+    if (!imported.ok) throw new Error(imported.message);
+    const [receipt] = await db.select().from(coachingInsights);
+    const [proposal] = await db.select().from(recommendations);
+    const empty = await getAIHistoryArchivePreview(db, ownerId);
+    expect(empty).toMatchObject({ coachingInsights: 0, parsingInputs: 0 });
+    expect((await archiveAIHistory(db, ownerId, empty)).ok).toBe(false);
+    const [answer] = await db.insert(coachingInsights).values({
+      userId: ownerId, kind: "qa", contentMd: "Answer", dataDigest: { question: "Question" },
+    }).returning();
+
+    const preview = await getAIHistoryArchivePreview(db, ownerId);
+    expect(preview).toMatchObject({ coachingInsights: 1, parsingInputs: 0 });
+    const result = await archiveAIHistory(db, ownerId, preview);
+    if (!result.ok || !result.operationId) throw new Error("Missing Coach archive.");
+    const operationId = result.operationId;
+    const members = await db.query.archiveOperationRecords.findMany({
+      where: eq(schema.archiveOperationRecords.operationId, operationId),
+    });
+    expect(members.map(row => row.entityId).sort()).toEqual([operationId, answer.id].sort());
+    expect(await getPermanentDeletePreview(db, ownerId, operationId)).toMatchObject({
+      deleteCounts: { coachingInsights: 1 },
+    });
+    await runPrivacyRetention(db, now);
+    expect(await db.query.coachingInsights.findFirst({
+      where: eq(coachingInsights.id, receipt.id),
+    })).toEqual(receipt);
+    expect(await resolveReviewEvidence(db, ownerId, proposal)).toMatchObject({
+      state: "external", actionable: true,
+    });
+    expect((await restoreArchiveOperation(db, ownerId, operationId)).ok).toBe(true);
+    expect(await importExternalAnalysisSelection(db, ownerId, request, { now })).toMatchObject({
+      ok: true, replay: "idempotent_duplicate",
+    });
+    expect(await db.select().from(recommendations)).toEqual([proposal]);
+    expect(await db.query.coachingInsights.findFirst({
+      where: eq(coachingInsights.id, receipt.id),
+    })).toEqual(receipt);
+    expect(await deferRecommendationDecision(db, ownerId, {
+      recommendationId: proposal.id, expectedReviewRevision: 1, expectedDeferRevision: 0,
+      revisitOn: "2026-08-20", reason: "Review next week.",
+    })).toEqual({ ok: true });
+    expect(await resumeRecommendationDecision(db, ownerId, {
+      recommendationId: proposal.id, expectedReviewRevision: 1, expectedDeferRevision: 1,
+    })).toEqual({ ok: true });
+  }, 30_000);
+
+  async function insertWalk() {
+    const [walk] = await db.insert(healthActivities).values({
+      userId: ownerId,
+      activityType: "walk",
+      startedAt: new Date("2026-08-07T12:00:00.000Z"),
+      timezone: "America/Toronto",
+      durationSeconds: 900,
+      fingerprint: "a05-manual-walk",
+    }).returning({ id: healthActivities.id });
+    return walk.id;
+  }
+
+  async function expectPermanentDeleteBlocked(operationId: string) {
+    const preview = await getPermanentDeletePreview(db, ownerId, operationId);
+    expect(preview?.blockers).toContainEqual(
+      expect.objectContaining({ key: "external_analysis_dependency", count: 1 }),
+    );
+    expect(await createPermanentDeleteGrant(db, ownerId, operationId, "dev-login"))
+      .toMatchObject({ ok: false });
+    expect(await db.select().from(schema.permanentDeleteGrants)).toHaveLength(0);
+  }
+
+  it("protects a receipt's source workout while allowing permanent deletion of an unrelated activity", async () => {
+    const request = await createImportRequest();
+    const now = new Date("2026-08-08T18:00:00.000Z");
+    const imported = await importExternalAnalysisSelection(db, ownerId, request, { now });
+    if (!imported.ok) throw new Error(imported.message);
+    const [receipt] = await db.select().from(coachingInsights);
+    const [proposal] = await db.select().from(recommendations);
+    const digest = externalAnalysisImportDigestSchema.parse(receipt.dataDigest);
+    expect(digest.sourceBindings).toContainEqual(
+      expect.objectContaining({ entity: "workout_sessions", ids: [completedSessionId] }),
+    );
+    // The proposal cites the Program. The receipt still binds the source workout.
+    expect(proposal.evidence).toMatchObject({ sessionIds: [] });
+    const workout = await archiveWorkoutRecord(db, ownerId, completedSessionId);
+    if (!workout.ok) throw new Error(workout.reason);
+    await expectPermanentDeleteBlocked(workout.operationId);
+
+    // An activity entered after import is outside the receipt's source bindings.
+    const activity = await archiveActivityRecord(db, ownerId, await insertWalk());
+    if (!activity.ok) throw new Error(activity.reason);
+    const grant = await createPermanentDeleteGrant(
+      db, ownerId, activity.operationId, "dev-login", new Date(),
+    );
+    if (!grant.ok) throw new Error(grant.reason);
+    expect(grant.preview).toMatchObject({ blockers: [], deleteCounts: { healthActivities: 1 } });
+    const safety = await createDataSnapshot(db, ownerId, {
+      name: "A05 unrelated activity",
+      reason: "pre_permanent_delete",
+      sourceOperationId: activity.operationId,
+    }, {
+      store: new MemorySnapshotObjectStore(),
+      keyring: { currentVersion: "v1", resolve: () => Buffer.alloc(32, 77) },
+      appVersion: "a05-permanent-delete",
+    });
+    if (!safety.ok) throw new Error(safety.reason);
+    const deleted = await permanentlyDeleteArchiveOperation(
+      db, ownerId, activity.operationId, grant.token, PERMANENT_DELETE_CONFIRMATION, safety.snapshotId,
+    );
+    if (!deleted.ok) throw new Error(deleted.reason);
+    expect(await db.select().from(healthActivities)).toHaveLength(0);
+    expect(await db.query.workoutSessions.findFirst({
+      where: eq(workoutSessions.id, completedSessionId),
+    })).toMatchObject({ archivedAt: expect.any(Date), archiveOperationId: workout.operationId });
+    expect(await db.select().from(coachingInsights)).toEqual([receipt]);
+    expect(await db.select().from(recommendations)).toEqual([proposal]);
+    await expect(buildJsonBackup(db, ownerId, undefined, { appVersion: "a05-permanent-delete" }))
+      .resolves.toMatchObject({ schemaVersion: "38" });
+    expect(await restoreArchiveOperation(db, ownerId, workout.operationId)).toMatchObject({ ok: true });
+    expect(await importExternalAnalysisSelection(db, ownerId, request, { now })).toMatchObject({
+      ok: true, replay: "idempotent_duplicate",
+    });
+    expect(await db.select().from(recommendations)).toEqual([proposal]);
+  }, 30_000);
+
+  it("protects a bound activity even when only observations were imported", async () => {
+    const activityId = await insertWalk();
+    const request = await createImportRequest("training_consistency");
+    request.selections.proposalIds = [];
+    const imported = await importExternalAnalysisSelection(db, ownerId, request, {
+      now: new Date("2026-08-08T18:00:00.000Z"),
+    });
+    if (!imported.ok) throw new Error(imported.message);
+    const [receipt] = await db.select().from(coachingInsights);
+    const digest = externalAnalysisImportDigestSchema.parse(receipt.dataDigest);
+    expect(digest.sourceBindings).toContainEqual(
+      expect.objectContaining({ entity: "health_activities", ids: [activityId] }),
+    );
+    expect(await db.select().from(recommendations)).toHaveLength(0);
+    const archived = await archiveActivityRecord(db, ownerId, activityId);
+    if (!archived.ok) throw new Error(archived.reason);
+    await expectPermanentDeleteBlocked(archived.operationId);
+    expect(await restoreArchiveOperation(db, ownerId, archived.operationId)).toMatchObject({ ok: true });
+    expect(await db.select().from(coachingInsights)).toEqual([receipt]);
+    expect(await db.query.healthActivities.findFirst({
+      where: eq(healthActivities.id, activityId),
+    })).toMatchObject({ archivedAt: null, archiveOperationId: null });
   }, 30_000);
 
   it("keeps ownership fail-closed and rolls every write back on an interrupted import", async () => {
@@ -623,6 +786,115 @@ describe("A05 selective external-analysis Review bridge", () => {
       expectedReviewRevision: 1,
       expectedDeferRevision: 2,
     })).resolves.toEqual({ ok: true });
+  }, 30_000);
+
+  it("bounds review reads for a complete external response", async () => {
+    const request = await createImportRequest();
+    request.response.proposedActions = Array.from({ length: 25 }, (_, index) => ({
+      ...request.response.proposedActions[0]!,
+      id: `proposal-sibling-${index}`,
+    }));
+    request.selections.proposalIds = request.response.proposedActions.map((item) => item.id);
+    const imported = await importExternalAnalysisSelection(
+      db, ownerId, request, { now: new Date("2026-08-08T18:00:00.000Z") },
+    );
+    if (!imported.ok) throw new Error(imported.message);
+    const candidates = await db.select().from(recommendations);
+    expect(candidates).toHaveLength(25);
+    let reads = 0;
+    const measured = drizzle(client, { schema, logger: { logQuery() { reads += 1; } } });
+    await expect(resolveReviewEvidenceBatch(measured, ownerId, [])).resolves.toEqual(new Map());
+    await expect(getExternalAnalysisSourceBindingFreshnessBatch(measured, ownerId, [])).resolves.toEqual([]);
+    expect(reads).toBe(0);
+    const results = await resolveReviewEvidenceBatch(measured, ownerId, candidates);
+    expect(results.size).toBe(25);
+    for (const result of results.values()) {
+      expect(result).toMatchObject({ state: "external", actionable: true });
+    }
+    const pendingReads = reads;
+    const receipt = await db.query.coachingInsights.findFirst({
+      where: eq(coachingInsights.id, imported.importId),
+    });
+    const digest = externalAnalysisImportDigestSchema.parse(receipt?.dataDigest);
+    reads = 0;
+    const sources = Array.from({ length: 20 }, () => ({
+      bindings: digest.sourceBindings,
+      expectedSourceEvidenceRevision: digest.package.sourceEvidenceRevision,
+    }));
+    const checks = await getExternalAnalysisSourceBindingFreshnessBatch(measured, ownerId, sources);
+    expect(checks).toEqual(sources.map(() => ({ ok: true })));
+    // Receipt lookup, owner + Program, source rows and final revision check.
+    expect(pendingReads).toBe(4);
+    expect(reads).toBe(3);
+
+    // A hit for another receipt cannot validate malformed, stale or altered data.
+    const valid = sources[0]!;
+    const changedHash = structuredClone(valid);
+    changedHash.bindings[0]!.contentHashes[0]!.hash = "f".repeat(64);
+    const changedToken = structuredClone(valid);
+    changedToken.bindings.find((binding) => binding.versionTokens)!.versionTokens![0]!.token = "0";
+    const changedRevision = structuredClone(valid);
+    const workout = changedRevision.bindings.find((binding) => binding.entity === "workout_sessions")!;
+    workout.revisions![0]!.revision += 1;
+    const changedProgram = structuredClone(valid);
+    changedProgram.bindings = changedProgram.bindings.filter((binding) => binding.entity !== "programs");
+    const mixed = [
+      valid,
+      changedProgram,
+      { ...valid, bindings: [{ entity: "other" }] },
+      changedHash,
+      { ...valid, expectedSourceEvidenceRevision: "123456789" },
+      changedToken,
+      changedRevision,
+      valid,
+    ];
+    reads = 0;
+    await expect(getExternalAnalysisSourceBindingFreshnessBatch(measured, ownerId, mixed)).resolves.toEqual([
+      { ok: true }, { ok: false, reason: "stale_program" },
+      { ok: false, reason: "invalid_manifest" },
+      { ok: false, reason: "stale_evidence" }, { ok: false, reason: "stale_evidence" },
+      { ok: false, reason: "stale_evidence" }, { ok: false, reason: "stale_evidence" },
+      { ok: true },
+    ]);
+    expect(reads).toBeLessThanOrEqual(3);
+    const forged = structuredClone(candidates);
+    forged[0]!.evidence.externalAnalysis!.citedEvidenceIds = [crypto.randomUUID()];
+    forged[1]!.evidence.externalAnalysis!.responseDigest = "f".repeat(64);
+    forged[2]!.evidence.externalAnalysis!.proposalId = forged[3]!.evidence.externalAnalysis!.proposalId;
+    forged[3]!.insightId = crypto.randomUUID();
+    const assessments = await resolveReviewEvidenceBatch(measured, ownerId, forged);
+    for (const [index, candidate] of forged.entries()) {
+      expect(assessments.get(candidate.id)?.actionable).toBe(index >= 4);
+    }
+    const incomplete = structuredClone(candidates[0]!);
+    Reflect.deleteProperty(incomplete.evidence.externalAnalysis!, "citedEvidenceIds");
+    const incompleteBatch = await resolveReviewEvidenceBatch(measured, ownerId, [
+      incomplete, candidates[1]!,
+    ]);
+    expect(incompleteBatch.get(incomplete.id)?.actionable).toBe(false);
+    expect(incompleteBatch.get(candidates[1]!.id)?.actionable).toBe(true);
+
+    // Two claims for the same recommendation cannot borrow each other's receipt.
+    const original = candidates[1]!;
+    const conflicting = forged[1]!;
+    const sibling = candidates[4]!;
+    for (const pair of [[original, conflicting], [conflicting, original]]) {
+      reads = 0;
+      const result = await resolveReviewEvidenceBatch(measured, ownerId, [...pair, sibling]);
+      expect(result.get(original.id)).toMatchObject({
+        state: "unsupported", actionable: false, metadata: null, links: [],
+      });
+      expect(result.get(sibling.id)).toMatchObject({ state: "external", actionable: true });
+      expect(reads).toBe(4);
+    }
+    const other = await resolveReviewEvidenceBatch(measured, crypto.randomUUID(), candidates);
+    expect([...other.values()].every((item) => !item.actionable)).toBe(true);
+
+    // A later invocation must see new owner evidence, even for identical requests.
+    await db.update(workoutSessions).set({ historyRevision: 1 })
+      .where(eq(workoutSessions.id, completedSessionId));
+    const stale = await resolveReviewEvidenceBatch(measured, ownerId, candidates);
+    expect([...stale.values()].every((item) => item.state === "stale" && !item.actionable)).toBe(true);
   }, 30_000);
 
   it("keeps sibling proposals actionable after a decision from the same import", async () => {

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, FilePenLine, RotateCcw, WifiOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -49,6 +50,7 @@ export function SimulationRunner({
   ownerId: string;
   simulationId: string;
 }) {
+  const router = useRouter();
   const [workspace, setWorkspace] = useState<SimulationWorkspace | null>(null);
   const [loadState, setLoadState] = useState<"loading" | "missing" | "ready">("loading");
   const [error, setError] = useState<string | null>(null);
@@ -139,7 +141,7 @@ export function SimulationRunner({
           capturedAtISO: new Date().toISOString(),
         }),
       );
-      window.location.assign("/today?contextualNote=simulation");
+      router.push("/today?contextualNote=simulation");
     } catch {
       setError(
         "This text could not be handed to the real note composer. It remains in Simulation and was not saved as a real record.",

@@ -9,22 +9,28 @@ export function occurrenceTitle(occurrence: TodayData["inProgressOccurrences"][n
       occurrence.label ? ` — ${occurrence.label}` : ""
     }`;
   }
-  return `${occurrence.plannedExerciseName ?? "Exercise"} · set ${
-    occurrence.kindOrdinal + 1
-  }`;
+  const exercise = occurrence.plannedExerciseName ?? "Exercise";
+  return occurrence.workingSetLabel ? `${exercise} · ${occurrence.workingSetLabel}` : exercise;
 }
 
 export function occurrencePrescription(
   occurrence: TodayData["inProgressOccurrences"][number],
   { includeRest = true }: { includeRest?: boolean } = {},
 ) {
+  // An added set may retain the preceding load under an older equipment
+  // setup. Only the set editor can verify it as a starting weight.
+  if (occurrence.origin === "ad_hoc") {
+    return includeRest && occurrence.plannedRestSec != null
+      ? `Added to this workout · ${occurrence.plannedRestSec}s rest after`
+      : "Added to this workout";
+  }
   const details: string[] = [];
   if (occurrence.plannedRepsMin != null) {
     details.push(
       occurrence.plannedRepsMax != null &&
         occurrence.plannedRepsMax !== occurrence.plannedRepsMin
         ? `${occurrence.plannedRepsMin}–${occurrence.plannedRepsMax} reps`
-        : `${occurrence.plannedRepsMin} reps`,
+        : `${occurrence.plannedRepsMin} ${occurrence.plannedRepsMin === 1 ? "rep" : "reps"}`,
     );
   }
   if (occurrence.plannedLoad != null && occurrence.plannedLoadUnit) {
@@ -35,9 +41,9 @@ export function occurrencePrescription(
     details.push(occurrence.plannedLoadText);
   }
   if (occurrence.groupRound != null) {
-    details.push(
-      `group round ${occurrence.groupRound}, member ${(occurrence.groupMemberOrderIdx ?? 0) + 1}`,
-    );
+    const member = occurrence.groupMemberOrderIdx == null
+      ? "" : `, member ${occurrence.groupMemberOrderIdx + 1}`;
+    details.push(`group round ${occurrence.groupRound}${member}`);
   }
   if (includeRest && occurrence.plannedRestSec != null) {
     details.push(`${occurrence.plannedRestSec}s rest after`);
@@ -46,14 +52,23 @@ export function occurrencePrescription(
 }
 
 export function resumeUpNext(occurrence: TodayData["inProgressOccurrences"][number]) {
+  // Added sets can start from the preceding performed weight. Only a frozen
+  // planned occurrence can describe the Program, and only for its own movement.
+  const matches = occurrence.kind === "day_warmup"
+    ? occurrence.currentExerciseId == null && occurrence.plannedExerciseId == null
+    : occurrence.currentExerciseId != null && occurrence.currentExerciseId === occurrence.plannedExerciseId;
+  let detail: string | null = null;
+  if (occurrence.origin === "ad_hoc") {
+    detail = occurrencePrescription(occurrence, { includeRest: false });
+  } else if (occurrence.origin === "planned" && matches) {
+    const target = occurrencePrescription(occurrence, { includeRest: false });
+    if (target) detail = `Plan · ${target}`;
+  }
   return {
     title: occurrenceTitle({
       ...occurrence,
       plannedExerciseName: occurrence.currentExerciseName ?? occurrence.plannedExerciseName,
     }),
-    // Frozen targets belong to the planned movement, never its replacement.
-    detail: occurrence.currentExerciseId === occurrence.plannedExerciseId
-      ? occurrencePrescription(occurrence, { includeRest: false }) || null
-      : null,
+    detail,
   };
 }

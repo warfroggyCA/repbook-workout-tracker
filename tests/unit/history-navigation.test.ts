@@ -11,23 +11,82 @@ import {
   parseHistoryView,
   parseHistoryExerciseEvidenceTier,
   parseHistoryExerciseId,
+  parseHistoryEvidencePage,
   historyCalendarWindow,
+  historyReturnContext,
+  reviewDecisionAnchor,
 } from "@/lib/history-navigation";
 
 describe("history navigation", () => {
+  it("returns only to the exact Coach decision, never an arbitrary fragment", () => {
+    const id = "a0000000-0000-4000-8000-000000000001";
+    expect(reviewDecisionAnchor(id.toUpperCase())).toBe("recommendation-" + id);
+    for (const value of [null, undefined, "", "wrong", id + "#another", id + "/workout", "https://example.com/" + id]) {
+      expect(reviewDecisionAnchor(value)).toBeNull();
+    }
+  });
+
+  it("retains a bounded set page through source and return links only in Exercises", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const context = {
+      range: "all", view: "exercises", exerciseId: id, evidenceTier: "manual", evidencePage: `older.${id}`,
+    } as const;
+    expect(parseHistoryEvidencePage([`newer.${id}`, "other"])).toBe(`newer.${id}`);
+    for (const input of ["", "older.-1", `after.${id}`, `older.${id}#x`, "newer.example.com"]) {
+      expect(parseHistoryEvidencePage(input)).toBeNull();
+    }
+    const source = buildWorkoutHistoryHref(id, context, `history-set-${id}`);
+    expect(source).toContain(`evidencePage=older.${id}&returnRow=history-set-${id}`);
+    const back = buildHistoryHref(context, { returnRow: `history-set-${id}` });
+    expect(historyReturnContext(back)).toMatchObject(context);
+    expect(back).toContain(`evidencePage=older.${id}#history-set-${id}`);
+    expect(buildHistoryHref({ ...context, view: "calendar" })).not.toContain("evidencePage");
+  });
+
   it("bounds each calendar view to the dates it renders", () => {
     expect(historyCalendarWindow("week", "2026-07-13")).toEqual({
-      start: "2026-07-13",
-      end: "2026-07-19",
+      start: "2026-07-12",
+      end: "2026-07-18",
     });
     expect(historyCalendarWindow("month", "2026-07-13")).toEqual({
-      start: "2026-06-29",
-      end: "2026-08-09",
+      start: "2026-06-28",
+      end: "2026-08-08",
+    });
+    expect(historyCalendarWindow("week", "2026-01-01")).toEqual({
+      start: "2025-12-28",
+      end: "2026-01-03",
+    });
+    expect(historyCalendarWindow("month", "2026-11-01")).toEqual({
+      start: "2026-11-01",
+      end: "2026-12-12",
     });
     expect(historyCalendarWindow("year", "2026-07-13")).toEqual({
       start: "2026-01-01",
       end: "2026-12-31",
     });
+  });
+  it("returns to the same exercise row without changing active filters", () => {
+    const id = "f1728232-4fae-4e62-8e37-0cf4aa277ff9";
+    const context = { range: "all", view: "exercises", evidenceTier: "legacy" } as const;
+    const base = buildHistoryHref(context);
+    for (const type of ["set", "trend", "best", "comparison"]) {
+      const returnRow = `history-${type}-${id}`;
+      const source = buildWorkoutHistoryHref("workout", context, returnRow);
+      expect(source).toContain(`&returnRow=${returnRow}`);
+      expect(source.includes(`#performed-set-${id}`)).toBe(type === "set");
+      const url = buildHistoryHref(context, { returnRow });
+      expect(url).toBe(`${base}#${returnRow}`);
+      expect(historyReturnContext(url)).toMatchObject(context);
+    }
+    for (const returnRow of ["/today", `history-set-${id}#other`, "history-set-NaN", `other-${id}`]) {
+      expect(buildHistoryHref(context, { returnRow })).toBe(base);
+      expect(buildWorkoutHistoryHref("workout", context, returnRow)).toBe(
+        buildWorkoutHistoryHref("workout", context),
+      );
+    }
+    expect(buildHistoryHref({ range: "all" }, {
+      focusCalendar: true, returnRow: `history-set-${id}`,
+    })).toBe("/history?range=all#history-calendar");
   });
   it("accepts only supported calendar views", () => {
     expect(parseHistoryCalendarView("week")).toBe("week");

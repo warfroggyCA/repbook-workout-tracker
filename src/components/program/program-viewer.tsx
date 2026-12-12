@@ -1,15 +1,17 @@
 "use client";
 import { FroggyFormDemoProvider, FroggyFormDemoTrigger, FroggyFormDemoPanel } from "@/components/exercises/froggy-form-demo";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { Menu } from "@base-ui/react/menu";
 import Link from "next/link";
-import { ChevronDown, FilePenLine, Pencil, Play, Upload } from "lucide-react";
+import { Activity, CalendarDays, ChevronDown, FilePenLine, Library, Pencil, Play, Upload } from "lucide-react";
 import { ExerciseFamilyIcon } from "@/components/exercises/exercise-family-icon";
 import { ProgramDayTabs } from "@/components/program/program-day-tabs";
 import { DayMuscleSummary } from "@/components/muscle-map/day-muscle-summary";
 import { programMuscleWork } from "@/lib/muscle-coverage";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import type { ProgramPresentation } from "@/lib/program-presentation";
 import { formatRestTime } from "@/lib/rest-time";
 import { ContextualNoteScope } from "@/components/contextual-notes/contextual-note-scope";
@@ -24,21 +26,89 @@ function progressionLabel(rule: string) {
     : "Hold targets";
 }
 
+const programLinks = [
+  { href: "/program/library", label: "Programs", icon: Library },
+  { href: "/program/schedule", label: "Schedule", icon: CalendarDays },
+  { href: "/program/muscles", label: "Muscle map", icon: Activity },
+  { href: "/program/import", label: "Import routine", icon: Upload },
+] as const;
+
+const menuItemClass = "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium outline-none data-highlighted:bg-muted [&_svg]:size-4 [&_svg]:shrink-0";
+
+function ProgramActions() {
+  return (
+    <>
+      <Menu.Root>
+        <Menu.Trigger
+          aria-label="More Program actions"
+          className={cn(buttonVariants({ variant: "outline", size: "touch" }), "gap-1 px-2 sm:px-3")}
+        >
+          More <ChevronDown aria-hidden="true" />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Positioner align="end" sideOffset={6} className="z-50">
+            <Menu.Popup
+              aria-label="Program actions"
+              className="max-h-[var(--available-height)] w-56 max-w-[var(--available-width)] overflow-y-auto overscroll-contain rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg outline-none"
+            >
+              <Menu.Item
+                className={menuItemClass}
+                data-testid="contextual-note-trigger"
+                onClick={openContextualNoteComposer}
+              >
+                <FilePenLine aria-hidden="true" /> Add note
+              </Menu.Item>
+              {programLinks.map(({ href, label, icon: Icon }) => (
+                <Menu.LinkItem
+                  key={href}
+                  render={<Link href={href} prefetch={false} />}
+                  className={menuItemClass}
+                  closeOnClick
+                >
+                  <Icon aria-hidden="true" /> {label}
+                </Menu.LinkItem>
+              ))}
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
+      <noscript>
+        <nav aria-label="Program actions" className="col-span-full flex flex-wrap gap-3">
+          {programLinks.map(({ href, label }) => (
+            <a key={href} href={href} className="underline">{label}</a>
+          ))}
+        </nav>
+      </noscript>
+    </>
+  );
+}
+
 export function ProgramViewer({
   presentation,
   initialSelectedId,
   editorEnabled,
+  dayDetails,
 }: {
   presentation: ProgramPresentation;
   initialSelectedId: string;
   editorEnabled: boolean;
+  dayDetails?: ReactNode[];
 }) {
   const muscleWork = useMemo(
     () => programMuscleWork(presentation),
     [presentation],
   );
   const [selectedId, setSelectedId] = useState(initialSelectedId);
+  const daySelector = useRef<HTMLDivElement>(null);
+  const dayPanel = useRef<HTMLElement>(null);
   const selectDay = useCallback((lineageId: string) => {
+    // If the selector is pinned, show the next day's heading under it
+    // instead of landing halfway through a different exercise list.
+    if (daySelector.current && dayPanel.current) {
+      const offset = dayPanel.current.getBoundingClientRect().top -
+        daySelector.current.getBoundingClientRect().bottom;
+      if (offset < -1) window.scrollBy(0, offset);
+    }
     setSelectedId(lineageId);
   }, []);
   const selectedIndex = Math.max(
@@ -109,49 +179,33 @@ export function ProgramViewer({
   return (
     <div className="mx-auto max-w-5xl">
       <ContextualNoteScope value={contextualNoteScope} />
-      <header className="mb-5 grid items-end gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,28rem),1fr))]">
-        <div className="min-w-0">
-          <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-            Active program
-          </p>
-          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
-            <h1 className="min-w-0 max-w-full text-2xl font-semibold tracking-tight [overflow-wrap:anywhere] sm:text-3xl">
-              {presentation.program.name}
-            </h1>
-            <Badge className="shrink-0" variant="outline">
-              v{presentation.version.versionNo}
-            </Badge>
+      <header className="mb-1 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_17rem]">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+              Active program
+            </p>
+            <Badge variant="outline">v{presentation.version.versionNo}</Badge>
           </div>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight [overflow-wrap:anywhere] sm:text-3xl">
+            {presentation.program.name}
+          </h1>
         </div>
-        <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr))]">
+        <div className="grid min-w-0 flex-[1_1_16rem] grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex-none">
           <Button
-            type="button"
-            className="min-h-11 min-w-0 whitespace-normal"
-            variant="outline"
-            data-testid="contextual-note-trigger"
-            onClick={openContextualNoteComposer}
-          >
-            <FilePenLine /> Add note
-          </Button>
-          <Button
-            className="min-h-11 min-w-0 whitespace-normal"
-            variant="outline"
-            render={<Link href="/program/import" />}
-            nativeButton={false}
-          >
-            <Upload /> Import routine
-          </Button>
-          <Button
-            className="min-h-11 min-w-0 whitespace-normal"
+            size="touch"
+            className="min-w-0 px-2 sm:px-4"
             render={<Link href="/today" />}
             nativeButton={false}
           >
-            <Play /> Train today
+            <Play aria-hidden="true" className="hidden min-[400px]:block" />
+            Train today
           </Button>
+          <ProgramActions />
         </div>
       </header>
 
-      <div className="mb-4">
+      <div ref={daySelector} className="sticky top-[env(safe-area-inset-top)] z-20 bg-background py-2">
         <ProgramDayTabs
           days={presentation.days}
           activeId={selected.lineageId}
@@ -162,7 +216,13 @@ export function ProgramViewer({
         />
       </div>
 
-      <section className="overflow-hidden rounded-2xl border bg-card shadow-[var(--shadow-soft)]">
+      <section
+        ref={dayPanel}
+        id="program-day-panel"
+        role="tabpanel"
+        aria-labelledby={`program-day-tab-${selected.lineageId}`}
+        className="overflow-hidden [overflow-wrap:anywhere] rounded-2xl border bg-card shadow-[var(--shadow-soft)]"
+      >
         <header className="border-b px-4 py-4 sm:px-5">
           <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -177,7 +237,8 @@ export function ProgramViewer({
             </div>
             {editorEnabled && (
               <Button
-                className="min-h-11 shrink-0 self-end sm:self-auto"
+                className="max-w-full self-end sm:self-auto"
+                size="touch"
                 variant="outline"
                 render={
                   <Link
@@ -293,6 +354,7 @@ export function ProgramViewer({
           })}
         </div>
       </section>
+      {dayDetails?.[selectedIndex]}
     </div>
   );
 }

@@ -157,6 +157,23 @@ describe("History equipment presentation", () => {
     })).toContain("individual cable settings are unknown");
   });
 
+  it("preserves a historical total when the full pin search would exceed its budget", () => {
+    expect(formatHistoryPerformedSetup({
+      weight: 0, weightUnit: "lb", loadEntryMeaning: "combined_stacks",
+      equipmentSnapshot: {
+        id: "50000000-0000-4000-8000-000000000002", equipmentLabel: "Many pins", attachmentLabel: null,
+        geometrySnapshot: {
+          version: 1, kind: "cable_machine", geometryCertainty: "known", stackCount: 2,
+          topology: "independent_per_stack", displayedUnit: "lb",
+          ratioStatus: "unknown", ratioNumerator: null, ratioDenominator: null,
+          stackSteps: [1, 2].flatMap((stackIndex) => Array.from({ length: 400 }, (_, stepIndex) => ({
+            stackIndex, stepIndex, displayedLoad: stepIndex, positionLabel: null,
+          }))),
+        },
+      },
+    })).toBe("The total weight was saved, but the individual cable settings are unknown.");
+  });
+
   it("keeps unknown and impossible historical setups explicitly unknown", () => {
     expect(formatHistoryPerformedSetup({
       weight: 24,

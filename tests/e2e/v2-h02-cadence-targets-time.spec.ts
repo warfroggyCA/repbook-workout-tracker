@@ -122,19 +122,19 @@ test("keeps calendar cadence and planned-set outcomes separate and trustworthy",
   await page.goto(`/history/${V2_H02_IDS.firstSession}`);
   await applyEnlargedText(page, narrowMobile);
   await expect(page.getByText(/1 at target · 1 below target/).first()).toBeVisible();
-  await expect(page.getByText("Planned target: below", { exact: true })).toBeVisible();
-  await expect(page.getByText("Planned target: at", { exact: true })).toBeVisible();
+  await expect(page.getByText("Below target", { exact: true })).toBeVisible();
+  await expect(page.getByText("At target", { exact: true })).toBeVisible();
   if (narrowMobile) await expectNoHorizontalOverflow(page);
 
   await page.goto(`/history/${V2_H02_IDS.dateOnlySession}`);
   await applyEnlargedText(page, narrowMobile);
   await expect(page.getByText(/Time and duration unknown/)).toBeVisible();
   await expect(
-    page.getByText(/1 planned set could not be compared because details are missing/).first(),
+    page.getByText(/1 planned set could not be assessed against a target/).first(),
   ).toBeVisible();
   await expect(page.getByText(/2 working sets/)).toBeVisible();
-  await expect(page.getByText("Planned target: unknown", { exact: true })).toHaveCount(1);
-  await expect(page.getByText(/^Planned target:/)).toHaveCount(1);
+  await expect(page.getByText("Target comparison unavailable", { exact: true })).toHaveCount(1);
+  await expect(page.getByText(/^(At target|Below target|Above target|Target comparison unavailable)$/)).toHaveCount(1);
   if (narrowMobile) await expectNoHorizontalOverflow(page);
 
   await page.goto("/coach");

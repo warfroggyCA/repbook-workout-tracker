@@ -15,10 +15,14 @@ import {
   type SetLoadEntryMeaning,
 } from "@/lib/set-metric-semantics";
 import {
+  resolvePreviousSetComparison,
+  type PreviousSetComparisonReason,
   resolveSetStartingLoad,
+  resolveSetStartingReps,
   type SetStartingLoadPreview,
 } from "@/lib/set-starting-load";
 import type { LoadUnit } from "@/lib/units";
+import { workingSetOccurrenceOrderIsEligible } from "@/lib/session-occurrences";
 import type {
   PreviousComparableSetEvidence,
   PreviousComparableSetResult,
@@ -65,25 +69,15 @@ export type ActiveWorkoutQueueItem = {
   isNext: boolean;
 };
 
-export type ActiveWorkoutRecoveryItem = {
-  kind:
-    | "failed_set"
-    | "unreadable_recorded_work"
-    | "occurrence_queue_error"
-    | "unresolved_exercise_skip";
-  count: number;
-  sessionExerciseId: string | null;
-  label: string;
-};
+export type ActiveWorkoutRecoveryItem = { label: string } & (
+  | { kind: "failed_set"; clientKey: string; sessionExerciseId: string }
+  | { kind: "failed_change"; clientKey: string }
+  | { kind: "unreadable_recorded_work" | "occurrence_queue_error" }
+  | { kind: "unresolved_exercise_skip"; sessionExerciseId: string }
+);
 
 export type ActiveWorkoutComparableUnavailableReason =
-  | Extract<
-      PreviousComparableSetResult,
-      { status: "unavailable" }
-    >["reason"]
-  | "comparison_loading"
-  | "incompatible_load_entry_meaning"
-  | "no_comparable_set_for_position"
+  | PreviousSetComparisonReason
   | "no_current_working_set";
 
 export type ActiveWorkoutInputDefaults = {
@@ -149,7 +143,7 @@ export type ActiveWorkoutViewModel = {
 export type ActiveWorkoutViewModelInput = {
   guidance: SessionGuidanceProjection;
   exercises: SessionExerciseData[];
-  occurrences: SessionOccurrenceData[];
+  occurrences: SessionOccurrenceData[] | ReturnType<typeof indexExerciseOccurrences>;
   unit: LoadUnit;
   loadEntryMeaningByExerciseId?: Record<string, SetLoadEntryMeaning | null>;
   comparisonUnavailableByExerciseId?: Record<string, boolean>;
@@ -160,6 +154,14 @@ export type ActiveWorkoutViewModelInput = {
   unreadableRecordedWork?: boolean;
   occurrenceQueueError?: boolean;
   unresolvedExerciseSkip?: boolean;
+  skipRecoveryExerciseId?: string | null;
+  failedSetCopies?: ReadonlyArray<{
+    clientKey: string;
+    sessionExerciseId: string;
+    exerciseName: string;
+    setNo: number;
+  }>;
+  failedWorkoutChanges?: ReadonlyArray<{ clientKey: string; label: string; status: string }>;
 };
 
 function inputDefaults(
@@ -173,13 +175,6 @@ function inputDefaults(
     metricType: exercise.metricType ?? "weight_reps",
     loadSemantics: exercise.loadSemantics,
   });
-  const precedingSet = [...exercise.sets]
-    .filter((set) => set.setNo < action.planned.setNumber)
-    .sort((left, right) => right.setNo - left.setNo)[0] ?? null;
-  const recordsRepetitions =
-    metricType === "weight_reps" ||
-    metricType === "reps" ||
-    metricType === "assisted_reps";
   return {
     metricType,
     load: resolveSetStartingLoad({
@@ -192,19 +187,10 @@ function inputDefaults(
       comparisonTemporarilyUnavailable:
         input.comparisonUnavailableByExerciseId?.[exercise.id] === true,
     }),
-    reps: recordsRepetitions
-      ? precedingSet?.reps ??
-        action.planned.repsMax ??
-        action.planned.repsMin ??
-        exercise.targetRepsMax ??
-        exercise.targetRepsMin ??
-        8
-      : null,
+    reps: resolveSetStartingReps(exercise, action.planned.setNumber, metricType, occurrence),
     distanceKm: null,
     durationSeconds: null,
-    note: exercise.modificationType === "substituted"
-      ? ""
-      : exercise.setNotes[action.planned.setNumber - 1] ?? "",
+    note: "",
   };
 }
 
@@ -234,6 +220,7 @@ function currentActionBlockingReason(
 function previousComparableProjection(
   action: SessionGuidanceFocusAction | null,
   exercise: SessionExerciseData | null,
+  occurrence: SessionOccurrenceData | null,
   input: ActiveWorkoutViewModelInput,
 ): ActiveWorkoutViewModel["previousComparable"] {
   const sessionExerciseId = exercise?.id ?? null;
@@ -246,59 +233,21 @@ function previousComparableProjection(
       reason: "no_current_working_set",
     };
   }
-  if (input.comparisonUnavailableByExerciseId?.[exercise.id] === true) {
-    return {
-      state: "temporarily_unavailable",
-      sessionExerciseId,
-      set: null,
-      source: null,
-      reason: "comparison_loading",
-    };
-  }
-  const comparable = exercise.previousComparable;
-  if (comparable?.status !== "available") {
-    return {
-      state: "unavailable",
-      sessionExerciseId,
-      set: null,
-      source: null,
-      reason: comparable?.reason ?? "no_comparable_history",
-    };
-  }
-  const loadEntryMeaning =
-    input.loadEntryMeaningByExerciseId?.[exercise.id] ?? null;
-  const semanticsMatch =
-    comparable.semantics.metricType !== "weight_reps" &&
-      comparable.semantics.metricType !== "assisted_reps"
-      ? true
-      : comparable.semantics.loadEntryMeaning === loadEntryMeaning;
-  if (!semanticsMatch) {
-    return {
-      state: "unavailable",
-      sessionExerciseId,
-      set: null,
-      source: null,
-      reason: "incompatible_load_entry_meaning",
-    };
-  }
-  const comparableSet = comparable.sets.find(
-    (set) => set.setNo === action.planned.setNumber,
-  ) ?? comparable.sets.at(-1) ?? null;
-  return comparableSet == null
-    ? {
-        state: "unavailable",
-        sessionExerciseId,
-        set: null,
-        source: comparable.source,
-        reason: "no_comparable_set_for_position",
-      }
-    : {
-        state: "available",
-        sessionExerciseId,
-        set: comparableSet,
-        source: comparable.source,
-        reason: null,
-      };
+  const comparison = resolvePreviousSetComparison({
+    exercise,
+    setNumber: action.planned.setNumber,
+    unit: input.unit,
+    loadEntryMeaning: input.loadEntryMeaningByExerciseId?.[exercise.id] ?? null,
+    occurrence,
+    comparisonTemporarilyUnavailable: input.comparisonUnavailableByExerciseId?.[exercise.id],
+  });
+  return {
+    state: comparison.status === "loading" ? "temporarily_unavailable" : comparison.status,
+    sessionExerciseId,
+    set: comparison.set,
+    source: comparison.source,
+    reason: comparison.reason,
+  };
 }
 
 function actionOccurrenceId(action: SessionGuidanceFocusAction | null) {
@@ -386,25 +335,71 @@ function equipmentCueChanged(
     current.attachmentLabel !== upcoming.attachmentLabel;
 }
 
-function queueOrder(
-  exercise: SessionExerciseData,
-  occurrences: SessionOccurrenceData[],
+// Use the frozen working-set sequence for queue order, but keep the original
+// occurrence order and identities inside each card. Warm-ups never rank a lift.
+export function indexExerciseOccurrences(occurrences: SessionOccurrenceData[]) {
+  const index = new Map<string, {
+    firstWorkingSequence: number;
+    workingOccurrences: SessionOccurrenceData[];
+    exerciseWarmups: SessionOccurrenceData[];
+  }>();
+  for (const occurrence of occurrences) {
+    const { sessionExerciseId, kind } = occurrence;
+    if (sessionExerciseId == null || kind === "day_warmup") continue;
+    let rows = index.get(sessionExerciseId);
+    if (!rows) {
+      rows = {
+        firstWorkingSequence: Number.POSITIVE_INFINITY,
+        workingOccurrences: [],
+        exerciseWarmups: [],
+      };
+      index.set(sessionExerciseId, rows);
+    }
+    if (kind === "working_set") {
+      rows.firstWorkingSequence = Math.min(rows.firstWorkingSequence, occurrence.sequenceIdx);
+      rows.workingOccurrences.push(occurrence);
+    } else if (kind === "exercise_warmup") {
+      rows.exerciseWarmups.push(occurrence);
+    }
+  }
+  return { all: occurrences, byExercise: index };
+}
+
+// Re-evaluate order when the ledger or the local outbox changes. Eligibility
+// must still see all exercises, including other members of a group.
+export function nextExerciseActions(
+  ledger: ReturnType<typeof indexExerciseOccurrences>,
+  locallyRecordedOccurrenceIds: ReadonlySet<string>,
 ) {
-  return occurrences
-    .filter(
-      (occurrence) =>
-        occurrence.sessionExerciseId === exercise.id &&
-        occurrence.kind === "working_set",
-    )
-    .reduce(
-      (earliest, occurrence) => Math.min(earliest, occurrence.sequenceIdx),
-      Number.POSITIVE_INFINITY,
+  const actions = new Map<string, {
+    pending: SessionOccurrenceData;
+    loggable: SessionOccurrenceData | null;
+    preparation: SessionOccurrenceData | null;
+  }>();
+  for (const [exerciseId, rows] of ledger.byExercise) {
+    const pending = rows.workingOccurrences.find((row) =>
+      row.outcome === "pending" && !locallyRecordedOccurrenceIds.has(row.id),
     );
+    if (!pending) continue;
+    actions.set(exerciseId, {
+      pending,
+      loggable: workingSetOccurrenceOrderIsEligible(
+        pending, ledger.all, locallyRecordedOccurrenceIds,
+      ) ? pending : null,
+      preparation: rows.exerciseWarmups.find((row) =>
+        row.outcome === "pending" && row.sequenceIdx < pending.sequenceIdx,
+      ) ?? null,
+    });
+  }
+  return actions;
 }
 
 export function projectActiveWorkoutViewModel(
   input: ActiveWorkoutViewModelInput,
 ): ActiveWorkoutViewModel {
+  const ledger = Array.isArray(input.occurrences)
+    ? indexExerciseOccurrences(input.occurrences)
+    : input.occurrences;
   const current = input.guidance.currentAction;
   const currentOccurrenceId = actionOccurrenceId(current);
   const currentSessionExerciseId = actionSessionExerciseId(current);
@@ -415,7 +410,7 @@ export function projectActiveWorkoutViewModel(
       ) ?? null;
   const currentOccurrence = currentOccurrenceId == null
     ? null
-    : input.occurrences.find(
+    : ledger.all.find(
         (occurrence) => occurrence.id === currentOccurrenceId,
       ) ?? null;
   const nextSessionExerciseId = actionSessionExerciseId(
@@ -437,18 +432,14 @@ export function projectActiveWorkoutViewModel(
   );
   const queue = [...input.exercises]
     .sort((left, right) => {
-      const leftOrder = queueOrder(left, input.occurrences);
-      const rightOrder = queueOrder(right, input.occurrences);
+      const leftOrder = ledger.byExercise.get(left.id)?.firstWorkingSequence ?? Number.POSITIVE_INFINITY;
+      const rightOrder = ledger.byExercise.get(right.id)?.firstWorkingSequence ?? Number.POSITIVE_INFINITY;
       if (leftOrder !== rightOrder) return leftOrder - rightOrder;
       return left.orderIdx - right.orderIdx;
     })
     .map((exercise, index): ActiveWorkoutQueueItem => {
       const progress = progressByExerciseId.get(exercise.id);
-      const warmups = input.occurrences.filter(
-        (occurrence) =>
-          occurrence.sessionExerciseId === exercise.id &&
-          occurrence.kind === "exercise_warmup",
-      );
+      const warmups = ledger.byExercise.get(exercise.id)?.exerciseWarmups ?? [];
       return {
         sessionExerciseId: exercise.id,
         exerciseName: exercise.name,
@@ -487,43 +478,43 @@ export function projectActiveWorkoutViewModel(
         isNext: exercise.id === nextSessionExerciseId,
       };
     });
-  const failedSets = input.exercises.flatMap((exercise) =>
-    exercise.sets
-      .filter((set) => set.saveState === "failed")
-      .map((set) => ({ exerciseId: exercise.id, set })),
+  // A failed command can outlive the exercise it was recorded against. Use
+  // the scoped device copies when available, even if a row cannot be projected.
+  const failedSets = input.failedSetCopies ?? input.exercises.flatMap((exercise) =>
+    exercise.sets.flatMap((set) => set.saveState === "failed" && set.clientKey
+      ? [{ clientKey: set.clientKey, sessionExerciseId: exercise.id, exerciseName: exercise.name, setNo: set.setNo }]
+      : []),
   );
-  const recovery: ActiveWorkoutRecoveryItem[] = [];
-  if (failedSets.length > 0) {
+  const recovery: ActiveWorkoutRecoveryItem[] = failedSets.map((set) => ({
+    kind: "failed_set",
+    sessionExerciseId: set.sessionExerciseId,
+    clientKey: set.clientKey,
+    label: `${set.exerciseName} · Set ${set.setNo} failed to save`,
+  }));
+  for (const change of input.failedWorkoutChanges ?? []) {
+    if (change.status !== "needs_attention") continue;
     recovery.push({
-      kind: "failed_set",
-      count: failedSets.length,
-      sessionExerciseId: failedSets[0]?.exerciseId ?? null,
-      label: failedSets.length === 1
-        ? "One set save needs attention"
-        : `${failedSets.length} set saves need attention`,
+      kind: "failed_change",
+      clientKey: change.clientKey,
+      label: `${change.label} failed to save`,
     });
   }
   if (input.unreadableRecordedWork) {
     recovery.push({
       kind: "unreadable_recorded_work",
-      count: 1,
-      sessionExerciseId: null,
-      label: "Recorded work on this device needs review",
+      label: "Recorded sets on this device need review",
     });
   }
   if (input.occurrenceQueueError) {
     recovery.push({
       kind: "occurrence_queue_error",
-      count: 1,
-      sessionExerciseId: null,
-      label: "A workout action needs recovery",
+      label: "Workout changes on this device need review",
     });
   }
-  if (input.unresolvedExerciseSkip) {
+  if (input.unresolvedExerciseSkip && input.skipRecoveryExerciseId) {
     recovery.push({
       kind: "unresolved_exercise_skip",
-      count: 1,
-      sessionExerciseId: currentSessionExerciseId,
+      sessionExerciseId: input.skipRecoveryExerciseId,
       label: "Resolve the exercise skip before continuing",
     });
   }
@@ -531,6 +522,7 @@ export function projectActiveWorkoutViewModel(
   const previousComparable = previousComparableProjection(
     current,
     currentExercise,
+    currentOccurrence,
     input,
   );
   const rest = current?.kind === "rest"

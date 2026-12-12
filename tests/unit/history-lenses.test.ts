@@ -315,6 +315,25 @@ describe("question-driven History lenses", () => {
     ).find((candidate) => candidate.key === "work-capacity")!;
     expect(noPriorVolume.answer).toContain("Not enough matching");
     expect(noPriorVolume.decision.supported).toBe(false);
+
+    const zeroOrMissingRecent = (recorded: boolean) => buildHistoryLenses(
+      input({
+        completedSessions: 8,
+        weekly: mixedWeeks.map((week, index) => ({
+          ...week,
+          hasLoadedVolume: index < 4 || recorded,
+          volume: index < 4 ? week.volume : 0,
+        })),
+      }),
+    ).find((candidate) => candidate.key === "work-capacity")!;
+    expect(zeroOrMissingRecent(false).decision.supported).toBe(false);
+    expect(zeroOrMissingRecent(false).evidence).toContainEqual(
+      expect.objectContaining({ value: "Not available vs 4,000 lb" }),
+    );
+    expect(zeroOrMissingRecent(true).decision.supported).toBe(true);
+    expect(zeroOrMissingRecent(true).evidence).toContainEqual(
+      expect.objectContaining({ value: "0 lb vs 4,000 lb" }),
+    );
   });
 
   it("compares equal halves and does not call a seven-week window eight weeks", () => {

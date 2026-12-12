@@ -1,4 +1,8 @@
 import type { AthleteInsightCandidate } from "@/lib/athlete-insights";
+import {
+  incompleteSessionReasonSchema,
+  INCOMPLETE_SESSION_REASON_LABELS,
+} from "@/lib/session-completion-semantics";
 
 export type WorkoutSummaryTerminalState =
   | "in_progress"
@@ -42,6 +46,7 @@ export type WorkoutSummaryInput = {
   terminalLabel: string;
   performedExerciseCount: number;
   workingSetCount: number;
+  plannedWork?: ReturnType<typeof describePlannedWork>;
   warmupCount: number;
   durationSummary: string;
   durationExcluded: boolean;
@@ -51,6 +56,7 @@ export type WorkoutSummaryInput = {
   setExceptionEvidenceCount: number;
   explicitNoIssueEvidenceCount: number;
   painEvidenceUnknown: boolean;
+  hasUnclearPainEntry?: boolean;
   correctionLabel: string;
   hasCorrections: boolean;
   provenanceLabel: string;
@@ -65,6 +71,41 @@ export type WorkoutSummaryInput = {
 
 function countLabel(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/** Keep unfinished work separate from a completed set with no usable target. */
+export function describePlannedWork(
+  occurrences: ReadonlyArray<{
+    kind: string;
+    origin: string;
+    outcome: string;
+    resolutionSemanticsVersion: number | null;
+    resolutionReasonCode: string | null;
+    completedSetId: string | null;
+  }>,
+  matchedSetIds: ReadonlySet<string>,
+  unknownTargets: number,
+) {
+  const groups = new Map<string, number>();
+  let completedWithoutTarget = unknownTargets;
+  for (const item of occurrences) {
+    if (item.kind !== "working_set" || item.origin !== "planned") continue;
+    if (item.outcome === "completed" && item.completedSetId && matchedSetIds.has(item.completedSetId)) continue;
+    const reason = incompleteSessionReasonSchema.safeParse(item.resolutionReasonCode);
+    const label = item.outcome === "skipped"
+      ? "skipped"
+      : item.outcome === "abandoned" ? "unfinished" : "outcome unknown";
+    const detail = item.resolutionSemanticsVersion === 1 && reason.success
+      ? INCOMPLETE_SESSION_REASON_LABELS[reason.data]
+      : "reason unknown";
+    const key = label === "outcome unknown" ? label : `${label} (${detail})`;
+    groups.set(key, (groups.get(key) ?? 0) + 1);
+    completedWithoutTarget--;
+  }
+  return {
+    reasons: [...groups].map(([label, count]) => `${count} ${label}`),
+    unassessed: Math.max(0, completedWithoutTarget),
+  };
 }
 
 function changedAnswer(input: WorkoutSummaryInput): WorkoutSummaryAnswer {
@@ -96,7 +137,11 @@ function changedAnswer(input: WorkoutSummaryInput): WorkoutSummaryAnswer {
 
   const outcomes = input.targetOutcomes;
   if (outcomes.supported === 0) {
-    const limitation = outcomes.unknown > 0
+    const limitation = input.plannedWork && outcomes.unknown
+      ? input.plannedWork.unassessed > 0
+        ? `${countLabel(input.plannedWork.unassessed, "planned set")} could not be assessed against a target.`
+        : "No completed sets have matching targets."
+      : outcomes.unknown > 0
       ? `${countLabel(outcomes.unknown, "planned set")} could not be compared because details are missing.`
       : "This workout has no matching targets to compare with its saved sets.";
     return {
@@ -112,8 +157,8 @@ function changedAnswer(input: WorkoutSummaryInput): WorkoutSummaryAnswer {
     outcomes.below > 0 ? `${outcomes.below} below target` : null,
   ].filter((part): part is string => part != null);
   const limitations = [
-    outcomes.unknown > 0
-      ? `${countLabel(outcomes.unknown, "outcome")} unknown`
+    (input.plannedWork?.unassessed ?? outcomes.unknown) > 0
+      ? `${countLabel(input.plannedWork?.unassessed ?? outcomes.unknown, "target outcome")} unknown`
       : null,
     !input.targetDenominatorComplete
       ? "some planned sets are missing"
@@ -214,9 +259,10 @@ function notableAnswer(input: WorkoutSummaryInput): WorkoutSummaryAnswer {
 
   if (input.painEvidenceUnknown) {
     return {
-      value: "No notable issue was recorded",
-      detail:
-        "No pain details were recorded.",
+      value: "Pain status unknown",
+      detail: input.hasUnclearPainEntry
+        ? "Some saved pain details could not be interpreted."
+        : "No pain details were recorded.",
       tone: "neutral",
     };
   }
@@ -279,6 +325,7 @@ export function buildWorkoutSummaryViewModel(
   const performedParts = [
     countLabel(input.performedExerciseCount, "exercise"),
     countLabel(input.workingSetCount, "working set"),
+    ...(input.plannedWork?.reasons ?? []),
     input.warmupCount > 0
       ? countLabel(input.warmupCount, "completed warm-up")
       : null,

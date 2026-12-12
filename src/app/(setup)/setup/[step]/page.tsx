@@ -131,13 +131,15 @@ export default async function SetupStepPage(props: PageProps<"/setup/[step]">) {
               <Link
                 key={s.slug}
                 href={`/setup/${s.slug}`}
-                className="flex-1"
+                aria-current={i === idx ? "step" : undefined}
+                aria-label={s.title}
+                className="flex min-h-11 flex-1 items-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
                 title={s.title}
               >
                 {dot}
               </Link>
             ) : (
-              <span key={s.slug} className="flex-1" title={s.title}>
+              <span key={s.slug} className="flex flex-1 items-center" title={s.title}>
                 {dot}
               </span>
             );

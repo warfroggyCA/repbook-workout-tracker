@@ -4,18 +4,15 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getDb } from "@/db";
 import { getCurrentUser } from "@/lib/user";
-import { audit } from "@/services/audit";
 import {
   archiveSampleHistoryRecords,
+  getSampleHistoryArchivePreview,
   archiveWorkoutRecord,
   type ArchiveActionResult,
   type SampleHistoryArchivePreview,
 } from "@/services/archive";
 import { createAutomaticSafetySnapshot } from "@/services/snapshots";
-import {
-  getWorkoutTestDataCount,
-  insertWorkoutTestData,
-} from "@/services/workout-test-data";
+import { insertWorkoutTestData } from "@/services/workout-test-data";
 import { actionFailure } from "@/lib/action-results";
 import {
   retrospectiveWorkoutSchema,
@@ -187,6 +184,9 @@ export async function archiveWorkoutDay(
 }
 
 const sampleHistoryPreviewSchema = z.object({
+  membershipDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  sessionEquipmentSnapshots: z.number().int().nonnegative(),
+  sessionEquipmentSelectionReceipts: z.number().int().nonnegative(),
   workouts: z.number().int().positive(),
   sessionExerciseGroups: z.number().int().nonnegative(),
   exerciseOccurrences: z.number().int().nonnegative(),
@@ -212,9 +212,20 @@ const sampleHistoryPreviewSchema = z.object({
 export async function archiveWorkoutTestData(
   expectedPreview: SampleHistoryArchivePreview
 ): Promise<ArchiveActionResult> {
-  const expected = sampleHistoryPreviewSchema.parse(expectedPreview);
+  const parsed = sampleHistoryPreviewSchema.safeParse(expectedPreview);
+  const stale = {
+    ok: false as const,
+    reason: "Sample history changed. Nothing was archived. Review the current list and try again.",
+  };
+  if (!parsed.success) return stale;
+  const expected = parsed.data;
   const user = await getCurrentUser();
   const db = await getDb();
+  const current = await getSampleHistoryArchivePreview(db, user.id);
+  if (Object.keys(expected).some(key => {
+    const field = key as keyof SampleHistoryArchivePreview;
+    return current[field] !== expected[field];
+  })) return stale;
   const safety = await createAutomaticSafetySnapshot(
     db,
     user.id,
@@ -239,14 +250,6 @@ export async function archiveWorkoutTestData(
 export async function loadWorkoutTestData() {
   const user = await getCurrentUser();
   const db = await getDb();
-  const existingCount = await getWorkoutTestDataCount(db, user.id);
-  if (existingCount > 0) {
-    return actionFailure(
-      "sample_history_exists",
-      "Sample history is already loaded. Archive it from Settings before loading a fresh copy."
-    );
-  }
-
   const count = await insertWorkoutTestData(
     db,
     user.id,
@@ -254,15 +257,14 @@ export async function loadWorkoutTestData() {
     user.profile.timezone
   );
 
-  await audit(db, {
-    userId: user.id,
-    actorType: "user",
-    action: "history.test_data.load",
-    entityType: "workout_history",
-    summary: `Loaded ${count} clearly labelled sample workout sessions`,
-  });
-  revalidatePath("/history");
+  if (count === 0) {
+    return actionFailure(
+      "sample_history_exists",
+      "Sample history is already loaded. Archive it from Settings before loading a fresh copy."
+    );
+  }
+
+  revalidateWorkoutHistory();
   revalidatePath("/settings");
-  revalidatePath("/today");
   return { ok: true as const, count };
 }
