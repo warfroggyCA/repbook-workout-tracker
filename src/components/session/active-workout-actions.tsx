@@ -12,7 +12,7 @@ import {
   withDocumentActionDeadline,
 } from "@/lib/deployment-recovery";
 import { abandonSession } from "@/app/actions/sessions";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogClose,
@@ -62,6 +62,14 @@ export function ActiveWorkoutDiscard({
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [discardError, setDiscardError] = useState<string | null>(null);
+  const [check, setCheck] = useState<{
+    ownerId: string;
+    sessionId: string;
+    reason: string;
+  } | null>(null);
+  const checkReason = check?.ownerId === ownerId && check.sessionId === sessionId
+    ? check.reason
+    : null;
   const [pending, startTransition] = useTransition();
   const outbox = useSyncExternalStore(
     subscribeToWorkoutSetOutbox,
@@ -106,7 +114,7 @@ export function ActiveWorkoutDiscard({
   // silently, and the server marks any pending occurrences as abandoned rather
   // than performed.
   function confirmDiscard() {
-    if (pending || !reviewed) return;
+    if (pending || !reviewed || checkReason) return;
     // Pause guidance before the transition can end the workout. A confirmed
     // discard stays paused through navigation, even if local cleanup failed.
     onDiscardingChange?.(true);
@@ -155,6 +163,13 @@ export function ActiveWorkoutDiscard({
     }
     if (!stillCurrent()) return;
     if (!result.ok) {
+      if ("checkWorkout" in result) {
+        // The original confirmation cannot authorize another attempt. Leave
+        // any unsent work alone and let a fresh page resolve this session.
+        setReviewed(null);
+        setCheck({ ownerId, sessionId, reason: result.reason });
+        return;
+      }
       if (!result.ended) {
         onDiscardingChange?.(false);
         setDiscardError(result.reason);
@@ -173,6 +188,45 @@ export function ActiveWorkoutDiscard({
     if (!stillCurrent()) return;
     router.replace("/today");
     router.refresh();
+  }
+
+  if (checkReason) {
+    return (
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          onDiscardingChange?.(next);
+          setOpen(next);
+        }}
+      >
+        <DialogTrigger render={<Button type="button" variant="outline" className="min-h-11 w-full" />}>
+          Check workout status
+        </DialogTrigger>
+        <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Check {sessionName}</DialogTitle>
+            <DialogDescription role="alert">{checkReason}</DialogDescription>
+          </DialogHeader>
+          <p className="text-sm">
+            Open this workout in a new tab. If it ended, you’ll see it in History.
+            The new tab won’t include edits you haven’t logged.
+          </p>
+          <DialogFooter>
+            <DialogClose render={<Button type="button" variant="outline" className="min-h-11" />}>
+              Close
+            </DialogClose>
+            <a
+              href={`/session/${sessionId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={buttonVariants({ className: "min-h-11" })}
+            >
+              Check workout
+            </a>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
   }
 
   return (

@@ -353,8 +353,47 @@ test("keeps the workout and typed reps when an equipment read loses connectivity
   await discardWorkout(page);
 });
 
+test("checking a failed discard leaves unlogged edits in the original workout", async ({ page, context }) => {
+  await signInAndStartDayA(page);
+  const sessionUrl = page.url();
+  const weight = page.getByTestId("current-set-entry").getByRole("textbox").first();
+  await weight.fill("135");
+  await page.getByRole("complementary", { name: "Workout status" })
+    .getByRole("button", { name: /^(?:Review and finish workout|Finish workout)$/ }).click();
+  const finish = page.getByRole("dialog", { name: "Finish workout" });
+  await finish.getByRole("button", { name: "Discard workout", exact: true }).click();
+
+  let attempts = 0;
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST" && request.headers()["next-action"]) {
+      attempts++;
+      return route.abort("failed");
+    }
+    await route.continue();
+  });
+  await page.getByRole("button", { name: "Confirm discard", exact: true }).click();
+  const check = page.getByRole("dialog", { name: /^Check / });
+  await expect(check).toContainText("edits you haven’t logged");
+  const opened = context.waitForEvent("page");
+  await check.getByRole("link", { name: "Check workout" }).click();
+  const fresh = await opened;
+  await expect(fresh).toHaveURL(sessionUrl);
+  await expect(fresh.getByTestId("active-log-set")).toHaveAccessibleName("Log set 1");
+  await fresh.close();
+  await check.getByRole("button", { name: "Close", exact: true }).click();
+  await finish.getByRole("button", { name: "Back to workout" }).click();
+  await expect(weight).toHaveValue("135");
+  await expectOutboxCount(page, 0);
+  expect(attempts).toBe(1);
+  await page.unrouteAll({ behavior: "wait" });
+  await page.reload({ waitUntil: "networkidle" });
+  await discardWorkout(page);
+});
+
 test("keeps device copies until a workout discard is confirmed", async ({ page, context }) => {
   await signInAndStartDayA(page);
+  const sessionUrl = page.url();
   await context.setOffline(true);
   await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
   await page.getByTestId("active-log-set").click();
@@ -390,7 +429,19 @@ test("keeps device copies until a workout discard is confirmed", async ({ page, 
   } finally {
     release.resolve();
   }
-  await expect(dialog).toContainText("Your device copies were kept");
+  const check = page.getByRole("dialog", { name: /^Check / });
+  await expect(check).toContainText("Your device copies were kept");
+  await expect(confirm).toHaveCount(0);
+  await check.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Check workout status" }).click();
+  await expect(confirm).toHaveCount(0);
+  const opened = context.waitForEvent("page");
+  await check.getByRole("link", { name: "Check workout" }).click();
+  const active = await opened;
+  await expect(active).toHaveURL(sessionUrl);
+  await expect(active.getByTestId("workout-recovery-status")).toBeVisible();
+  expect(await raw()).toBe(original);
+  await active.close();
   await page.unrouteAll({ behavior: "wait" });
   await page.reload({ waitUntil: "networkidle" });
   expect(await raw()).toBe(original);
@@ -428,15 +479,18 @@ test("keeps a device set for review when a confirmed discard reply is lost", asy
     await route.abort("failed");
   });
   await dialog.getByRole("button", { name: "Discard current device copies & abandon" }).click();
-  await expect(dialog).toContainText("Your device copies were kept");
+  const check = page.getByRole("dialog", { name: /^Check / });
+  await expect(check).toContainText("Your device copies were kept");
+  await expect(check.getByRole("button", { name: /Keep workout|discard/i })).toHaveCount(0);
   expect(await raw()).toBe(original);
-  expect(committedRequests).toBe(1);
-  // Close the submitting document. Another tab must see the terminal
-  // workout and the exact undelivered set, with no implicit retry.
-  const next = await context.newPage();
-  await page.close();
-  await next.goto(sessionUrl);
+  const opened = context.waitForEvent("page");
+  await check.getByRole("link", { name: "Check workout" }).click();
+  const next = await opened;
   await expect(next).toHaveURL(sessionUrl.replace("/session/", "/history/"));
+  expect(await next.evaluate(() => window.opener == null)).toBe(true);
+  expect(committedRequests).toBe(1);
+  // Closing the old tab must not discard the undelivered copy.
+  await page.close();
   await next.goto("/today", { waitUntil: "networkidle" });
   await expect(next.getByRole("button", { name: "Resume workout" })).toHaveCount(0);
   await expect(next.getByRole("button", { name: "Train as planned", exact: true })).toBeVisible();

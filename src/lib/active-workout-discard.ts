@@ -20,6 +20,7 @@ export type ActiveWorkoutDiscardStorage = Pick<
 
 type DiscardResult =
   | { ok: true }
+  | { ok: false; reason: string; checkWorkout: true }
   | { ok: false; reason: string; ended?: true };
 
 function writeRaw(
@@ -49,7 +50,7 @@ export async function discardSessionCopiesAndAbandon(input: {
     occurrenceCopies: OccurrenceMutationOutboxEntry[];
     finishCopies: (string | null)[];
   };
-  abandon: () => Promise<{ ok: boolean }>;
+  abandon: () => Promise<{ ok: boolean; code?: string }>;
   stillCurrent?: () => boolean;
 }): Promise<DiscardResult> {
   // The caller holds both queue locks. Run the existing scoped deletion
@@ -126,10 +127,19 @@ export async function discardSessionCopiesAndAbandon(input: {
 
   const unconfirmed = {
     ok: false,
-    reason: "Repbook could not confirm whether the workout ended. Your device copies were kept. Reload to check the workout.",
+    checkWorkout: true,
+    reason: "Repbook couldn’t confirm whether the workout ended. Your device copies were kept.",
   } as const;
   try {
-    if ((await input.abandon()).ok !== true) return unconfirmed;
+    const result = await input.abandon();
+    if (result.ok === false && result.code === "abandon_rejected") {
+      return {
+        ok: false,
+        checkWorkout: true,
+        reason: "This workout was completed elsewhere. Your device copies were kept.",
+      };
+    }
+    if (result.ok !== true) return unconfirmed;
   } catch {
     // A lost response is ambiguous. Never write an old snapshot over a
     // concurrent update or a newer attempt from another tab.

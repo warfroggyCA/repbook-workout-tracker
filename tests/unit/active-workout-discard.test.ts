@@ -344,8 +344,8 @@ describe("active workout destructive exit", () => {
       },
     })).resolves.toEqual({
       ok: false,
-      reason:
-        "Repbook could not confirm whether the workout ended. Your device copies were kept. Reload to check the workout.",
+      checkWorkout: true,
+      reason: "Repbook couldn’t confirm whether the workout ended. Your device copies were kept.",
     });
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(originalSets);
     expect(storage.getItem(WORKOUT_REST_INTENT_RECEIPTS_STORAGE_KEY)).toBe(
@@ -356,7 +356,11 @@ describe("active workout destructive exit", () => {
     );
   });
 
-  it("retains both queues when the server reports that abandonment was rejected", async () => {
+  it.each([
+    [undefined, "Repbook couldn’t confirm whether the workout ended. Your device copies were kept."],
+    ["unexpected", "Repbook couldn’t confirm whether the workout ended. Your device copies were kept."],
+    ["abandon_rejected", "This workout was completed elsewhere. Your device copies were kept."],
+  ] as const)("keeps both queues and checks the workout after a negative reply (%s)", async (code, reason) => {
     const storage = new MemoryStorage();
     seed(storage);
     const originalSets = storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY);
@@ -369,12 +373,8 @@ describe("active workout destructive exit", () => {
       storage,
       ownerId,
       sessionId,
-      abandon: async () => ({ ok: false }),
-    })).resolves.toEqual({
-      ok: false,
-      reason:
-        "Repbook could not confirm whether the workout ended. Your device copies were kept. Reload to check the workout.",
-    });
+      abandon: async () => ({ ok: false, code }),
+    })).resolves.toEqual({ ok: false, checkWorkout: true, reason });
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(originalSets);
     expect(storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY)).toBe(
       originalOccurrences,
