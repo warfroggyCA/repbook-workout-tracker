@@ -54,6 +54,10 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
   await expect(weight).not.toHaveValue("50");
   await card.getByRole("button", { name: "Decrease weight", exact: true }).click();
   await expect(weight).toHaveValue("50");
+  // Returning to the original number via the steppers is still an explicit edit.
+  await weight.click();
+  expect(await weight.evaluate((input: HTMLInputElement) => input.selectionStart === input.selectionEnd)).toBe(true);
+  await weight.blur();
   const originalViewport = page.viewportSize()!;
   for (const width of [320, 375, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -318,8 +322,23 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
 
   await page.getByRole("button", { name: "Full workout", exact: true }).click();
   await expectComparison(2, 150);
-  await weight.fill("135");
+  // fill() replaces the whole value and would hide a tap inserting digits
+  // into the suggested load. Use the actual touch path on mobile WebKit.
+  const tapWeight = () => testInfo.project.use.hasTouch ? weight.tap() : weight.click();
+  await tapWeight();
+  await page.keyboard.type("135");
+  expect(await weight.inputValue()).toBe("135");
   await expectComparison(2, 150, 135);
+  const reps = entry.getByLabel("Reps", { exact: true });
+  await reps.focus();
+  expect(await reps.evaluate((input: HTMLInputElement) =>
+    input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length,
+  )).toBe(true);
+  // A second click places the caret, as does returning to a typed draft.
+  await reps.click({ position: { x: 8, y: 16 } });
+  expect(await reps.evaluate((input: HTMLInputElement) => input.selectionStart === input.selectionEnd)).toBe(true);
+  await tapWeight();
+  expect(await weight.evaluate((input: HTMLInputElement) => input.selectionStart === input.selectionEnd)).toBe(true);
   await page.getByRole("button", { name: "Current set", exact: true }).click();
   await expectComparison(2, 150, 135);
   await openNativeDetails(previous);
