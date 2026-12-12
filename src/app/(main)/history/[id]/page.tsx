@@ -1121,14 +1121,19 @@ export default async function SessionDetailPage(
                           <span className="font-medium text-muted-foreground">
                             {setPosition?.label ?? `Set ${s.setNo}`}
                           </span>
-                          <span className="ml-auto flex items-center gap-1.5 font-semibold text-foreground" data-ui-essential="true">
-                            {formatHistorySetMeasurement(s, {
-                              countingBasis: displayCountingBasis,
-                              loadSemantics:
-                                s.performedSemanticsVersion === 1
-                                  ? s.performedLoadSemantics
-                                  : null,
-                            })}
+                          <span
+                            className="ml-auto flex max-w-full flex-wrap items-center gap-1.5 font-semibold text-foreground wrap-anywhere"
+                            data-ui-essential="true"
+                          >
+                            <span>
+                              {formatHistorySetMeasurement(s, {
+                                countingBasis: displayCountingBasis,
+                                loadSemantics:
+                                  s.performedSemanticsVersion === 1
+                                    ? s.performedLoadSemantics
+                                    : null,
+                              })}
+                            </span>
                             {s.rpe != null && (
                               <span className="text-xs text-muted-foreground">
                                 RPE {s.rpe}
@@ -1139,17 +1144,20 @@ export default async function SessionDetailPage(
                                 RIR {s.rir}
                               </span>
                             )}
-                            {targetOutcome != null ? (
-                              <Badge variant="outline">
-                                {{
-                                  below: "Below target",
-                                  at: "At target",
-                                  above: "Above target",
-                                  unknown: "Target comparison unavailable",
-                                }[targetOutcome]}
-                              </Badge>
-                            ) : null}
                           </span>
+                          {targetOutcome != null ? (
+                            <Badge
+                              variant="outline"
+                              className="h-auto max-w-full rounded-lg text-center text-balance whitespace-normal wrap-anywhere"
+                            >
+                              {{
+                                below: "Below target",
+                                at: "At target",
+                                above: "Above target",
+                                unknown: "Target comparison unavailable",
+                              }[targetOutcome]}
+                            </Badge>
+                          ) : null}
                           {s.metricType === "activity" ? null : (
                             <CompletedSetCorrection
                               setId={s.id}
