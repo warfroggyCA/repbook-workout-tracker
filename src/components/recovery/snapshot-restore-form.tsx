@@ -67,6 +67,7 @@ export function SnapshotRestoreForm({
       </div>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <Button
+        size="touch"
         disabled={!ready || pending}
         onClick={() =>
           startTransition(async () => {
@@ -76,8 +77,12 @@ export function SnapshotRestoreForm({
               scope,
               previewFingerprint,
               confirmation,
-            });
+            }).catch(() => ({
+              ok: false as const,
+              reason: "Check your records in Recovery before trying again. The restore may have finished.",
+            }));
             if (!result.ok) {
+              setConfirmation("");
               setError(result.reason);
               return;
             }

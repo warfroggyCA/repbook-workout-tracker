@@ -1,3 +1,4 @@
+import { isSampleWorkout } from "@/lib/sample-workout";
 import {
   SET_CORRECTION_CATEGORY_LABELS,
   readSetCorrectionEvidence,
@@ -140,6 +141,7 @@ export const PERFORMED_SEMANTIC_FACET_LABELS: Record<
 };
 
 export type HistoryProvenanceFacet =
+  | "sample"
   | "native"
   | "manual"
   | "imported"
@@ -148,7 +150,12 @@ export type HistoryProvenanceFacet =
 export function classifyHistoryProvenance(input: {
   source: string;
   importBatchId: string | null;
+  id?: string;
+  sourceWorkoutKey?: string | null;
 }): HistoryProvenanceFacet {
+  if (input.id && isSampleWorkout({
+    ...input, id: input.id, sourceWorkoutKey: input.sourceWorkoutKey ?? null,
+  })) return "sample";
   if (input.source === "tracker" || input.source === "compiler") {
     return "native";
   }
@@ -161,6 +168,7 @@ export const HISTORY_PROVENANCE_LABELS: Record<
   HistoryProvenanceFacet,
   string
 > = {
+  sample: "Sample workout",
   native: "Recorded in Repbook",
   manual: "Entered after the workout",
   imported: "Imported records",

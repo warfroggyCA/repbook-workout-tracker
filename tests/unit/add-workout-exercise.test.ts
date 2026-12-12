@@ -44,10 +44,24 @@ describe("active-workout exercise addition draft", () => {
       savedAt: 1_000,
       input,
     });
-    clearAddWorkoutExerciseDraft(storage, ownerId, sessionId);
+    expect(clearAddWorkoutExerciseDraft(storage, ownerId, input)).toBe(true);
     expect(
       readAddWorkoutExerciseDraft(storage, ownerId, sessionId, 2_000),
     ).toBeNull();
+  });
+
+  it("keeps later edits and a different reviewed addition after a delayed reply", () => {
+    for (const later of [
+      { ...input, initialSetCount: 4 },
+      { ...input, mutationId: "55555555-5555-4555-8555-555555555555" },
+    ]) {
+      const storage = storageDouble();
+      expect(writeAddWorkoutExerciseDraft(storage, ownerId, input)).toBe(true);
+      expect(writeAddWorkoutExerciseDraft(storage, ownerId, later, Date.now(), input)).toBe(true);
+      expect(writeAddWorkoutExerciseDraft(storage, ownerId, input, Date.now(), input)).toBe(false);
+      expect(clearAddWorkoutExerciseDraft(storage, ownerId, input)).toBe(false);
+      expect(readAddWorkoutExerciseDraft(storage, ownerId, sessionId)?.input).toEqual(later);
+    }
   });
 
   it("removes malformed, wrong-owner, and expired device drafts", () => {

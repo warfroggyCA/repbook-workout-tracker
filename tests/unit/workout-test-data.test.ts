@@ -50,6 +50,23 @@ describe("workout test data", () => {
     expect(data.notes.length).toBeGreaterThan(0);
   });
 
+  it("uses the recorded timezone and skips workouts that would finish in the future", () => {
+    const options = {
+      userId: "00000000-0000-4000-8000-000000000999",
+      unit: "lb" as const, exerciseRows: exercises, timezone: "America/Toronto",
+    };
+    const now = new Date("2026-07-06T21:20:00Z"); // Monday at 5:20 pm in Toronto
+    const during = buildWorkoutTestData({ ...options, now });
+    expect(during.sessions).toHaveLength(33);
+    expect(during.sessions.every(row => row.finishedAt && row.finishedAt <= now)).toBe(true);
+    expect(during.sets.every(row => row.loggedAt && row.loggedAt <= now)).toBe(true);
+    const after = buildWorkoutTestData({ ...options, now: new Date("2026-07-06T23:30:00Z") });
+    expect(after.sessions).toHaveLength(34);
+    expect(after.sessions.at(-1)).toMatchObject({
+      localDate: "2026-07-06", startedAt: new Date("2026-07-06T21:15:00Z"),
+    });
+  });
+
   it("converts sample loads for metric profiles", () => {
     const pounds = buildWorkoutTestData({
       userId: "00000000-0000-4000-8000-000000000999",

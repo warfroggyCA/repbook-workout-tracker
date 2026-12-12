@@ -1,3 +1,5 @@
+import { buildCoachingContext } from "@/services/coaching";
+import { SAMPLE_WORKOUT_SOURCE, SAMPLE_WORKOUT_KEY_PREFIX, TEST_DATA_PREFIX } from "@/lib/sample-workout";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import type { Db } from "@/db";
@@ -6,6 +8,7 @@ import {
   completedSets,
   exercises,
   fatigueLogs,
+  painLogs,
   healthActivities,
   progressionJobs,
   recommendations,
@@ -452,6 +455,116 @@ describe("training reporting digest integration", () => {
   }, 30_000);
 
   afterEach(async () => database.close());
+
+  it("keeps sample identity distinct from a similar title and flags ambiguous older entries", async () => {
+    const db = database.db;
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `sample-label-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    await db.insert(userProfiles).values({ userId, timezone: "UTC" });
+    const sample = crypto.randomUUID();
+    const base = {
+      userId, status: "completed" as const, startedAt: new Date("2026-08-10T14:00:00Z"),
+      finishedAt: new Date("2026-08-10T14:30:00Z"), localDate: "2026-08-10", timezone: "UTC",
+    };
+    await db.insert(workoutSessions).values([
+      { ...base, id: sample, source: SAMPLE_WORKOUT_SOURCE, templateName: "Renamed example",
+        sourceWorkoutKey: SAMPLE_WORKOUT_KEY_PREFIX + sample },
+      { ...base, templateName: TEST_DATA_PREFIX + "Ambiguous" },
+      { ...base, source: "compiler", templateName: TEST_DATA_PREFIX + "My real workout" },
+    ]);
+    const context = await buildCoachingContext(db, userId, {
+      aggressiveness: "conservative", deloadSuggestions: true,
+      substitutionSuggestions: true, weeklyReview: false,
+    }, NOW);
+    expect(context.sampleData).toMatchObject({
+      sessionCount: 1, realSessionCount: 1, unverifiedSessionCount: 1,
+    });
+    expect(context.trainingDigest.sessions.find(row => row.id === sample)?.sampleStatus).toBe("verified");
+  });
+
+  it("keeps sample marks on linked observations even outside the workout window", async () => {
+    const db = database.db;
+    const [{ id: userId }, { id: otherId }] = await db.insert(users).values([
+      { email: "observation-owner@example.com" },
+      { email: "observation-other@example.com" },
+    ]).returning();
+    await db.insert(userProfiles).values({ userId, timezone: "UTC" });
+    const sample = crypto.randomUUID();
+    const uncertain = crypto.randomUUID();
+    const personal = crypto.randomUUID();
+    const foreign = crypto.randomUUID();
+    const base = {
+      userId,
+      status: "completed" as const,
+      startedAt: new Date("2026-08-10T14:00:00Z"),
+      finishedAt: new Date("2026-08-10T14:30:00Z"),
+      localDate: "2026-08-10",
+      timezone: "UTC",
+      templateName: TEST_DATA_PREFIX + "Similar title",
+    };
+    await db.insert(workoutSessions).values([
+      {
+        ...base,
+        id: sample,
+        templateName: "Renamed example",
+        source: SAMPLE_WORKOUT_SOURCE,
+        sourceWorkoutKey: SAMPLE_WORKOUT_KEY_PREFIX + sample,
+      },
+      { ...base, id: uncertain },
+      { ...base, id: personal, source: "compiler" },
+      { ...base, id: foreign, userId: otherId },
+    ]);
+    const linked = [sample, uncertain, personal, null, foreign].map((sessionId, index) => ({
+      userId,
+      sessionId,
+      createdAt: new Date("2026-08-11T09:00:00Z"),
+      severity: index + 1,
+    }));
+    await db.insert(fatigueLogs).values(linked);
+    await db.insert(painLogs).values(linked.map((row) => ({ ...row, bodyPart: "shoulder" })));
+    await db.insert(coachingInsights).values({
+      userId,
+      sessionId: sample,
+      kind: "live_user",
+      author: "user",
+      messageKind: "observation",
+      contentMd: "Example observation",
+      dataDigest: {},
+      inputMode: "text",
+      responseStatus: "saved",
+      createdAt: base.startedAt,
+    });
+
+    const digest = await buildTrainingDigest(db, userId, new Date("2026-08-11T00:00:00Z"), NOW);
+    expect(digest.sessions).toHaveLength(0);
+    for (const entries of [digest.fatigue, digest.pain]) {
+      expect(entries).toHaveLength(4);
+      expect(entries.find(row => row.sessionId === sample)?.sampleStatus).toBe("verified");
+      expect(entries.find(row => row.sessionId === uncertain)?.sampleStatus).toBe("uncertain");
+      expect(entries.find(row => row.sessionId === personal)).toMatchObject({ severity: 3 });
+      expect(entries.find(row => row.sessionId === personal)?.sampleStatus).toBeUndefined();
+      expect(entries.find(row => row.sessionId === null)).toMatchObject({ severity: 4 });
+      expect(entries.find(row => row.sessionId === null)?.sampleStatus).toBeUndefined();
+      expect(entries.some(row => row.sessionId === foreign)).toBe(false);
+    }
+    const brief = renderCoachingBrief(digest);
+    expect(brief).toContain("[Verified sample] 2026-08-11: Pain: shoulder 1/10");
+    expect(brief).toContain("[Uncertain sample status] 2026-08-11: Pain: shoulder 2/10");
+    expect(brief).toContain("[Verified sample] Fatigue 2026-08-11: 1/5.");
+    expect(brief).toContain("[Uncertain sample status] Fatigue 2026-08-11: 2/5.");
+    expect(brief).toContain("confirmed or possible sample records");
+    expect(JSON.stringify(digest)).not.toContain(SAMPLE_WORKOUT_KEY_PREFIX);
+    const compact = renderAiTrainingBrief(digest, null);
+    expect(compact).toContain("confirmed or possible sample records");
+    expect(compact).toContain("[Verified sample] 1/5");
+    expect(compact).toContain("[Uncertain sample status] 2026-08-11");
+    expect(compact).not.toContain(SAMPLE_WORKOUT_KEY_PREFIX);
+    const full = await buildTrainingDigest(db, userId, null, NOW);
+    expect(full.liveCoachContext.messages[0]?.sampleStatus).toBe("verified");
+    expect(renderCoachingBrief(full)).toContain("[Verified sample] 2026-08-10 · Renamed example");
+    expect(JSON.stringify(full)).not.toContain(SAMPLE_WORKOUT_KEY_PREFIX);
+  });
 
   it("summarizes large histories without losing topics, changing facts, or copying the audit appendix", async () => {
     const fixture = await seedReportingPeriod(database.db, { nonCompletionReason: "technical_app_issue" });

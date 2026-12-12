@@ -1,5 +1,8 @@
 "use client";
 
+import { matchesDeviceSave, recoverDeviceSave } from "@/lib/device-save-recovery";
+import { canReviewQuarantinedCopy } from "@/lib/outbox-quarantine";
+import { toast } from "sonner";
 import { deliverNextWorkoutCommand, wakeWorkoutCommandQueue } from "@/lib/workout-command-queue";
 import { withDocumentActionDeadline, isDocumentActionTimeout, reportDocumentActionTimeout } from "@/lib/deployment-recovery";
 
@@ -32,9 +35,7 @@ import {
   discardLiveCoachQuarantinedMessage,
   recordLiveCoachOutboxNeedsAttentionUnlocked,
   recordLiveCoachOutboxTransientFailureUnlocked,
-  removeLiveCoachMessage,
   removeLiveCoachMessageUnlocked,
-  retryLiveCoachMessage,
   subscribeToLiveCoachOutbox,
   withLiveCoachOutboxLock,
   type LiveCoachOutboxEntry,
@@ -120,15 +121,13 @@ export async function syncLiveCoachEntry(
   original: LiveCoachOutboxEntry,
   onDurableChange: (sessionId: string) => void
 ) {
-  if (activeSyncs.has(original.clientKey)) return;
+  if (original.ownerId !== ownerId || activeSyncs.has(original.clientKey)) return;
   activeSyncs.add(original.clientKey);
   try {
-    const stream = await deliverNextWorkoutCommand(ownerId, command => command.kind === "coach" && command.entry.clientKey === original.clientKey, async () => {
-      const entry = await withLiveCoachOutboxLock(() => getLiveCoachOutboxSnapshot().entries.find(
-        (candidate) =>
-          candidate.clientKey === original.clientKey &&
-          candidate.ownerId === ownerId
-      ));
+    const stream = await deliverNextWorkoutCommand(ownerId, command => command.kind === "coach" && command.entry.clientKey === original.clientKey, async (_, canDispatch) => {
+      const entry = await withLiveCoachOutboxLock(() =>
+        canDispatch() && matchesDeviceSave({ kind: "coach", entry: original }) ? original : null,
+      );
       if (!entry || entry.status !== "queued") return;
       if (
         entry.nextAttemptAtISO &&
@@ -136,7 +135,7 @@ export async function syncLiveCoachEntry(
       ) {
         return;
       }
-      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      if (!canDispatch()) return;
 
       let response: Response;
       try {
@@ -155,10 +154,13 @@ export async function syncLiveCoachEntry(
         }));
       } catch (error) {
         if (isDocumentActionTimeout(error)) reportDocumentActionTimeout();
-        await withLiveCoachOutboxLock(() => recordLiveCoachOutboxTransientFailureUnlocked(
-          entry.clientKey,
-          "The connection is unavailable. This message remains queued on this device."
-        ));
+        await withLiveCoachOutboxLock(() => {
+          if (!matchesDeviceSave({ kind: "coach", entry })) return;
+          recordLiveCoachOutboxTransientFailureUnlocked(
+            entry.clientKey,
+            "The connection is unavailable. This message remains queued on this device."
+          );
+        });
         return;
       }
 
@@ -169,7 +171,7 @@ export async function syncLiveCoachEntry(
         })
       );
       return withLiveCoachOutboxLock(() => {
-        if (!getLiveCoachOutboxSnapshot().entries.some(item => item.ownerId === ownerId && item.clientKey === entry.clientKey)) return;
+        if (!matchesDeviceSave({ kind: "coach", entry })) return;
         if (!response.ok || !payload?.ok) {
           const reason =
             payload && !payload.ok
@@ -206,13 +208,14 @@ export async function syncLiveCoachEntry(
 
         if (payload.pendingResponse?.responseStatus !== "pending") return null;
         return {
+          canDispatch,
           responseId: payload.pendingResponse.id,
           sessionId: entry.sessionId,
           activeRestTimerSeconds: entry.activeRestTimerSeconds,
         };
       });
     });
-    if (stream) {
+    if (stream?.canDispatch()) {
       void (async () => {
         try {
           await streamLiveCoachResponse({
@@ -259,8 +262,9 @@ export function LiveCoachOutboxSync({ ownerId }: { ownerId: string }) {
 
   return (
     <LiveCoachOutboxTray
+      ownerId={ownerId}
       entries={entries}
-      quarantined={snapshot.quarantined}
+      quarantined={snapshot.quarantined.filter(({ raw }) => canReviewQuarantinedCopy(raw, ownerId))}
       storageError={snapshot.error}
       onWake={wake}
     />
@@ -268,18 +272,20 @@ export function LiveCoachOutboxSync({ ownerId }: { ownerId: string }) {
 }
 
 function LiveCoachOutboxTray({
+  ownerId,
   entries,
   quarantined,
   storageError,
   onWake,
 }: {
+  ownerId: string;
   entries: LiveCoachOutboxEntry[];
   quarantined: LiveCoachOutboxQuarantinedEntry[];
   storageError: string | null;
   onWake: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<(typeof entries)[number] | null>(null);
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [confirmQuarantine, setConfirmQuarantine] =
     useState<LiveCoachOutboxQuarantinedEntry | null>(null);
@@ -320,7 +326,8 @@ function LiveCoachOutboxTray({
     setQuarantineError(null);
     const removed = await discardLiveCoachQuarantinedMessage(
       entry.quarantineKey,
-      entry.raw
+      entry.raw,
+      ownerId,
     );
     if (!removed.ok) {
       setQuarantineError(removed.reason);
@@ -494,8 +501,9 @@ function LiveCoachOutboxTray({
                         size="sm"
                         variant="outline"
                         onClick={async () => {
-                          await retryLiveCoachMessage(entry.clientKey);
-                          onWake();
+                          const result = await recoverDeviceSave({ kind: "coach", entry }, "retry");
+                          if (!result.ok) toast.error(result.reason);
+                          else onWake();
                         }}
                       >
                         <RotateCcw className="size-3.5" /> Try again
@@ -510,14 +518,15 @@ function LiveCoachOutboxTray({
                       <Copy className="size-3.5" />
                       {copyStatus === entry.clientKey ? "Copied" : "Copy text"}
                     </Button>
-                    {confirmRemove === entry.clientKey ? (
+                    {confirmRemove === entry ? (
                       <>
                         <Button
                           type="button"
                           size="sm"
                           variant="destructive"
                           onClick={async () => {
-                            await removeLiveCoachMessage(entry.clientKey);
+                            const result = await recoverDeviceSave({ kind: "coach", entry }, "discard");
+                            if (!result.ok) toast.error(result.reason);
                             setConfirmRemove(null);
                           }}
                         >
@@ -537,7 +546,7 @@ function LiveCoachOutboxTray({
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onClick={() => setConfirmRemove(entry.clientKey)}
+                        onClick={() => setConfirmRemove(entry)}
                       >
                         <Trash2 className="size-3.5" /> Remove
                       </Button>

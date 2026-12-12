@@ -245,6 +245,60 @@ test("retains a paused nonzero position through mode change and expanded preview
   await expect(expanded.locator("[data-form-banner]")).toHaveAttribute("data-form-banner", String(Number(cue) + 1), { timeout: 10000 });
 });
 
+test("repairs a late decoder reset after expansion without playing or overriding a new scrub", async ({ page }) => {
+  await page.goto("/sign-in");
+  await page.getByPlaceholder("allowlisted email").fill("owner@example.com");
+  const login = page.getByRole("button", { name: "Dev login", exact: true });
+  await waitForHydratedServerAction(login);
+  await login.click();
+  await expect(page.getByRole("heading", { name: "Today", exact: true })).toBeVisible();
+  await page.goto("/program");
+  await page.getByRole("button", { name: "View Incline Dumbbell Curl form", exact: true }).click();
+  const player = page.getByTestId("froggy-player");
+  await player.scrollIntoViewIfNeeded();
+  await expect.poll(() => player.locator("video").evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(.1);
+  await player.getByRole("button", { name: "Pause form animation", exact: true }).click();
+  const cue = await player.locator("[data-form-banner]").getAttribute("data-form-banner");
+  await player.getByText("Playback options", { exact: true }).click();
+  await player.getByLabel("Playback speed").selectOption("0.5");
+  const position = player.getByRole("slider", { name: "Demonstration position" });
+  await position.press("End");
+  await position.press("ArrowLeft");
+  await player.getByLabel("Muscle highlights").selectOption("steady");
+  await page.getByRole("button", { name: "Expand form preview", exact: true }).click();
+  const expanded = page.getByRole("dialog", { name: "Incline Dumbbell Curl · Form" });
+  const video = expanded.locator("video");
+  const settledPosition = () => video.evaluate((v: HTMLVideoElement) => v.paused && !v.seeking ? v.currentTime : -1);
+  await expect(video).toHaveAttribute("src", /steady\.mp4$/);
+  await expect.poll(settledPosition).toBeCloseTo(5.96, 2);
+
+  // A successful metadata seek can be followed by a real reset to zero.
+  // Observe the actual media clock before the player can correct it.
+  await video.evaluate((v: HTMLVideoElement) => {
+    v.addEventListener("play", () => { v.dataset.unexpectedPlayback = "true"; });
+    const observeReset = () => {
+      if (v.currentTime === 0) v.dataset.decoderReset = "true";
+    };
+    v.addEventListener("seeking", observeReset, { once: true });
+    v.addEventListener("timeupdate", observeReset, { once: true, capture: true });
+    v.currentTime = 0;
+    observeReset();
+  });
+  await expect(video).toHaveAttribute("data-decoder-reset", "true");
+  await expect.poll(settledPosition).toBeCloseTo(5.96, 2);
+  await expect(video).toHaveJSProperty("playbackRate", .5);
+  await expect(expanded.locator("[data-form-banner]")).toHaveAttribute("data-form-banner", cue!);
+  await expanded.getByText("Playback options", { exact: true }).click();
+  const slider = expanded.getByRole("slider", { name: "Demonstration position" });
+  await expect(slider).toHaveValue("5.96");
+  await slider.press("Home");
+  await expect.poll(settledPosition).toBe(0);
+  await page.waitForTimeout(1200);
+  expect(await settledPosition()).toBe(0);
+  await expect(video).not.toHaveAttribute("data-unexpected-playback", "true");
+  await expect(expanded.locator("[data-form-banner]")).toHaveAttribute("data-form-banner", cue!);
+});
+
 for (const persistent of [false, true]) {
   test(`recovers frozen playback without advancing tips${persistent ? " and bounds repeated failures" : ""}`, async ({ page }) => {
     await page.goto("/sign-in");

@@ -29,6 +29,9 @@ export function TestDataControls({
 }) {
   const router = useRouter();
   const [mode, setMode] = useState<Mode | null>(null);
+  const [reviewedDigest, setReviewedDigest] = useState<string | null>(null);
+  const previewChanged =
+    mode === "archive" && reviewedDigest !== samplePreview?.membershipDigest;
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
@@ -41,61 +44,83 @@ export function TestDataControls({
         const result = await loadWorkoutTestData();
         if (!result.ok) {
           setError(result.message);
+          router.refresh();
           return;
         }
         setMode(null);
         setMessage(`${result.count} sample workouts are ready to explore.`);
         router.refresh();
       } catch {
-        setError("The sample data could not be updated.");
+        setError("Could not confirm the load. Check History before trying again.");
+        router.refresh();
       }
     });
   }
 
   function runArchive() {
-    if (!samplePreview) return;
+    if (!samplePreview || previewChanged) return;
     setError(null);
     setMessage(null);
     startTransition(async () => {
-      const result = await archiveWorkoutTestData(samplePreview);
-      if (!result.ok) {
-        setError(result.reason);
-        return;
-      }
-      setMode(null);
-      router.refresh();
-      toast.success("Sample history archived", {
-        description: "Every sample record stays recoverable in Archive.",
-        action: {
-          label: "Undo",
-          onClick: async () => {
-            const restored = await restoreArchiveOperation(result.operationId);
-            if (restored.ok) {
-              toast.success("Sample history restored");
-              router.refresh();
-            } else {
-              toast.error(restored.reason);
-            }
+      try {
+        const result = await archiveWorkoutTestData(samplePreview);
+        if (!result.ok) {
+          setError(result.reason);
+          return;
+        }
+        setMode(null);
+        toast.success("Sample history archived", {
+          description: "You can restore these workouts from Archive.",
+          action: {
+            label: "Undo",
+            onClick: async () => {
+              try {
+                const restored = await restoreArchiveOperation(result.operationId);
+                if (restored.ok) {
+                  toast.success("Sample history restored");
+                } else {
+                  toast.error(restored.reason);
+                }
+              } catch {
+                toast.error("Could not confirm the restore. Check Archive.");
+              } finally {
+                router.refresh();
+              }
+            },
           },
-        },
-      });
+        });
+      } catch {
+        setError("Could not confirm the archive. Check History before trying again.");
+      } finally {
+        router.refresh();
+      }
     });
+  }
+
+  function describe(count: number, label: string) {
+    return count > 0 ? `${count} ${label}${count === 1 ? "" : "s"}` : null;
   }
 
   const sampleScope = samplePreview
     ? [
-        `${samplePreview.workouts} workout${samplePreview.workouts === 1 ? "" : "s"}`,
-        `${samplePreview.sessionExerciseGroups} exercise group${samplePreview.sessionExerciseGroups === 1 ? "" : "s"}`,
-        `${samplePreview.exerciseOccurrences} exercise${samplePreview.exerciseOccurrences === 1 ? "" : "s"}`,
-        `${samplePreview.sessionOccurrences} planned occurrence${samplePreview.sessionOccurrences === 1 ? "" : "s"}`,
-        `${samplePreview.sessionOccurrenceMutations} mutation receipt${samplePreview.sessionOccurrenceMutations === 1 ? "" : "s"}`,
-        `${samplePreview.sets} set${samplePreview.sets === 1 ? "" : "s"}`,
-        `${samplePreview.notes} note${samplePreview.notes === 1 ? "" : "s"}`,
-        `${samplePreview.painLogs} pain flag${samplePreview.painLogs === 1 ? "" : "s"}`,
-        `${samplePreview.fatigueLogs} fatigue check-in${samplePreview.fatigueLogs === 1 ? "" : "s"}`,
-        `${samplePreview.coachingMessages} Coach message${samplePreview.coachingMessages === 1 ? "" : "s"}`,
-        `${samplePreview.recommendations} linked suggestion${samplePreview.recommendations === 1 ? "" : "s"}`,
-      ].join(" · ")
+        describe(samplePreview.workouts, "workout"),
+        describe(samplePreview.sessionExerciseGroups, "exercise group"),
+        describe(samplePreview.exerciseOccurrences, "exercise"),
+        describe(samplePreview.sets, "set"),
+        describe(samplePreview.notes, "workout note"),
+        describe(samplePreview.contextualNotes, "attached note"),
+        describe(samplePreview.painLogs, "pain flag"),
+        describe(samplePreview.fatigueLogs, "fatigue check-in"),
+        describe(samplePreview.coachingMessages, "Coach message"),
+        describe(samplePreview.recommendations, "linked suggestion"),
+        describe(samplePreview.sessionOccurrences, "planned step"),
+        describe(samplePreview.sessionOccurrenceMutations, "step change"),
+        describe(samplePreview.progressionJobs, "progress check"),
+        describe(samplePreview.progressionJobInputSessions, "progress check input"),
+        describe(samplePreview.recordVersions, "earlier version"),
+        describe(samplePreview.sessionEquipmentSnapshots, "equipment setup"),
+        describe(samplePreview.sessionEquipmentSelectionReceipts, "equipment choice"),
+      ].filter(Boolean).join(" · ")
     : null;
 
   return (
@@ -112,7 +137,10 @@ export function TestDataControls({
         <Button
           variant="outline"
           className="h-auto min-h-8 max-w-full whitespace-normal text-destructive"
-          onClick={() => setMode("archive")}
+          onClick={() => {
+            setReviewedDigest(samplePreview?.membershipDigest ?? null);
+            setMode("archive");
+          }}
         >
           <Archive className="size-4" /> Archive sample history
         </Button>
@@ -141,8 +169,8 @@ export function TestDataControls({
             </DialogTitle>
             <DialogDescription>
               {mode === "archive"
-                ? "A verified safety snapshot is created first. Every clearly labelled sample workout and its linked records then move to Archive in one recoverable operation with one Undo. Real records are never touched."
-                : "This adds 12 weeks of realistic, clearly labelled sample workouts with progressing loads, missed targets, fatigue, a substitution, an abandoned session, notes, and pain flags. Real data is never changed."}
+                ? "Repbook verifies a safety snapshot first, then archives confirmed sample workouts and linked records together. You can undo this. Workouts with only a matching name stay in History for individual review."
+                : "Add 12 weeks of sample workouts, including notes, fatigue and pain flags. They appear alongside your workouts and can affect reports until you archive them. Older workouts with similar names stay separate."}
             </DialogDescription>
           </DialogHeader>
           {mode === "archive" && sampleScope && (
@@ -151,9 +179,9 @@ export function TestDataControls({
               <p className="mt-1 text-muted-foreground">{sampleScope}</p>
             </div>
           )}
-          {error && (
-            <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
-              {error}
+          {(error || previewChanged) && (
+            <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {previewChanged ? "Sample history changed. Close this window and review it again." : error}
             </p>
           )}
           <DialogFooter>
@@ -163,7 +191,7 @@ export function TestDataControls({
             <Button
               variant={mode === "archive" ? "destructive" : "default"}
               onClick={mode === "archive" ? runArchive : runLoad}
-              disabled={pending || (mode === "archive" && !samplePreview)}
+              disabled={pending || previewChanged || (mode === "archive" && !samplePreview)}
             >
               {mode === "archive"
                 ? pending

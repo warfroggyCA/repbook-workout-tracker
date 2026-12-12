@@ -69,10 +69,23 @@ async function addWorkoutOnlyExercise(
 }
 
 async function discardWorkout(page: Page) {
-  const openFinish = page.getByRole("button", {
-    name: /^(?:Finish early|Finish workout)$/i,
+  // The in-page action at the end of the ledger must clear the fixed dock,
+  // including the taller version with rest and sound controls.
+  const openFinish = page.locator("#finish-workout").getByRole("button", {
+    name: "Finish workout", exact: true,
   });
   await waitForHydratedReactHandler(openFinish);
+  // Reload can restore the running timer in a later frame. Use the keyboard
+  // to reach the end, then verify the real control stays clear and hittable.
+  await page.keyboard.press("End");
+  await expect.poll(() => openFinish.evaluate(async (button) => {
+    button.scrollIntoView({ block: "end", behavior: "instant" });
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    const box = button.getBoundingClientRect();
+    const dock = document.querySelector('[aria-label="Workout status"]')?.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return dock != null && box.top >= 0 && box.bottom <= dock.top && hit != null && button.contains(hit);
+  })).toBe(true);
   await openFinish.click();
   const finish = page.getByRole("dialog", { name: "Finish workout" });
   await finish.getByRole("button", { name: "Discard workout", exact: true }).click();

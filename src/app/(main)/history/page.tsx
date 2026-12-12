@@ -13,6 +13,7 @@ import {
   parseHistoryCalendarView,
   parseHistoryInsightLens,
   parseHistoryExerciseEvidenceTier,
+  parseHistoryEvidencePage,
   parseHistoryExerciseId,
   parseHistoryView,
   type SearchParamValue,
@@ -32,6 +33,7 @@ export default async function HistoryPage({
     calendarDate?: SearchParamValue;
     exerciseId?: SearchParamValue;
     evidenceTier?: SearchParamValue;
+    evidencePage?: SearchParamValue;
   }>;
 }) {
   const query = await searchParams;
@@ -42,21 +44,24 @@ export default async function HistoryPage({
   const calendarDate = parseHistoryCalendarDate(query.calendarDate);
   const exerciseId = parseHistoryExerciseId(query.exerciseId);
   const evidenceTier = parseHistoryExerciseEvidenceTier(query.evidenceTier);
+  const evidencePage = view === "exercises" ? parseHistoryEvidencePage(query.evidencePage) : null;
   const user = await getCurrentUser();
   const db = await getDb();
   const ownerToday = workoutLocalDate(new Date(), user.profile.timezone);
   const effectiveCalendarDate = calendarDate ?? ownerToday;
   const [report, activityReport, calendarRecords, maintenance, patterns] =
     await Promise.all([
-      getHistoryReport(
-        db,
-        user.id,
-        range,
-        user.profile.weeklyFrequency,
-        new Date(),
-        { timezone: user.profile.timezone, unit: user.profile.unit },
-        { exerciseId, tier: evidenceTier },
-      ),
+      view === "calendar"
+        ? Promise.resolve(null)
+        : getHistoryReport(
+            db,
+            user.id,
+            range,
+            user.profile.weeklyFrequency,
+            new Date(),
+            { timezone: user.profile.timezone, unit: user.profile.unit },
+            view === "exercises" ? { exerciseId, tier: evidenceTier, page: evidencePage } : "summary",
+          ),
       view === "insights"
         ? getActivityReport(db, user.id, range)
         : Promise.resolve(null),
@@ -85,6 +90,7 @@ export default async function HistoryPage({
       calendarDate={calendarDate}
       exerciseId={exerciseId}
       evidenceTier={evidenceTier}
+      evidencePage={evidencePage}
       ownerToday={ownerToday}
       unit={user.profile.unit}
       testSessionCount={maintenance.testSessionCount}

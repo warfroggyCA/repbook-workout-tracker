@@ -9,6 +9,7 @@ import { getCurrentUser } from "@/lib/user";
 import { GOALS, PATTERN_LABELS } from "@/lib/setup-steps";
 import { Badge } from "@/components/ui/badge";
 import { ActivateButton } from "@/components/setup/activate-button";
+import { setupRoutineReviewDigest } from "@/services/setup-persistence";
 import {
   createSuggestedDayIntent,
   createSuggestedSlotIntent,
@@ -110,7 +111,7 @@ export async function ReviewStep() {
                 <p className="text-sm font-medium">{day.name}</p>
                 <ul className="text-sm text-muted-foreground">
                   {day.exercises.map((ex, j) => (
-                    <li key={j} className="flex justify-between py-0.5">
+                    <li key={j} className="flex flex-wrap justify-between gap-x-3 gap-y-0.5 py-1.5 [overflow-wrap:anywhere]">
                       <span>
                         {ex.name}
                         {ex.supersetGroup ? ` (SS ${ex.supersetGroup})` : ""}
@@ -171,7 +172,10 @@ export async function ReviewStep() {
         </p>
       </Section>
 
-      <ActivateButton disabled={!draft?.days.length} />
+      <ActivateButton
+        disabled={!draft?.days.length}
+        reviewDigest={draft ? setupRoutineReviewDigest(user.id, draft) : ""}
+      />
     </div>
   );
 }

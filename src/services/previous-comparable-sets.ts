@@ -27,6 +27,9 @@ export const PREVIOUS_COMPARABLE_SET_UNAVAILABLE =
 
 export type PreviousComparableSetRequest = {
   sessionExerciseId: string;
+  /** Bind an active editor to its earlier read. Null means no setup was selected. */
+  expectedExerciseId?: string;
+  expectedEquipmentSnapshotId?: string | null;
   /**
    * The load meaning acknowledged at the current logging point. Weighted
    * comparisons remain unavailable until this is known.
@@ -53,6 +56,11 @@ export type PreviousComparableSetEvidence = {
     | "unknown";
   observedCompletionQuality: "trustworthy" | "owner_reported" | "unknown";
   hasPainOrLimitation?: boolean;
+  /** Historical snapshot labels for disclosure only, never proof of compatibility. */
+  equipmentLabel?: string | null;
+  attachmentLabel?: string | null;
+  /** A stricter proof for prefilling a pending planned set, separate from display. */
+  matchesCurrentPrescription?: boolean;
   correctionProvenance: {
     state: HistoryCorrectionFacet;
     count: number;
@@ -94,6 +102,7 @@ export type PreviousComparableSetResult =
       message: typeof PREVIOUS_COMPARABLE_SET_UNAVAILABLE;
       previousRecorded?: {
         workoutId: string;
+        setNo: number;
         localDate: string;
         historyHref: string;
         weight: number | null;
@@ -136,15 +145,19 @@ type ComparisonRow = {
   source_performed_load_semantics: string | null;
   source_load_entry_meaning: string | null;
   source_equipment_profile_kind: string | null;
+  source_equipment_label: string | null;
+  source_attachment_label: string | null;
   source_equipment_configuration_hash: string | null;
   source_observed_completed_at: Date | string | null;
   source_observed_completion_provenance: string | null;
   source_observed_completion_quality: string | null;
   source_has_pain_or_limitation: boolean | null;
+  source_matches_current_prescription: boolean | null;
   source_correction_count: number | null;
   source_correction_actions: unknown;
   compatible_rest_samples: unknown;
   recorded_workout_id: string | null;
+  recorded_set_no: number | null;
   recorded_local_date: string | null;
   recorded_weight: number | null;
   recorded_weight_unit: string | null;
@@ -236,9 +249,10 @@ function unavailable(
     currentSessionExerciseId,
     message: PREVIOUS_COMPARABLE_SET_UNAVAILABLE,
     reason,
-    ...(row?.recorded_workout_id && row.recorded_local_date ? {
+    ...(row?.recorded_workout_id && row.recorded_local_date && row.recorded_set_no != null ? {
       previousRecorded: {
         workoutId: row.recorded_workout_id,
+        setNo: row.recorded_set_no,
         localDate: row.recorded_local_date,
         historyHref: `/history/${row.recorded_workout_id}`,
         weight: row.recorded_weight,
@@ -253,11 +267,12 @@ function unavailable(
  * Returns the newest historical workout with one or more safely comparable
  * performed sets for each current session exercise.
  *
- * The database proof is intentionally independent of Program slots and names:
+ * The display proof is intentionally independent of Program slots and names:
  * exact `exercise_id`, a complete v1 performed-semantics tuple, compatible
  * metric shape, and (for numeric load) the same acknowledged load-entry
  * meaning are all required. Ranking happens only after those checks, so a
- * newer unsafe row cannot hide older safe evidence.
+ * newer unsafe row cannot hide older safe evidence. Prefilling over a target
+ * additionally requires matching frozen prescriptions in the latest workout.
  */
 export async function getPreviousComparableSets(
   db: Db,
@@ -275,6 +290,9 @@ export async function getPreviousComparableSets(
     distinctRequests.map((request, index) => sql`(
       ${request.sessionExerciseId}::uuid,
       ${request.loadEntryMeaning}::text,
+      ${request.expectedExerciseId ?? null}::uuid,
+      ${request.expectedEquipmentSnapshotId !== undefined}::boolean,
+      ${request.expectedEquipmentSnapshotId ?? null}::uuid,
       ${index}::integer
     )`),
     sql`, `,
@@ -284,7 +302,8 @@ export async function getPreviousComparableSets(
     sql`, `,
   );
   const executed = await db.execute(sql`
-    WITH requested(session_exercise_id, load_entry_meaning, request_order) AS (
+    WITH requested(session_exercise_id, load_entry_meaning,
+                   expected_exercise, check_setup, expected_setup, request_order) AS (
       VALUES ${values}
     ), current_context AS MATERIALIZED (
       SELECT
@@ -301,12 +320,19 @@ export async function getPreviousComparableSets(
         END AS current_metric_type,
         authoritative.load_type AS current_load_type,
         authoritative.load_semantics AS current_load_semantics,
+        current_equipment.unit AS current_equipment_unit,
+        current_equipment.geometry_certainty AS current_equipment_certainty,
+        current_equipment.selection_provenance AS current_equipment_selection,
         current_equipment.profile_kind AS current_equipment_profile_kind,
         current_equipment.configuration_hash
           AS current_equipment_configuration_hash
       FROM requested
       JOIN session_exercises current_exercise
         ON current_exercise.id = requested.session_exercise_id
+       AND (requested.expected_exercise IS NULL
+         OR current_exercise.exercise_id = requested.expected_exercise)
+       AND (NOT requested.check_setup
+         OR current_exercise.current_equipment_snapshot_id IS NOT DISTINCT FROM requested.expected_setup)
       JOIN workout_sessions current_session
         ON current_session.id = current_exercise.session_id
        AND current_session.user_id = ${userId}::uuid
@@ -344,6 +370,8 @@ export async function getPreviousComparableSets(
     ), ranked_safe_sets AS MATERIALIZED (
       SELECT
         current.current_session_exercise_id,
+        historical_exercise.id AS source_session_exercise_id,
+        historical_set.equipment_snapshot_id AS source_equipment_snapshot_id,
         historical_session.id AS source_workout_id,
         historical_session.source::text AS source_workout_source,
         historical_session.local_date AS source_local_date,
@@ -366,7 +394,12 @@ export async function getPreviousComparableSets(
         historical_set.performed_load_semantics
           AS source_performed_load_semantics,
         historical_set.load_entry_meaning AS source_load_entry_meaning,
+        historical_equipment.unit AS source_equipment_unit,
+        historical_equipment.geometry_certainty AS source_equipment_certainty,
+        historical_equipment.selection_provenance AS source_equipment_selection,
         historical_equipment.profile_kind AS source_equipment_profile_kind,
+        historical_equipment.equipment_label AS source_equipment_label,
+        historical_equipment.attachment_label AS source_attachment_label,
         historical_equipment.configuration_hash
           AS source_equipment_configuration_hash,
         historical_set.observed_completed_at AS source_observed_completed_at,
@@ -427,7 +460,8 @@ export async function getPreviousComparableSets(
         ON historical_session.id = historical_exercise.session_id
        AND historical_session.user_id = ${userId}::uuid
        AND historical_session.status = 'completed'
-       AND historical_session.finished_at IS NOT NULL
+       AND historical_session.finished_at BETWEEN historical_session.started_at
+         AND current.current_started_at
        AND historical_session.archived_at IS NULL
        AND historical_session.started_at < current.current_started_at
       JOIN completed_sets historical_set
@@ -529,6 +563,55 @@ export async function getPreviousComparableSets(
               historical_equipment.configuration_hash
           )
         )
+    ), planned_loads AS MATERIALIZED (
+      -- Limit this stricter proof to the requested exercises and display winners.
+      -- Program versions may differ. Compare stable lineage and the plans
+      -- captured at Start, never the mutable Program or equipment inventory.
+      SELECT
+        exercise.id AS session_exercise_id,
+        workout.source_program_id, workout.source_day_lineage_id,
+        exercise.source_slot_lineage_id, exercise.target_sets,
+        exercise.prescribed_metric_type, exercise.prescribed_load_type, exercise.prescribed_load_semantics,
+        exercise.prescribed_counting_basis,
+        occurrence.kind_ordinal, occurrence.completed_set_id,
+        occurrence.equipment_snapshot_id,
+        occurrence.planned_load, occurrence.planned_load_unit,
+        occurrence.planned_reps_min, occurrence.planned_reps_max
+      FROM (
+        SELECT current_session_exercise_id AS id FROM current_context
+        UNION
+        SELECT source_session_exercise_id FROM ranked_safe_sets WHERE source_rank = 1
+      ) selected
+      JOIN session_exercises exercise ON exercise.id = selected.id
+      JOIN workout_sessions workout ON workout.id = exercise.session_id
+       AND workout.user_id = ${userId}::uuid
+       AND workout.source = 'tracker'
+       AND workout.source_program_version_id IS NOT NULL
+      JOIN session_occurrences occurrence
+        ON occurrence.session_exercise_id = exercise.id
+       AND occurrence.session_id = workout.id
+       AND occurrence.kind = 'working_set' AND occurrence.origin = 'planned'
+       AND occurrence.planned_exercise_id = exercise.exercise_id
+       AND occurrence.kind_ordinal < exercise.target_sets
+       AND occurrence.planned_load = exercise.target_load
+       AND occurrence.planned_load_unit = exercise.target_load_unit
+       AND occurrence.planned_reps_min = exercise.target_reps_min
+       AND occurrence.planned_reps_max = exercise.target_reps_max
+       AND (
+         (workout.status = 'in_progress' AND occurrence.outcome = 'pending')
+         OR (workout.status = 'completed' AND occurrence.outcome = 'completed')
+       )
+      WHERE exercise.modification_type = 'as_planned'
+        AND exercise.substituted_for_exercise_id IS NULL
+        AND exercise.prescribed_semantics_version = 1
+        AND exercise.target_load BETWEEN 0 AND 2000
+        AND exercise.target_reps_min > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM session_exercises duplicate
+          WHERE duplicate.session_id = workout.id
+            AND duplicate.source_slot_lineage_id = exercise.source_slot_lineage_id
+            AND duplicate.id <> exercise.id
+        )
     )
     SELECT
       current.current_session_exercise_id,
@@ -559,14 +642,52 @@ export async function getPreviousComparableSets(
       candidate.source_performed_load_semantics,
       candidate.source_load_entry_meaning,
       candidate.source_equipment_profile_kind,
+      candidate.source_equipment_label,
+      candidate.source_attachment_label,
       candidate.source_equipment_configuration_hash,
       candidate.source_observed_completed_at,
       candidate.source_observed_completion_provenance,
       candidate.source_observed_completion_quality,
       candidate.source_has_pain_or_limitation,
+      (
+        candidate.source_workout_id = recorded.latest_workout_id
+        AND candidate.source_finished_at <= current.current_started_at
+        AND NOT candidate.source_has_pain_or_limitation
+        AND candidate.source_equipment_certainty = 'known'
+        AND current.current_equipment_certainty = 'known'
+        AND candidate.source_equipment_selection IN ('user_selected', 'auto_unique')
+        AND current.current_equipment_selection IN ('user_selected', 'auto_unique')
+        AND candidate.source_equipment_unit = current.current_equipment_unit
+        AND candidate.source_equipment_profile_kind = current.current_equipment_profile_kind
+        AND candidate.source_equipment_configuration_hash = current.current_equipment_configuration_hash
+        AND EXISTS (
+          SELECT 1 FROM planned_loads upcoming
+          JOIN planned_loads prior
+            ON prior.source_program_id = upcoming.source_program_id
+           AND prior.source_day_lineage_id = upcoming.source_day_lineage_id
+           AND prior.source_slot_lineage_id = upcoming.source_slot_lineage_id
+           AND prior.kind_ordinal = upcoming.kind_ordinal
+           AND prior.target_sets = upcoming.target_sets
+           AND prior.planned_load = upcoming.planned_load
+           AND prior.planned_load_unit = upcoming.planned_load_unit
+           AND prior.planned_reps_min = upcoming.planned_reps_min
+           AND prior.planned_reps_max = upcoming.planned_reps_max
+           AND prior.prescribed_counting_basis IS NOT DISTINCT FROM upcoming.prescribed_counting_basis
+          WHERE upcoming.session_exercise_id = current.current_session_exercise_id
+            AND upcoming.completed_set_id IS NULL
+            AND prior.completed_set_id = candidate.source_set_id
+            AND prior.session_exercise_id = candidate.source_session_exercise_id
+            AND prior.kind_ordinal = candidate.source_set_no - 1
+            AND prior.equipment_snapshot_id = candidate.source_equipment_snapshot_id
+            AND prior.prescribed_metric_type = candidate.source_metric_type
+            AND prior.prescribed_load_type = candidate.source_performed_load_type
+            AND prior.prescribed_load_semantics = candidate.source_performed_load_semantics
+        )
+      ) AS source_matches_current_prescription,
       candidate.source_correction_count,
       candidate.source_correction_actions,
       recorded.workout_id AS recorded_workout_id,
+      recorded.set_no AS recorded_set_no,
       recorded.local_date AS recorded_local_date,
       recorded.weight AS recorded_weight,
       recorded.weight_unit AS recorded_weight_unit,
@@ -601,19 +722,34 @@ export async function getPreviousComparableSets(
         current.current_session_exercise_id
      AND candidate.source_rank = 1
     LEFT JOIN LATERAL (
-      SELECT history.id AS workout_id, history.local_date,
-        recorded_set.weight, recorded_set.weight_unit, recorded_set.reps
-      FROM session_exercises recorded_exercise
-      JOIN workout_sessions history ON history.id = recorded_exercise.session_id
-      JOIN completed_sets recorded_set ON recorded_set.session_exercise_id = recorded_exercise.id
-      WHERE recorded_exercise.exercise_id = current.exercise_id
-        AND history.user_id = ${userId}::uuid
-        AND history.status = 'completed' AND history.archived_at IS NULL
-        AND history.finished_at IS NOT NULL
-        AND history.started_at < current.current_started_at
-        AND NOT recorded_set.is_warmup
-      ORDER BY history.started_at DESC, history.id DESC,
-        recorded_set.set_no DESC, recorded_set.id DESC
+      -- Keep the latest workout for the stricter override check before
+      -- filtering Last recorded. Hiding an intervening effort must never
+      -- promote an older load to "Same set last workout".
+      SELECT prior.*
+      FROM (
+        SELECT history.id AS workout_id, history.local_date, history.started_at,
+          recorded_set.id AS set_id, recorded_set.set_no,
+          recorded_set.weight, recorded_set.weight_unit, recorded_set.reps,
+          first_value(history.id) OVER (
+            ORDER BY history.started_at DESC, history.id DESC
+          ) AS latest_workout_id,
+          recorded_set.archived_at IS NULL
+            AND NOT recorded_set.exclude_from_analytics
+            AND history.finished_at BETWEEN history.started_at AND current.current_started_at
+            AS visible
+        FROM session_exercises recorded_exercise
+        JOIN workout_sessions history ON history.id = recorded_exercise.session_id
+        JOIN completed_sets recorded_set ON recorded_set.session_exercise_id = recorded_exercise.id
+        WHERE recorded_exercise.exercise_id = current.exercise_id
+          AND history.user_id = ${userId}::uuid
+          AND history.status = 'completed' AND history.archived_at IS NULL
+          AND history.finished_at IS NOT NULL
+          AND history.started_at < current.current_started_at
+          AND NOT recorded_set.is_warmup
+      ) prior
+      WHERE prior.visible
+      ORDER BY prior.started_at DESC, prior.workout_id DESC,
+        prior.set_no DESC, prior.set_id DESC
       LIMIT 1
     ) recorded ON true
     ORDER BY current.request_order, candidate.source_set_no, candidate.source_set_id
@@ -769,6 +905,10 @@ export async function getPreviousComparableSets(
               : "unknown",
           hasPainOrLimitation:
             row.source_has_pain_or_limitation === true,
+          equipmentLabel: row.source_equipment_label,
+          attachmentLabel: row.source_attachment_label,
+          matchesCurrentPrescription:
+            row.source_matches_current_prescription === true,
           correctionProvenance: {
             state: classifyHistoryCorrectionFacet(
               correctionActions(row.source_correction_actions),

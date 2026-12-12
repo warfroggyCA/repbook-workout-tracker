@@ -3,7 +3,7 @@ import "server-only";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@/db";
-import { analysisPackageManifests, programs } from "@/db/schema";
+import { analysisPackageManifests, programs, users } from "@/db/schema";
 import {
   ANALYSIS_PACKAGE_SCHEMA_VERSION,
   ANALYSIS_PACKAGE_SEMANTIC_VERSION,
@@ -11,6 +11,7 @@ import {
   analysisPackageRetainedSourceBindingsSchema,
   analysisQuestionSchema,
   analysisWindowDaysSchema,
+  type AnalysisPackageSourceBindingEntity,
 } from "@/lib/analysis-package";
 import type { AnalysisPackageSourceBinding } from "@/db/schema";
 import type { ExternalAnalysisResponseBinding } from "@/lib/external-analysis-response";
@@ -67,63 +68,118 @@ export type ExternalAnalysisSourceBindingFreshness =
       reason: "stale_program" | "stale_evidence" | "invalid_manifest";
     };
 
+type FreshnessRequest = {
+  bindings: unknown;
+  expectedSourceEvidenceRevision: string;
+};
+
+/**
+ * A single owner's list can cite the same workouts many times. Share only
+ * these reads, never a verdict. Every receipt still needs its own exact
+ * Program, evidence revision, hashes and mutation tokens.
+ */
+export async function getExternalAnalysisSourceBindingFreshnessBatch(
+  db: Db,
+  userId: string,
+  requests: readonly FreshnessRequest[],
+): Promise<ExternalAnalysisSourceBindingFreshness[]> {
+  const parsed = requests.map(({ bindings }) => {
+    const result = analysisPackageRetainedSourceBindingsSchema.safeParse(bindings);
+    if (!result.success) return null;
+    const programIds = idsFor(result.data, "programs");
+    const versionIds = idsFor(result.data, "program_versions");
+    if (programIds.length > 1 || versionIds.length > 1) return null;
+    return { bindings: result.data, programId: programIds[0], versionId: versionIds[0] };
+  });
+  if (parsed.every((item) => !item)) {
+    return requests.map(() => ({ ok: false, reason: "invalid_manifest" }));
+  }
+
+  // Observe the Program and the evidence revision in the same snapshot.
+  const heads = await db
+    .select({
+      revision: users.analysisEvidenceRevision,
+      programId: programs.id,
+      versionId: programs.currentVersionId,
+    })
+    .from(users)
+    .leftJoin(programs, and(
+      eq(programs.userId, users.id),
+      eq(programs.status, "active"),
+      isNull(programs.archivedAt),
+    ))
+    .where(eq(users.id, userId))
+    .limit(2);
+  const head = heads[0];
+  const results: ExternalAnalysisSourceBindingFreshness[] = [];
+  const pending = new Map<number, z.infer<typeof analysisPackageRetainedSourceBindingsSchema>>();
+  const ids = new Map<AnalysisPackageSourceBindingEntity, Set<string>>();
+  for (const [index, item] of parsed.entries()) {
+    if (!item) {
+      results.push({ ok: false, reason: "invalid_manifest" });
+      continue;
+    }
+    if (
+      heads.length !== 1 ||
+      (head.programId
+        ? item.programId !== head.programId || item.versionId !== head.versionId
+        : item.programId != null || item.versionId != null)
+    ) {
+      results.push({ ok: false, reason: "stale_program" });
+      continue;
+    }
+    results.push({ ok: false, reason: "stale_evidence" });
+    if (String(head.revision) !== requests[index].expectedSourceEvidenceRevision) continue;
+    pending.set(index, item.bindings);
+    for (const binding of item.bindings) {
+      const group = ids.get(binding.entity) ?? new Set<string>();
+      for (const id of binding.ids) group.add(id);
+      ids.set(binding.entity, group);
+    }
+  }
+  if (!pending.size) return results;
+
+  const live = await loadAnalysisSourceBindingState(
+    db,
+    Array.from(ids, ([entity, group]) => ({ entity, ids: [...group] })),
+  );
+  // A newly inserted source might not be one of the retained IDs.
+  if (await loadAnalysisEvidenceRevision(db, userId) !== String(head.revision)) return results;
+
+  const liveById = new Map(live.map((item) => [`${item.entity}:${item.id}`, item]));
+  for (const [index, bindings] of pending) {
+    const current = bindings.every((binding) => {
+      for (const retained of binding.revisions ?? []) {
+        if (liveById.get(`${binding.entity}:${retained.id}`)?.revision !== retained.revision) {
+          return false;
+        }
+      }
+      const retainedVersions = new Map(
+        (binding.versionTokens ?? []).map((item) => [item.id, item.token]),
+      );
+      return binding.contentHashes.every((retained) => {
+        const source = liveById.get(`${binding.entity}:${retained.id}`);
+        return (
+          source?.contentHash === retained.hash &&
+          (binding.versionTokens == null || source.versionToken === retainedVersions.get(retained.id))
+        );
+      });
+    });
+    if (current) results[index] = { ok: true };
+  }
+  return results;
+}
+
 export async function getExternalAnalysisSourceBindingFreshness(
   db: Db,
   userId: string,
   bindings: unknown,
   expectedSourceEvidenceRevision: string,
 ): Promise<ExternalAnalysisSourceBindingFreshness> {
-  const parsed = analysisPackageRetainedSourceBindingsSchema.safeParse(bindings);
-  if (!parsed.success) return { ok: false, reason: "invalid_manifest" };
-
-  const boundProgramIds = idsFor(parsed.data, "programs");
-  const boundVersionIds = idsFor(parsed.data, "program_versions");
-  if (boundProgramIds.length > 1 || boundVersionIds.length > 1) {
-    return { ok: false, reason: "invalid_manifest" };
-  }
-  const currentPrograms = await db
-    .select({ id: programs.id, currentVersionId: programs.currentVersionId })
-    .from(programs)
-    .where(
-      and(
-        eq(programs.userId, userId),
-        eq(programs.status, "active"),
-        isNull(programs.archivedAt),
-      ),
-    );
-  const current = currentPrograms[0];
-  const programIsCurrent = current
-    ? boundProgramIds[0] === current.id &&
-      boundVersionIds[0] === current.currentVersionId
-    : boundProgramIds.length === 0 && boundVersionIds.length === 0;
-  if (currentPrograms.length > 1 || !programIsCurrent) {
-    return { ok: false, reason: "stale_program" };
-  }
-  const currentSourceEvidenceRevision =
-    await loadAnalysisEvidenceRevision(db, userId);
-  if (currentSourceEvidenceRevision !== expectedSourceEvidenceRevision) {
-    return { ok: false, reason: "stale_evidence" };
-  }
-
-  const live = await loadAnalysisSourceBindingState(db, parsed.data);
-  const liveById = new Map(
-    live.map((item) => [`${item.entity}:${item.id}`, item]),
+  const [result] = await getExternalAnalysisSourceBindingFreshnessBatch(
+    db, userId, [{ bindings, expectedSourceEvidenceRevision }],
   );
-  return parsed.data.every((binding) => {
-    const retainedVersions = new Map(
-      (binding.versionTokens ?? []).map((item) => [item.id, item.token]),
-    );
-    return binding.contentHashes.every((retained) => {
-      const currentSource = liveById.get(`${binding.entity}:${retained.id}`);
-      return (
-        currentSource?.contentHash === retained.hash &&
-        (binding.versionTokens == null ||
-          currentSource.versionToken === retainedVersions.get(retained.id))
-      );
-    });
-  })
-    ? { ok: true }
-    : { ok: false, reason: "stale_evidence" };
+  return result;
 }
 
 export async function getExternalAnalysisResponseBinding(

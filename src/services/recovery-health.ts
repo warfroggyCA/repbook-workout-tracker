@@ -1633,7 +1633,6 @@ export async function evaluateApplicationIntegrity(
         'Automatic snapshot retention failed and will retry from its tombstone.',
         jsonb_build_object(
           'attempts', s.deletion_attempts,
-          'reason', s.deletion_failure_reason,
           'requestedAt', s.deletion_requested_at
         )
       FROM data_snapshots s
@@ -1922,16 +1921,14 @@ export async function runSnapshotIntegrityCheck(
         dependencies
       );
       verifiedRecords += Number(verified.snapshot.recordCounts.total ?? 0);
-    } catch (error) {
+    } catch {
       findings.push({
         checkKey: "snapshot.object_readback",
         severity: "error",
         entityType: "data_snapshot",
         entityId: snapshot.id,
         message: "A selected snapshot could not be read and verified again.",
-        details: {
-          reason: error instanceof Error ? error.message.slice(0, 500) : "Unknown error",
-        },
+        details: {},
       });
     }
   }

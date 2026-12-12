@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cableEntryOptions,
   selectCombinedIndependentCableLoad,
   selectCableLoad,
   type CableLoadConfig,
@@ -19,6 +20,22 @@ const irregularShared: CableLoadConfig = {
 };
 
 describe("selectCableLoad", () => {
+  it("offers only real shared positions in the displayed unit for a shared selector", () => {
+    const shared: CableLoadConfig = {
+      ...irregularShared,
+      stackCount: 2,
+      unit: "kg",
+      ratio: { status: "known", numerator: 1, denominator: 2 },
+    };
+    const options = cableEntryOptions(shared, "displayed_stack");
+    expect(options.map(({ load }) => load)).toEqual([10, 15, 22.5, 30, 42.5]);
+    expect(options[2].selections).toEqual([{
+      stackOrdinal: 0, step: { displayedLoad: 22.5, stepIndex: 2, positionLabel: "Pin 3" },
+    }]);
+    expect(cableEntryOptions(shared, "combined_stacks")).toEqual([]);
+    expect(cableEntryOptions(shared, "per_stack")).toEqual([]);
+  });
+
   it("uses explicit irregular steps for exact and nearest pin guidance", () => {
     expect(selectCableLoad(22.5, irregularShared)).toMatchObject({
       status: "available",
@@ -167,6 +184,179 @@ describe("selectCombinedIndependentCableLoad", () => {
     ],
     ratio: { status: "known", numerator: 1, denominator: 2 },
   };
+
+  function towers(...loads: number[][]): CableLoadConfig {
+    return {
+      ...independent,
+      stackCount: loads.length,
+      schedules: loads.map((values, index) => ({
+        stackOrdinal: index + 1,
+        steps: values.map((displayedLoad, stepIndex) => ({
+          displayedLoad,
+          stepIndex,
+          positionLabel: `Stack ${index + 1} pin ${stepIndex}`,
+        })),
+      })),
+    };
+  }
+
+  it("intersects irregular per-stack values and retains the original pin identities", () => {
+    const config = towers([25, 10, 40, 25], [40, 25, 50], [10, 25, 40]);
+    config.schedules!.reverse();
+    const options = cableEntryOptions(config, "per_stack");
+    expect(options.map(({ load }) => load)).toEqual([25, 40]);
+    expect(options[0].selections).toEqual([
+      { stackOrdinal: 1, step: { stepIndex: 0, displayedLoad: 25, positionLabel: "Stack 1 pin 0" } },
+      { stackOrdinal: 2, step: { stepIndex: 1, displayedLoad: 25, positionLabel: "Stack 2 pin 1" } },
+      { stackOrdinal: 3, step: { stepIndex: 1, displayedLoad: 25, positionLabel: "Stack 3 pin 1" } },
+    ]);
+    expect(cableEntryOptions(config, "displayed_stack")).toEqual([]);
+    expect(cableEntryOptions(independent, "per_stack")).toEqual([]);
+  });
+
+  it("agrees with exact guidance on every reachable combined load and skips holes", () => {
+    const config = towers([10, 20, 30], [10, 20, 30]);
+    const options = cableEntryOptions(config, "combined_stacks");
+    expect(options.map(({ load }) => load)).toEqual([20, 30, 40, 50, 60]);
+    expect(options[2].selections.map(({ step }) => step.displayedLoad)).toEqual([20, 20]);
+    for (const { load, selections } of options) {
+      expect(selectCombinedIndependentCableLoad(load, config)).toMatchObject({
+        status: "available", exact: { displayedTotal: load, selections },
+      });
+    }
+    const irregular = towers([0, 1.01], [0.1, 0.2], [0.2]);
+    expect(cableEntryOptions(irregular, "combined_stacks").map(({ load }) => load))
+      .toEqual([0.3, 0.4, 1.31, 1.41]);
+  });
+
+  it("preserves the existing pin-key order when equal displayed values are impossible", () => {
+    const config = towers([10, 20], [15, 25]);
+    config.schedules![0].steps[0].stepIndex = 2;
+    config.schedules![0].steps[1].stepIndex = 10;
+    const options = cableEntryOptions(config, "combined_stacks");
+    expect(options[1]).toMatchObject({
+      load: 35, selections: [{ step: { stepIndex: 10 } }, { step: { stepIndex: 0 } }],
+    });
+    config.schedules!.reverse().forEach(({ steps }) => steps.reverse());
+    expect(cableEntryOptions(config, "combined_stacks")).toEqual(options);
+  });
+
+  it("withholds live options on incomplete or invalid geometry, including conflicting pins", () => {
+    const conflicting = towers([10, 20], [10, 20]);
+    conflicting.schedules![0].steps[1].stepIndex = 0;
+    const malformed: CableLoadConfig[] = [
+      conflicting, towers([10.001], [10.001]), towers([10], []),
+      { ...independent, geometryStatus: "partial" },
+      { ...independent, geometryStatus: "unknown" },
+      { ...independent, unit: null },
+      { ...independent, schedules: null },
+      { ...independent, ratio: { status: "known", numerator: 1, denominator: 0 } },
+    ];
+    for (const config of malformed) {
+      expect(cableEntryOptions(config, "per_stack")).toEqual([]);
+      expect(cableEntryOptions(config, "combined_stacks")).toEqual([]);
+    }
+    expect(selectCombinedIndependentCableLoad(30, conflicting)).toEqual({
+      status: "unavailable", reason: "invalid_configuration",
+    });
+  });
+
+  it("guards impossible stack and step counts before expanding the input", () => {
+    const enormous = { ...independent, stackCount: Number.MAX_SAFE_INTEGER };
+    const tooManySteps = towers([10], [10]);
+    tooManySteps.schedules![1].steps.length = 1_000_000;
+    for (const config of [enormous, tooManySteps]) {
+      expect(selectCombinedIndependentCableLoad(30, config)).toEqual({
+        status: "unavailable", reason: "invalid_configuration",
+      });
+      expect(selectCableLoad([10, 20], config)).toMatchObject({ status: "unavailable" });
+      expect(cableEntryOptions(config, "combined_stacks")).toEqual([]);
+    }
+  });
+
+  it("never offers partial guidance after exceeding either the sum or the work budget", () => {
+    // Distinct, rapidly growing totals. The other case has few distinct
+    // totals but would need over 250,000 combinations of recorded pins.
+    const distinct = towers(...Array.from({ length: 16 }, (_, i) => [0, 2 ** i]));
+    const steps = Array.from({ length: 500 }, (_, i) => i);
+    const dense = towers(steps, steps);
+    for (const config of [distinct, dense]) {
+      expect(selectCombinedIndependentCableLoad(0, config)).toEqual({
+        status: "unavailable", reason: "search_limit_exceeded",
+      });
+      expect(cableEntryOptions(config, "combined_stacks")).toEqual([]);
+      expect(cableEntryOptions(config, "per_stack")[0].load).toBe(0);
+    }
+  });
+
+  it.each([
+    [100, "exact"],
+    [99, "nearestAbove"],
+    [101, "nearestBelow"],
+  ] as const)("prefers 50 + 50 for target %i lb when 100 lb is %s", (target, field) => {
+    const result = selectCombinedIndependentCableLoad(target, {
+      ...towers([25, 50, 75], [25, 50, 75]),
+      ratio: { status: "unknown" },
+    });
+    expect(result).toMatchObject({
+      status: "available",
+      enteredTarget: target,
+      unit: "lb",
+      [field]: {
+        displayedTotal: 100,
+        selections: [
+          { stackOrdinal: 1, step: { displayedLoad: 50, stepIndex: 1, positionLabel: "Stack 1 pin 1" } },
+          { stackOrdinal: 2, step: { displayedLoad: 50, stepIndex: 1, positionLabel: "Stack 2 pin 1" } },
+        ],
+        nominalHandleResistanceTotal: null,
+      },
+    });
+    if (target !== 100) expect(result).toMatchObject({ exact: null });
+  });
+
+  it("uses the recorded pins for an equal split across irregular schedules", () => {
+    const result = selectCombinedIndependentCableLoad(67.5, {
+      ...towers([15, 22.5, 30], [15, 30, 22.5, 22.5], [22.5]),
+      unit: "kg",
+    });
+    expect(result).toMatchObject({
+      status: "available",
+      unit: "kg",
+      exact: {
+        displayedTotal: 67.5,
+        selections: [
+          { stackOrdinal: 1, step: { displayedLoad: 22.5, stepIndex: 1 } },
+          { stackOrdinal: 2, step: { displayedLoad: 22.5, stepIndex: 2 } },
+          { stackOrdinal: 3, step: { displayedLoad: 22.5, stepIndex: 0 } },
+        ],
+        nominalHandleResistanceTotal: 33.75,
+      },
+    });
+  });
+
+  it("never rounds the split to pins whose sum would change the total", () => {
+    const config = towers([50, 50.01], [50, 50.01]);
+    expect(selectCombinedIndependentCableLoad(100.01, config)).toMatchObject({
+      exact: {
+        displayedTotal: 100.01,
+        selections: [{ step: { displayedLoad: 50 } }, { step: { displayedLoad: 50.01 } }],
+      },
+    });
+  });
+
+  it("keeps the original tie-break when only a subtotal can split evenly", () => {
+    const config = towers([10, 20, 30], [10, 20, 30], [30]);
+    expect(selectCombinedIndependentCableLoad(70, config)).toMatchObject({
+      exact: {
+        displayedTotal: 70,
+        selections: [
+          { step: { displayedLoad: 10 } },
+          { step: { displayedLoad: 30 } },
+          { step: { displayedLoad: 30 } },
+        ],
+      },
+    });
+  });
 
   it("solves the entered value as one combined total and retains both pins", () => {
     expect(selectCombinedIndependentCableLoad(45, independent)).toMatchObject({

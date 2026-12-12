@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as calendar from "@/lib/workout-calendar";
 import { eq } from "drizzle-orm";
 import {
   auditLogs,
@@ -121,6 +122,24 @@ describe("Session Compiler durable review and acceptance", () => {
     process.env.PROGRAM_EDITOR_ENABLED = priorProgramEditor;
     process.env.SESSION_COMPILER_ENABLED = priorCompiler;
     await database.close();
+  });
+
+  it("keeps the reviewed suggestion ready when calendar rules disagree", async () => {
+    const { db } = database;
+    const proposal = await createSessionCompilerProposal(db, userId, {
+      dayLineageId, requestedMinutes: 60, energy: "usual", clientMutationId: crypto.randomUUID(),
+    });
+    const key = crypto.randomUUID();
+    const accept = () => acceptSessionCompilerProposal(db, userId, proposal.id, key, "America/Toronto");
+    const mismatch = vi.spyOn(calendar, "workoutLocalDate").mockReturnValue("1999-12-31");
+    try {
+      expect(await accept()).toEqual({ outcome: "calendar_unavailable" });
+      expect(await db.select().from(workoutSessions)).toHaveLength(0);
+      expect(await db.query.sessionCompilerProposals.findFirst()).toMatchObject({ status: "ready" });
+    } finally {
+      mismatch.mockRestore();
+    }
+    expect(await accept()).toMatchObject({ outcome: "accepted" });
   });
 
   it("stores a reviewable proposal and atomically accepts exactly one immutable workout without changing the Program", async () => {

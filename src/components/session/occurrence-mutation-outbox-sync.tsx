@@ -1,8 +1,10 @@
 "use client";
 
+import { matchesDeviceSave, recoverDeviceSave } from "@/lib/device-save-recovery";
+import { toast } from "sonner";
 import { deliverNextWorkoutCommand, wakeWorkoutCommandQueue } from "@/lib/workout-command-queue";
 
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AlertTriangle, CloudUpload, RotateCcw, Trash2 } from "lucide-react";
 import { mutateOccurrence } from "@/app/actions/sessions";
 import { Badge } from "@/components/ui/badge";
@@ -15,15 +17,14 @@ import {
   DrawerTitle,
 } from "@/components/ui/drawer";
 import {
-  discardUnreadableOccurrenceMutationOutbox,
+  reviewUnreadableOccurrenceMutationOutbox,
+  deferOccurrenceMutationForUpdateUnlocked,
   getOccurrenceMutationOutboxServerSnapshot,
   getOccurrenceMutationOutboxSnapshot,
   markOccurrenceMutationNeedsAttentionUnlocked,
   markOccurrenceMutationTransientFailureUnlocked,
   publishOccurrenceMutationOutboxEvent,
-  removeOccurrenceMutation,
   removeOccurrenceMutationUnlocked,
-  retryOccurrenceMutation,
   subscribeToOccurrenceMutationOutbox,
   withOccurrenceMutationOutboxLock,
   type OccurrenceMutationOutboxEntry,
@@ -67,11 +68,11 @@ export async function syncNextOccurrenceMutation(
   activeOwners.add(ownerId);
   let queuedWake = false;
   try {
-    await deliverNextWorkoutCommand(ownerId, command => command.kind === "occurrence", async (command) => {
+    await deliverNextWorkoutCommand(ownerId, command => command.kind === "occurrence", async (command, canDispatch) => {
       const entry = await withOccurrenceMutationOutboxLock(() =>
-        getOccurrenceMutationOutboxSnapshot().entries.find(entry => entry.ownerId === ownerId && entry.clientKey === command.entry.clientKey)
+        canDispatch() && command.kind === "occurrence" && matchesDeviceSave(command) ? command.entry : null
       );
-      if (!entry || entry.clientKey !== command.entry.clientKey || (typeof navigator !== "undefined" && !navigator.onLine)) {
+      if (!entry || entry.clientKey !== command.entry.clientKey || !canDispatch()) {
         return;
       }
       publishOccurrenceMutationOutboxEvent({
@@ -96,10 +97,7 @@ export async function syncNextOccurrenceMutation(
           actionDeadlineMs,
         );
         await withOccurrenceMutationOutboxLock(() => {
-          const current = getOccurrenceMutationOutboxSnapshot().entries.find(item => item.ownerId === ownerId && item.clientKey === entry.clientKey);
-          if (!current || current.expectedRevision !== entry.expectedRevision || current.operation !== entry.operation ||
-              current.occurrenceId !== entry.occurrenceId || current.reason !== entry.reason ||
-              current.note !== entry.note || (current.reasonCode ?? null) !== (entry.reasonCode ?? null)) return;
+          if (!matchesDeviceSave(command)) return;
           if (result.outcome === "saved" || result.outcome === "replayed") {
             const removed = removeOccurrenceMutationUnlocked(entry.clientKey);
             if (!removed.ok) {
@@ -138,14 +136,19 @@ export async function syncNextOccurrenceMutation(
         const timedOut = isDocumentActionTimeout(error);
         if (timedOut) reportDocumentActionTimeout();
         const deploymentMismatch = !timedOut && reportDeploymentMismatch(error);
-        await withOccurrenceMutationOutboxLock(() => markOccurrenceMutationTransientFailureUnlocked(
-          entry.clientKey,
-          timedOut
-            ? TIMED_OUT_FAILURE
-            : deploymentMismatch
-              ? UPDATED_APP_FAILURE
-              : TRANSIENT_FAILURE,
-        ));
+        const failed = await withOccurrenceMutationOutboxLock(() => {
+          if (!matchesDeviceSave(command)) return false;
+          if (deploymentMismatch) {
+            deferOccurrenceMutationForUpdateUnlocked(entry.clientKey, UPDATED_APP_FAILURE);
+          } else {
+            markOccurrenceMutationTransientFailureUnlocked(
+              entry.clientKey,
+              timedOut ? TIMED_OUT_FAILURE : TRANSIENT_FAILURE,
+            );
+          }
+          return true;
+        });
+        if (!failed) return;
         publishOccurrenceMutationOutboxEvent({
           type: "failed",
           clientKey: entry.clientKey,
@@ -180,6 +183,8 @@ export function OccurrenceMutationOutboxSync({ ownerId }: { ownerId: string }) {
 
   return (
     <OccurrenceMutationOutboxTray
+      key={ownerId}
+      ownerId={ownerId}
       entries={entries}
       storageError={snapshot.error}
       onWake={wake}
@@ -188,30 +193,31 @@ export function OccurrenceMutationOutboxSync({ ownerId }: { ownerId: string }) {
 }
 
 export function OccurrenceMutationOutboxTray({
+  ownerId,
   entries,
   storageError,
   onWake,
 }: {
+  ownerId: string;
   entries: OccurrenceMutationOutboxEntry[];
   storageError: string | null;
   onWake: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
-  const [confirmUnreadable, setConfirmUnreadable] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<(typeof entries)[number] | null>(null);
+  const [review, setReview] = useState<ReturnType<typeof reviewUnreadableOccurrenceMutationOutbox>>(null);
+  const [discardFailed, setDiscardFailed] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const pendingDiscard = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pendingDiscard.current?.abort(), [ownerId]);
   const attentionCount = entries.filter(
     (entry) => entry.status === "needs_attention",
   ).length;
   if (entries.length === 0 && !storageError) return null;
 
   async function discard(entry: OccurrenceMutationOutboxEntry) {
-    const removed = await removeOccurrenceMutation(entry.clientKey);
-    if (!removed.ok) return;
-    publishOccurrenceMutationOutboxEvent({
-      type: "discarded",
-      clientKey: entry.clientKey,
-      sessionId: entry.sessionId,
-    });
+    const removed = await recoverDeviceSave({ kind: "occurrence", entry }, "discard");
+    if (!removed.ok) toast.error(removed.reason);
     setConfirmRemove(null);
   }
 
@@ -223,6 +229,7 @@ export function OccurrenceMutationOutboxTray({
         className={`fixed left-3 z-30 min-h-11 max-w-[calc(100vw-1.5rem)] shadow-lg ${OCCURRENCE_OUTBOX_OFFSET_CLASS_NAME}`}
         onClick={() => setOpen(true)}
         aria-label="Open unsaved workout changes"
+        id="review-workout-change-copies"
       >
         {attentionCount > 0 || storageError ? (
           <AlertTriangle className="size-4" />
@@ -233,7 +240,12 @@ export function OccurrenceMutationOutboxTray({
           ? "Workout changes need attention"
           : `${entries.length} change${entries.length === 1 ? "" : "s"} on this device`}
       </Button>
-      <Drawer open={open} onOpenChange={setOpen} showSwipeHandle>
+      <Drawer open={open} onOpenChange={(next) => {
+        if (!next) pendingDiscard.current?.abort();
+        setOpen(next);
+        setReview(null);
+        setDiscardFailed(false);
+      }} showSwipeHandle>
         <DrawerContent className="[--drawer-content-max-height:calc(100dvh-2rem)]">
           <DrawerHeader>
             <DrawerTitle>Workout-item device copies</DrawerTitle>
@@ -247,22 +259,33 @@ export function OccurrenceMutationOutboxTray({
             {storageError && (
               <div role="alert" className="rounded-xl border border-destructive/40 p-3 text-sm">
                 <p>{storageError}</p>
-                {confirmUnreadable ? (
+                {discardFailed && (
+                  <p className="mt-2">Nothing was discarded. The copies changed or Repbook couldn’t confirm they all belong to you. Keep this browser’s data.</p>
+                )}
+                {review ? (
                   <div className="mt-3 flex flex-wrap gap-2">
                     <p className="basis-full font-medium">
-                      Discard the entire unreadable device queue? Its workout
-                      ownership cannot be verified, and this cannot be undone.
+                      {review.count === 1 ? "Discard this workout change?" : `Discard all ${review.count} workout changes in this queue?`}{" "}
+                      You’ll lose any unsaved changes. This can’t be undone.
                     </p>
                     <Button
                       type="button"
                       size="sm"
                       variant="destructive"
                       className="min-h-11"
-                      onClick={() => {
-                        if (discardUnreadableOccurrenceMutationOutbox().ok) {
-                          setConfirmUnreadable(false);
-                          onWake();
-                        }
+                      disabled={discarding}
+                      onClick={async () => {
+                        if (pendingDiscard.current) return;
+                        const controller = new AbortController();
+                        pendingDiscard.current = controller;
+                        setDiscarding(true);
+                        const removed = await review.discard(controller.signal);
+                        pendingDiscard.current = null;
+                        setDiscarding(false);
+                        if (controller.signal.aborted) return;
+                        setReview(null);
+                        setDiscardFailed(!removed);
+                        onWake();
                       }}
                     >
                       <Trash2 className="size-4" /> Discard unreadable device queue
@@ -272,7 +295,8 @@ export function OccurrenceMutationOutboxTray({
                       size="sm"
                       variant="ghost"
                       className="min-h-11"
-                      onClick={() => setConfirmUnreadable(false)}
+                      disabled={discarding}
+                      onClick={() => setReview(null)}
                     >
                       Keep it
                     </Button>
@@ -283,7 +307,12 @@ export function OccurrenceMutationOutboxTray({
                     size="sm"
                     variant="outline"
                     className="mt-3 min-h-11"
-                    onClick={() => setConfirmUnreadable(true)}
+                    disabled={discarding}
+                    onClick={() => {
+                      const next = reviewUnreadableOccurrenceMutationOutbox(ownerId);
+                      setReview(next);
+                      setDiscardFailed(!next);
+                    }}
                   >
                     Review unreadable device queue
                   </Button>
@@ -314,12 +343,16 @@ export function OccurrenceMutationOutboxTray({
                         size="sm"
                         className="min-h-11"
                         variant="outline"
-                        onClick={() => void retryOccurrenceMutation(entry.clientKey).then(onWake)}
+                        onClick={async () => {
+                          const result = await recoverDeviceSave({ kind: "occurrence", entry }, "retry");
+                          if (!result.ok) toast.error(result.reason);
+                          else onWake();
+                        }}
                       >
                         <RotateCcw className="size-4" /> Retry save
                       </Button>
                     )}
-                    {confirmRemove === entry.clientKey ? (
+                    {confirmRemove === entry ? (
                       <>
                         <Button type="button" size="sm" className="min-h-11" variant="destructive" onClick={() => void discard(entry)}>
                           Discard device copy
@@ -329,7 +362,7 @@ export function OccurrenceMutationOutboxTray({
                         </Button>
                       </>
                     ) : (
-                      <Button type="button" size="sm" className="min-h-11" variant="ghost" onClick={() => setConfirmRemove(entry.clientKey)}>
+                      <Button type="button" size="sm" className="min-h-11" variant="ghost" onClick={() => setConfirmRemove(entry)}>
                         <Trash2 className="size-4" /> Review device copy
                       </Button>
                     )}

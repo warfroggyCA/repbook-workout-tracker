@@ -144,6 +144,13 @@ describe("H01 performed-first History evidence", () => {
     expect(
       classifyHistoryProvenance({ source: "hevy", importBatchId: "batch" }),
     ).toBe("imported");
+    const sample = {
+      id: "sample-id", source: "repbook_sample_v1",
+      sourceWorkoutKey: "repbook-sample-v1:sample-id", importBatchId: null,
+    };
+    expect(classifyHistoryProvenance(sample)).toBe("sample");
+    expect(classifyHistoryProvenance({ ...sample, id: "other" })).toBe("legacy");
+    expect(classifyHistoryProvenance({ ...sample, importBatchId: "batch" })).toBe("imported");
     expect(
       classifyHistoryProvenance({ source: "older_source", importBatchId: null }),
     ).toBe("legacy");

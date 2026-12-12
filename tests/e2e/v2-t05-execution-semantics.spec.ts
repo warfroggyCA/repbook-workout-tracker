@@ -6,6 +6,7 @@ import {
   waitForHydratedReactHandler,
   waitForHydratedServerAction,
 } from "../helpers/react-readiness";
+import { discardWorkout } from "../helpers/discard-workout";
 import { observeGauntletPageErrors } from "../helpers/v2-gauntlet-a-errors";
 
 async function signInAndStartDayA(page: Page) {
@@ -225,20 +226,6 @@ async function waitForSkippedSetupToSettle(page: Page) {
   // after their deliberate handoff, so it cannot consume the test's Enter.
   await expect(page.getByTestId("current-exercise-card")
     .getByTestId("current-set-entry")).toBeFocused();
-}
-
-async function discardWorkout(page: Page) {
-  await page
-    .getByRole("complementary", { name: "Workout status" })
-    .getByRole("button", { name: /^(?:Review and finish workout|Finish workout)$/ })
-    .click();
-  const finish = page.getByRole("dialog", { name: "Finish workout" });
-  await finish.getByRole("button", { name: "Discard workout", exact: true }).click();
-  const confirmation = page.getByRole("dialog", { name: /^Discard .+\?$/ });
-  await confirmation
-    .getByRole("button", { name: "Confirm discard", exact: true })
-    .click();
-  await expect(page).toHaveURL(/\/today$/);
 }
 
 test("moves keyboard focus off a rebound Log action during a held no-rest save", async ({

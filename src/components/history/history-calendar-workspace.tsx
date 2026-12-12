@@ -6,7 +6,6 @@ import {
 import type {
   HistoryCalendarRecord,
   HistoryRangeKey,
-  HistoryReport,
 } from "@/services/history-report";
 import type { HistoryLens } from "@/services/history-lenses";
 
@@ -34,7 +33,6 @@ export function HistoryCalendarWorkspace({
   ownerToday,
   unit,
 }: {
-  report: HistoryReport;
   records: HistoryCalendarRecord[];
   context: HistoryContext & {
     range: HistoryRangeKey;

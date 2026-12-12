@@ -13,8 +13,13 @@ import {
   adjustScheduledProgramEvent,
   completeNonResistanceScheduledEvent,
   getCurrentProgramSchedule,
+  getProgramScheduleEditorState,
   publishProgramSchedule,
 } from "@/services/program-schedules";
+import { completeWorkoutSession, startWorkoutSession } from "@/services/session-lifecycle";
+import { captureUserSnapshot } from "@/services/snapshot-capture";
+import { validateSnapshotPayload } from "@/services/snapshot-restore";
+import { addLocalDays, workoutLocalDate } from "@/lib/workout-calendar";
 import { getTodayData } from "@/services/today";
 import {
   createMigratedTestDatabase,
@@ -229,6 +234,103 @@ describe("Program schedule service", () => {
     });
   }
 
+  it("appends only a reviewed future cycle and preserves workout and schedule evidence", async () => {
+    const db = database.db;
+    const zone = "America/Toronto";
+    const original = fixedDocument(firstLineageId, secondLineageId);
+    const result = await publish(original);
+    if (result.outcome !== "published") throw new Error("Publication failed.");
+    const read = () => getProgramScheduleEditorState(db, userId, programId, zone);
+    const first = (await read())?.nextEvent;
+    if (!first) throw new Error("Expected the first scheduled event.");
+    const started = await startWorkoutSession(db, userId, firstTemplateId, undefined, {
+      timezone: zone,
+      startRequestKey: crypto.randomUUID(),
+      scheduledStart: {
+        scheduledProgramEventId: first.id,
+        expectedEventRevision: first.revision,
+        programScheduleVersionId: result.scheduleVersionId,
+        programScheduleVersionHash: result.contentHash,
+      },
+    });
+    if (started.outcome !== "created") throw new Error("Start failed.");
+    const late = addLocalDays(workoutLocalDate(new Date(), zone), 21);
+    const later = addLocalDays(late, 1);
+    const next = { ...original, startsOn: later, targetEndsOn: addLocalDays(later, 6) };
+    const review = {
+      mode: "append" as const,
+      reviewedTimezone: zone,
+      expectedOwnerRevision: (await read())!.expectedOwnerRevision,
+      expectedCurrentScheduleVersionId: result.scheduleVersionId,
+      requestId: crypto.randomUUID(),
+    };
+    const remaining = await db.query.scheduledProgramEvents.findMany({
+      where: eq(scheduledProgramEvents.status, "scheduled"),
+      orderBy: asc(scheduledProgramEvents.sequenceNo),
+    });
+    for (const event of remaining) {
+      const moved = event.sequenceNo === 7;
+      if (moved) {
+        expect(await adjustScheduledProgramEvent(db, userId, {
+          eventId: event.id, requestId: crypto.randomUUID(), expectedRevision: 0,
+          adjustment: { kind: "manual_reschedule", toLocalDate: late },
+        })).toMatchObject({ outcome: "applied" });
+      }
+      expect(await adjustScheduledProgramEvent(db, userId, {
+        eventId: event.id, requestId: crypto.randomUUID(), expectedRevision: moved ? 1 : 0,
+        adjustment: { kind: "skip" },
+      })).toMatchObject({ outcome: "applied" });
+    }
+    expect(await read()).toMatchObject({ canStartNextCycle: false, hasStartedEvent: true });
+    expect(await publish(next, review)).toEqual({ outcome: "conflict" });
+    await completeWorkoutSession(db, {
+      id: userId,
+      coachingPrefs: { aggressiveness: "conservative", substitutionSuggestions: true,
+        deloadSuggestions: true, weeklyReview: true },
+    }, { sessionId: started.sessionId, completionReason: "user_choice" });
+    const ready = await read();
+    expect(ready).toMatchObject({ canStartNextCycle: true, earliestNextStartDate: later });
+    review.expectedOwnerRevision = ready!.expectedOwnerRevision;
+    const before = await captureUserSnapshot(db, userId, new Date(), "test");
+    expect(before.tables.workout_sessions).toHaveLength(1);
+    expect(before.tables.scheduled_program_events).toHaveLength(7);
+
+    const overlap = { ...next, startsOn: late, targetEndsOn: addLocalDays(late, 6) };
+    expect(await publish(overlap, review)).toEqual({ outcome: "conflict" });
+    expect(await publish(next, { ...review, expectedOwnerRevision: "1" })).toEqual({ outcome: "conflict" });
+    expect(await publish(next, { ...review, reviewedTimezone: "UTC" })).toEqual({ outcome: "invalid" });
+    expect(await publish(next, { ...review, expectedCurrentScheduleVersionId: null })).toEqual({ outcome: "invalid" });
+    expect(await publish(next, { expectedCurrentScheduleVersionId: result.scheduleVersionId })).toEqual({ outcome: "conflict" });
+    const saved = await publish(next, review);
+    if (saved.outcome !== "published") throw new Error("Append failed.");
+    expect(saved).toMatchObject({ scheduleId: result.scheduleId, versionNo: 2, eventCount: 7 });
+    expect(await publish(next, review)).toEqual({ ...saved, outcome: "replayed" });
+    expect(await publish(overlap, review)).toEqual({ outcome: "conflict" });
+    expect(await read()).toMatchObject({
+      version: { parentVersionId: result.scheduleVersionId },
+      nextEvent: { currentLocalDate: later },
+      earliestReplacementDate: later, canStartNextCycle: false,
+    });
+    expect(await publish(overlap, { expectedCurrentScheduleVersionId: saved.scheduleVersionId }))
+      .toEqual({ outcome: "conflict" });
+    const newEvent = (await read())!.nextEvent!;
+    const move = (toLocalDate: string) => adjustScheduledProgramEvent(db, userId, {
+      eventId: newEvent.id, requestId: crypto.randomUUID(), expectedRevision: newEvent.revision,
+      adjustment: { kind: "manual_reschedule", toLocalDate },
+    });
+    expect(await move(late)).toEqual({ outcome: "conflict" });
+    expect(await move(addLocalDays(later, 8))).toMatchObject({ outcome: "applied" });
+    const after = await captureUserSnapshot(db, userId, new Date(), "test");
+    expect(after.tables.workout_sessions).toEqual(before.tables.workout_sessions);
+    expect(after.tables.scheduled_program_events).toHaveLength(14);
+    expect(after.tables.scheduled_program_events).toEqual(
+      expect.arrayContaining(before.tables.scheduled_program_events),
+    );
+    expect(after.tables.program_schedule_versions).toHaveLength(2);
+    expect(after.tables.program_versions).toEqual(before.tables.program_versions);
+    validateSnapshotPayload(after, userId);
+  });
+
   it("publishes one finite schedule without cloning or changing routines", async () => {
     const before = await database.db.query.workoutTemplates.findFirst({
       where: eq(workoutTemplates.id, firstTemplateId),
@@ -319,6 +421,47 @@ describe("Program schedule service", () => {
         durationMinutes: { min: 20, max: 25 },
       },
     });
+  });
+
+  it("marks a cycle complete only when Today can verify every scheduled day", async () => {
+    const published = await publish(fixedDocument(firstLineageId, secondLineageId));
+    if (published.outcome !== "published") throw new Error("Publish failed.");
+    const { scheduleVersionId } = published;
+    const read = async () =>
+      (await getTodayData(database.db, userId, "America/Toronto"))?.schedule;
+    const first = and(
+      eq(scheduledProgramEvents.scheduleVersionId, scheduleVersionId),
+      eq(scheduledProgramEvents.sequenceNo, 1),
+    );
+    const resolvedAt = new Date("2026-08-16T20:00:00Z");
+    await database.db.update(scheduledProgramEvents)
+      .set({ status: "skipped", revision: 1, resolvedAt })
+      .where(eq(scheduledProgramEvents.scheduleVersionId, scheduleVersionId));
+    await database.db.update(scheduledProgramEvents)
+      .set({ status: "started", revision: 2, resolvedAt: null }).where(first);
+    expect(await read()).toMatchObject({ nextEvent: null, complete: false });
+    await database.db.update(scheduledProgramEvents)
+      .set({ status: "completed", revision: 3, resolvedAt }).where(first);
+    expect(await read()).toMatchObject({ nextEvent: null, complete: true });
+
+    // Simulate incomplete historical data on this disposable fixture. The
+    // remaining sequence is contiguous but shorter than the immutable plan.
+    await database.client.transaction(async (tx) => {
+      await tx.query("SET LOCAL workout_tracker.authorized_delete = 'snapshot_restore'");
+      await tx.query(`
+        DELETE FROM scheduled_program_events WHERE schedule_version_id = $1 AND sequence_no = 7
+      `, [scheduleVersionId]);
+    });
+    expect(await read()).toMatchObject({ nextEvent: null, complete: false });
+    await database.db.update(scheduledProgramEvents)
+      .set({ status: "scheduled", revision: 0, resolvedAt: null })
+      .where(eq(scheduledProgramEvents.scheduleVersionId, scheduleVersionId));
+    expect(await getProgramScheduleEditorState(database.db, userId, programId)).toMatchObject({
+      intact: false, canStartNextCycle: false,
+    });
+    expect(await publish(fixedDocument(firstLineageId, secondLineageId), {
+      expectedCurrentScheduleVersionId: scheduleVersionId,
+    })).toEqual({ outcome: "conflict" });
   });
 
   it("does not let a routine import strand an unfinished active schedule", async () => {

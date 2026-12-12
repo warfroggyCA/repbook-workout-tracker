@@ -10,12 +10,14 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { getDb } from "@/db";
+import { isValidIanaTimezone } from "@/lib/workout-calendar";
 import { getCurrentUser } from "@/lib/user";
 import { isDisposableAcceptanceRuntime } from "@/lib/acceptance-runtime";
 import {
   defaultSnapshotName,
   listDataSnapshots,
 } from "@/services/snapshots";
+import { DeviceSaves } from "@/components/recovery/device-saves";
 import { CreateSnapshotForm } from "@/components/recovery/create-snapshot-form";
 import { SnapshotMetadataForm } from "@/components/recovery/snapshot-metadata-form";
 import { RecoveryCheckButton } from "@/components/recovery/recovery-check-button";
@@ -70,6 +72,12 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
   const search = typeof searchParams.q === "string" ? searchParams.q.trim() : "";
   const user = await getCurrentUser();
   const db = await getDb();
+  const timezone = user.profile.timezone;
+  const localZone = isValidIanaTimezone(timezone) ? timezone : null;
+  const formatter = localZone
+    ? new Intl.DateTimeFormat("en-CA", { timeZone: localZone, dateStyle: "medium", timeStyle: "long" })
+    : null;
+  const timestamp = (date: Date) => formatter?.format(date) ?? date.toISOString();
   const [snapshots, recoveryHealth] = await Promise.all([
     listDataSnapshots(db, user.id, search),
     getRecoveryHealth(db, user.id),
@@ -113,9 +121,11 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
       <header>
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Recovery</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Protect a known-good state with a private encrypted copy outside the primary database.
+          Check unfinished saves on this device or restore an encrypted backup.
         </p>
       </header>
+
+      <DeviceSaves key={user.id} ownerId={user.id} />
 
       <Card>
         <CardHeader>
@@ -150,9 +160,7 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
                   </p>
                   {item.run && (
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Checked {item.run.completedAt.toLocaleString("en-CA", {
-                        timeZone: user.profile.timezone,
-                      })}
+                      Checked {timestamp(item.run.completedAt)}
                     </p>
                   )}
                 </div>
@@ -193,7 +201,9 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
         </CardHeader>
         <CardContent>
           {storageConfigured ? (
-            <CreateSnapshotForm defaultName={defaultSnapshotName(new Date(), user.profile.timezone)} />
+            <CreateSnapshotForm
+              defaultName={localZone ? defaultSnapshotName(new Date(), localZone) : `Snapshot ${new Date().toISOString()}`}
+            />
           ) : (
             <div className="flex gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
               <ShieldAlert className="mt-0.5 size-4 shrink-0" />
@@ -213,8 +223,8 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
             </p>
           </div>
           <form className="flex gap-2" action="/recovery">
-            <Input name="q" defaultValue={search} placeholder="Search names and notes" />
-            <Button type="submit" size="sm" variant="outline">
+            <Input className="min-h-11" aria-label="Search snapshots" name="q" defaultValue={search} placeholder="Search names and notes" />
+            <Button type="submit" size="touch" variant="outline">
               <Search className="size-3.5" /> Search
             </Button>
           </form>
@@ -231,15 +241,15 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
             <Card key={snapshot.id}>
               <CardHeader className="gap-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <CardTitle className="flex items-center gap-2">
+                  <div className="min-w-0">
+                    <CardTitle className="flex items-center gap-2 [overflow-wrap:anywhere]">
                       {snapshot.pinned && <Pin className="size-4" />}
                       {snapshot.name}
                     </CardTitle>
                     <CardDescription>
-                      Created {snapshot.createdAt.toLocaleString("en-CA", { timeZone: user.profile.timezone })}
+                      Created {timestamp(snapshot.createdAt)}
                       {snapshot.verifiedAt
-                        ? ` · verified ${snapshot.verifiedAt.toLocaleString("en-CA", { timeZone: user.profile.timezone })}`
+                        ? ` · verified ${timestamp(snapshot.verifiedAt)}`
                         : ""}
                     </CardDescription>
                   </div>
@@ -250,18 +260,24 @@ export default async function RecoveryPage(props: PageProps<"/recovery">) {
                 </div>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
-                {snapshot.note && <p className="text-sm">{snapshot.note}</p>}
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {countLabel(snapshot.recordCounts)} · {sizeLabel(snapshot.sizeBytes)} ·
-                  schema {snapshot.schemaVersion} · key {snapshot.encryptionKeyVersion}
-                </p>
-                {snapshot.failureReason && (
+                {snapshot.note && <p className="text-sm [overflow-wrap:anywhere]">{snapshot.note}</p>}
+                <details className="text-sm text-muted-foreground">
+                  <summary className="min-h-11 cursor-pointer py-2 leading-relaxed">
+                    Backup details · {sizeLabel(snapshot.sizeBytes)}
+                  </summary>
+                  <p>{countLabel(snapshot.recordCounts)}</p>
+                  <p className="mt-1 text-xs [overflow-wrap:anywhere]">
+                    Data format {snapshot.schemaVersion} · Encryption key version {snapshot.encryptionKeyVersion}
+                  </p>
+                </details>
+                {snapshot.status === "failed" && (
                   <p role="alert" className="text-xs text-destructive">
-                    Verification failed: {snapshot.failureReason}
+                    This copy couldn’t be verified. Create a new snapshot.
                   </p>
                 )}
                 <SnapshotMetadataForm
                   snapshotId={snapshot.id}
+                  created={timestamp(snapshot.createdAt)}
                   initialName={snapshot.name}
                   initialNote={snapshot.note}
                   initialPinned={snapshot.pinned}

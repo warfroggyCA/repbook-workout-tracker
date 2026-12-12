@@ -14,7 +14,6 @@ import { getActiveProgramVersion } from "@/services/program";
 import { HevyHistoryImport } from "@/components/import/hevy-history-import";
 import type { RoutineParseResponse } from "@/app/actions/import";
 import { getLatestStagedHevyImport } from "@/services/hevy-import";
-import { getImportBatchArchivePreview } from "@/services/archive";
 import { getApprovedExerciseMedia } from "@/services/exercise-media";
 import { isProgramTextImportEnabled } from "@/lib/program-text-import-feature";
 
@@ -39,8 +38,10 @@ export default async function ImportPage(props: PageProps<"/program/import">) {
       orderBy: asc(exerciseFamilies.name),
     }),
     db.query.historyImportBatches.findMany({
+      columns: { id: true, originalFilename: true, confirmedAt: true, summary: true },
       where: and(
         eq(historyImportBatches.userId, user.id),
+        eq(historyImportBatches.source, "hevy"),
         eq(historyImportBatches.status, "confirmed"),
         isNull(historyImportBatches.archivedAt)
       ),
@@ -64,9 +65,6 @@ export default async function ImportPage(props: PageProps<"/program/import">) {
         baseProgramVersionId: staged.baseProgramVersionId,
       }
     : null;
-  const batchPreviews = await Promise.all(
-    batches.map((batch) => getImportBatchArchivePreview(db, user.id, batch.id))
-  );
   return (
     <main className="flex flex-col gap-4 p-4">
       <header>
@@ -85,12 +83,11 @@ export default async function ImportPage(props: PageProps<"/program/import">) {
           movementPattern: family.movementPattern,
           primaryMuscles: family.primaryMuscles,
         }))}
-        batches={batches.map((batch, index) => ({
+        batches={batches.map((batch) => ({
           id: batch.id,
           filename: batch.originalFilename,
           confirmedAtISO: batch.confirmedAt.toISOString(),
           summary: batch.summary,
-          archivePreview: batchPreviews[index],
         }))}
       />
       {textImportEnabled ? (

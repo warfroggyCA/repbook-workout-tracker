@@ -19,6 +19,7 @@ const dayTabs = ["Day 1", "Day 2", "Day 3"];
 function isWebKitDevelopmentRefreshNoise(
   browserName: string,
   message: string,
+  page: Page,
 ) {
   if (browserName !== "webkit") return false;
   return (
@@ -29,7 +30,7 @@ function isWebKitDevelopmentRefreshNoise(
       "__nextjs_original-stack-frames due to access control checks",
     ) ||
     (message.startsWith(
-      "Failed to fetch RSC payload for http://127.0.0.1:3100/program?day=",
+      `Failed to fetch RSC payload for ${new URL(page.url()).origin}/program?day=`,
     ) && message.includes("TypeError: Load failed"))
   );
 }
@@ -41,7 +42,7 @@ function collectUnexpectedErrors(
   label: string,
 ) {
   page.on("pageerror", (error) => {
-    if (!isWebKitDevelopmentRefreshNoise(browserName, error.message)) {
+    if (!isWebKitDevelopmentRefreshNoise(browserName, error.message, page)) {
       errors.push(`${label} page error at ${page.url()}: ${error.message}`);
     }
   });
@@ -49,7 +50,7 @@ function collectUnexpectedErrors(
     if (
       message.type() === "error" &&
       !message.text().startsWith("Failed to load resource:") &&
-      !isWebKitDevelopmentRefreshNoise(browserName, message.text())
+      !isWebKitDevelopmentRefreshNoise(browserName, message.text(), page)
     ) {
       errors.push(`${label} console error at ${page.url()}: ${message.text()}`);
     }
@@ -85,6 +86,27 @@ test("repairs the saved Program compatibility, layout, and immediate day selecti
   for (const name of dayTabs) {
     await expect(page.getByRole("tab", { name, exact: true })).toHaveCount(1);
   }
+
+  const more = page.getByRole("button", { name: "More Program actions", exact: true });
+  const menu = page.getByRole("menu", { name: "Program actions" });
+  await expect(page.getByRole("button", { name: "Train today" })).toHaveAttribute("href", "/today");
+  await expect(menu).toHaveCount(0);
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("menuitem", { name: "Add note" })).toBeVisible();
+  for (const [name, path] of [
+    ["Programs", "library"],
+    ["Schedule", "schedule"],
+    ["Muscle map", "muscles"],
+    ["Import routine", "import"],
+  ]) {
+    await expect(menu.getByRole("menuitem", { name, exact: true })).toHaveAttribute(
+      "href", `/program/${path}`,
+    );
+  }
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(more).toBeFocused();
 
   const [day1Href, day2Href, day3Href] = await Promise.all(
     dayTabs.map((name) =>
@@ -451,12 +473,36 @@ test("repairs the saved Program compatibility, layout, and immediate day selecti
       exact: true,
     }),
   ).toBeVisible();
+  await expect(noScriptPage.getByRole("link", { name: "Schedule", exact: true })).toHaveAttribute(
+    "href", "/program/schedule",
+  );
   await noScriptContext.close();
 
   await page.goto("/program?day=unknown-day-identity");
   await expect(
     page.getByRole("tab", { name: dayTabs[0], exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.fontSize = "extra-large";
+  });
+  await expect(more).toBeInViewport({ ratio: 0.99 });
+  await expect(page.getByRole("button", { name: "Train today" })).toBeInViewport({ ratio: 0.99 });
+  await more.click();
+  await expect(menu).toBeInViewport({ ratio: 0.98 });
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.scrollBy(0, 520));
+  const selector = page.getByRole("navigation", { name: "Program days" });
+  await expect(selector).toBeInViewport({ ratio: 0.99 });
+  await expect.poll(() => selector.evaluate((element) => element.getBoundingClientRect().top))
+    .toBeLessThan(32);
+  await day3.click();
+  await expect(day3).toHaveAttribute("aria-selected", "true");
+  await expect(day3).toBeInViewport({ ratio: 0.99 });
+  await expect(page.getByRole("tabpanel").getByRole("heading", { level: 2 })).toBeInViewport();
+  await day1.click();
+  await page.evaluate(() => window.scrollTo(0, 0));
 
   const sizes = ["compact", "default", "large", "extra-large"];
   const widths = [320, 390, 768, 960, 1440];
@@ -476,7 +522,7 @@ test("repairs the saved Program compatibility, layout, and immediate day selecti
           return rect.width > 0 && rect.height > 0;
         });
         const actions = [
-          ...document.querySelectorAll<HTMLElement>("main > div > header a"),
+          ...document.querySelectorAll<HTMLElement>("main header a[href='/today'], main header button[aria-haspopup=menu]"),
         ];
         const title = document.querySelector<HTMLElement>("main h1");
         const titleRect = title?.getBoundingClientRect() ?? null;
@@ -569,4 +615,62 @@ test("repairs the saved Program compatibility, layout, and immediate day selecti
     contentType: "application/json",
   });
   expect(errors).toEqual([]);
+});
+
+test("reviews omitted days and continues a finished cycle with the saved notes", async ({ page }) => {
+  test.setTimeout(120_000);
+  await signIn(page);
+  await page.goto("/program/schedule");
+  await expect(
+    page.getByRole("heading", { level: 1 }),
+    "The cycle journey needs a fresh Program with no schedule saved by another browser.",
+  ).toHaveText("Schedule");
+  const weeks = page.getByLabel("Length in weeks");
+  await page.waitForLoadState("networkidle");
+  await weeks.fill("1");
+  await page.getByLabel("Starts on").fill("2026-07-20");
+  await page.getByLabel("Phase notes").fill("Practice week");
+  await page.getByRole("radio", { name: /Rolling rotation/ }).check();
+  const length = page.getByLabel("Days in the rotation");
+  const days = page.locator("main select");
+  await length.fill("10");
+  await days.nth(9).selectOption("recovery");
+  await length.clear();
+  await length.pressSequentially("10");
+  await expect(days.nth(9)).toHaveValue("recovery");
+  await length.fill("7");
+  await expect(days).toHaveCount(7);
+  for (const day of await days.all()) await day.selectOption("rest");
+  await page.getByRole("button", { name: "Review schedule" }).click();
+  const dialog = page.getByRole("dialog");
+  const save = dialog.getByRole("button", { name: "Save schedule" });
+  await expect(save).toBeDisabled();
+  await expect(dialog).toContainText("Day 10 · Recovery");
+  await dialog.getByLabel("Leave these days out").check();
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("link", { name: "View on Today" }).click();
+  const decision = page.getByTestId("today-decision");
+  const mark = decision.getByRole("button", { name: "Mark complete" });
+  for (let day = 20; day <= 26; day++) {
+    const date = `2026-07-${day}`;
+    await expect(decision.locator("time").first()).toHaveAttribute("datetime", date);
+    await expect(decision.getByLabel("Move only this event")).toHaveValue(date);
+    await waitForHydratedReactHandler(mark);
+    await mark.click();
+  }
+  await decision.getByRole("link", { name: "Plan next cycle" }).click();
+  await expect(page.getByRole("heading", { name: "Plan your next cycle" })).toBeVisible();
+  await expect(page.getByLabel("Phase notes")).toHaveValue("Practice week");
+  const start = page.getByLabel("Starts on");
+  expect(await start.inputValue()).toEqual(await start.getAttribute("min"));
+  await page.getByLabel("Phase name").fill("Winter training");
+  await days.first().selectOption({ index: 0 });
+  await page.getByRole("button", { name: "Review next cycle" }).click();
+  await expect(dialog).toContainText("Winter training");
+  await dialog.getByRole("button", { name: "Save next cycle" }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("link", { name: "View on Today" }).click();
+  await expect(decision).toContainText("Winter training");
+  await expect(decision.getByRole("link", { name: "Plan next cycle" })).toHaveCount(0);
 });

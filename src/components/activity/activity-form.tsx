@@ -5,24 +5,30 @@ import {
   useMemo,
   useState,
   useSyncExternalStore,
-  useTransition,
+  useEffect,
+  useRef,
 } from "react";
+import { createClientUuid } from "@/lib/client-uuid";
+import { withDocumentActionDeadline } from "@/lib/deployment-recovery";
+import { ActivityConflict } from "./activity-conflict";
 import { useRouter } from "next/navigation";
 import { createActivity, updateActivity } from "@/app/actions/activities";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RepeatedTimeChoice } from "@/components/ui/repeated-time-choice";
 import { Textarea } from "@/components/ui/textarea";
 import {
   ACTIVITY_INTENSITIES,
   ACTIVITY_TYPES,
   activityUsesSpeed,
-  dateTimeLocalInZoneToDate,
+  resolveActivityStart,
   formatActivityPace,
   formatActivitySpeed,
   formatDateTimeLocalInZone,
   parseActivityDurationParts,
-  type ActivityInput,
+  type ActivityFields,
+  type ActivityReview,
   type ActivityIntensity,
   type ActivityType,
   type DistanceUnit,
@@ -34,22 +40,16 @@ import {
 } from "@/lib/history-navigation";
 import type { RecentActivityPreset } from "@/services/activities";
 
-type ExactActivityInput = Extract<ActivityInput, { durationSeconds: number }>;
-export type ActivityFormInitialValues = Omit<
-  ExactActivityInput,
-  | "durationMinutes"
-  | "durationSeconds"
-  | "distanceValue"
-  | "elevationValue"
-  | "averageHeartRateBpm"
-  | "energyKcal"
-> & {
-  durationSeconds: number;
-  distanceValue: number | null;
-  elevationValue: number | null;
-  averageHeartRateBpm: number | null;
-  energyKcal: number | null;
-};
+type ActivityFormProps = {
+  initialCalendarDate?: string;
+  recentPresets?: RecentActivityPreset[];
+  newActivityHistoryContext?: HistoryContext;
+  successHref?: string;
+  cancelHref?: string;
+} & ({ activityId: string; review: ActivityReview } | { activityId?: never; review?: never });
+
+type Draft = { review: ActivityReview; values: ActivityFields; reconciled?: boolean };
+type Submission = { input: ActivityFields; key: string };
 
 function nowForDateTimeInput() {
   return formatDateTimeLocalInZone(
@@ -68,17 +68,11 @@ const subscribeToHydration = () => () => undefined;
 const getClientHydrationSnapshot = () => true;
 const getServerHydrationSnapshot = () => false;
 
-export function ActivityForm({
-  ...props
-}: {
-  activityId?: string;
-  initialValues?: ActivityFormInitialValues;
-  initialCalendarDate?: string;
-  recentPresets?: RecentActivityPreset[];
-  newActivityHistoryContext?: HistoryContext;
-  successHref?: string;
-  cancelHref?: string;
-}) {
+export function ActivityForm(props: ActivityFormProps) {
+  // A route refresh must never give older form fields a newer revision.
+  const [draft, setDraft] = useState<Draft | undefined>(() => props.review
+    ? { review: props.review, values: props.review.values }
+    : undefined);
   const hydrated = useSyncExternalStore(
     subscribeToHydration,
     getClientHydrationSnapshot,
@@ -93,37 +87,38 @@ export function ActivityForm({
     );
   }
 
-  return <ActivityFormFields {...props} />;
+  return (
+    <ActivityFormFields
+      key={draft?.review.revision}
+      {...props}
+      draft={draft}
+      onReview={setDraft}
+    />
+  );
 }
 
 function ActivityFormFields({
   activityId,
-  initialValues,
+  draft,
+  onReview,
   initialCalendarDate,
   recentPresets = [],
   newActivityHistoryContext,
   successHref,
   cancelHref = "/history",
-}: {
-  activityId?: string;
-  initialValues?: ActivityFormInitialValues;
-  initialCalendarDate?: string;
-  recentPresets?: RecentActivityPreset[];
-  newActivityHistoryContext?: HistoryContext;
-  successHref?: string;
-  cancelHref?: string;
-}) {
+}: ActivityFormProps & { draft?: Draft; onReview: (draft: Draft) => void }) {
   const router = useRouter();
+  const initialValues = draft?.values;
   const [activityType, setActivityType] = useState<ActivityType>(
     initialValues?.activityType ?? "walk"
   );
   const [title, setTitle] = useState(initialValues?.title ?? "");
-  const initialStartedAtLocal = initialValues
+  const [initialStartedAtLocal] = useState(() => initialValues
     ? formatDateTimeLocalInZone(
         new Date(initialValues.startedAtISO),
         initialValues.timezone,
       )
-    : nowForDateTimeInput();
+    : nowForDateTimeInput());
   const [startedDate, setStartedDate] = useState(
     initialCalendarDate ?? initialStartedAtLocal.slice(0, 10),
   );
@@ -132,6 +127,15 @@ function ActivityFormFields({
       ? ""
       : initialStartedAtLocal.slice(11),
   );
+  const [timezone] = useState(() =>
+    initialValues?.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"),
+  );
+  const [offsetChoice, setOffsetChoice] = useState<"earlier" | "later" | null>(null);
+  const start = useMemo(() => resolveActivityStart(
+    `${startedDate}T${startedTime}`,
+    timezone,
+    initialValues?.startedAtISO,
+  ), [startedDate, startedTime, timezone, initialValues?.startedAtISO]);
   const [durationMinutes, setDurationMinutes] = useState(() =>
     initialValues
       ? String(Math.floor(initialValues.durationSeconds / 60))
@@ -173,7 +177,16 @@ function ActivityFormFields({
   );
   const [notes, setNotes] = useState(initialValues?.notes ?? "");
   const [error, setError] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
+  const [pending, setPending] = useState(false);
+  const [savedHref, setSavedHref] = useState<string | null>(null);
+  const [retry, setRetry] = useState<Submission | null>(null);
+  const [conflict, setConflict] = useState<Draft | null>(null);
+  const inFlight = useRef(false);
+  const notice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    notice.current?.focus({ preventScroll: true });
+    notice.current?.scrollIntoView({ block: "center" });
+  }, [error]);
 
   const pacePreview = useMemo(() => {
     const durationSeconds = parseActivityDurationParts(
@@ -197,17 +210,23 @@ function ActivityFormFields({
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (inFlight.current || conflict || savedHref) return;
     setError(null);
-    const timezone =
-      initialValues?.timezone ??
-      Intl.DateTimeFormat().resolvedOptions().timeZone ??
-      "UTC";
-    const startedAt = dateTimeLocalInZoneToDate(
-      `${startedDate}T${startedTime}`,
-      timezone,
-    );
-    if (!startedAt) {
+    if (retry) {
+      void save(retry);
+      return;
+    }
+    if (!start) {
       setError("Choose a valid activity date and time.");
+      return;
+    }
+    if (start.outcome === "nonexistent") {
+      setError(`This time does not exist in ${timezone}. Choose another start time.`);
+      return;
+    }
+    const startedAt = start.outcome === "unique" ? start.instant : offsetChoice && start[offsetChoice];
+    if (!startedAt) {
+      setError("Choose the earlier or later start time.");
       return;
     }
     const durationSeconds = parseActivityDurationParts(
@@ -221,7 +240,7 @@ function ActivityFormFields({
       return;
     }
 
-    const input: ActivityInput = {
+    const input: ActivityFields = {
       activityType,
       title: title.trim() || null,
       startedAtISO: startedAt.toISOString(),
@@ -237,26 +256,62 @@ function ActivityFormFields({
       notes: notes.trim() || null,
     };
 
-    startTransition(async () => {
-      const result = activityId
-        ? await updateActivity(activityId, input)
-        : await createActivity(input);
-      if (!result.ok) {
-        setError(result.reason);
-        return;
-      }
-      router.push(
-        successHref ??
-          (newActivityHistoryContext
-            ? buildActivityHistoryHref(result.id, newActivityHistoryContext)
-            : `/activity/${result.id}`),
-      );
-      router.refresh();
-    });
+    try {
+      void save({ input, key: createClientUuid() });
+    } catch {
+      setError("This browser couldn’t start a secure save. Try again in a secure browser window.");
+    }
   }
 
-  return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-6">
+  async function save(attempt: Submission) {
+    if (activityId && !draft) {
+      setError("Reopen this activity to check the latest details before editing.");
+      return;
+    }
+    inFlight.current = true;
+    setPending(true);
+    try {
+      const result = await withDocumentActionDeadline(
+        activityId && draft
+          ? updateActivity(activityId, attempt.input, {
+              expectedRevision: draft.review.revision, clientMutationId: attempt.key,
+            })
+          : createActivity(attempt.input, attempt.key),
+      );
+      if (!result.ok) {
+        setRetry(result.uncertain ? attempt : null);
+        if (result.conflict) {
+          setConflict({ review: result.conflict, values: attempt.input });
+        } else {
+          setError(result.reason);
+        }
+        return;
+      }
+      const href = successHref ?? (newActivityHistoryContext
+        ? buildActivityHistoryHref(result.id, newActivityHistoryContext)
+        : `/activity/${result.id}`);
+      setSavedHref(href);
+      router.push(href);
+      router.refresh();
+    } catch {
+      setRetry(attempt);
+      setError("We couldn’t confirm the save. Retrying keeps the same details.");
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
+
+  if (savedHref) {
+    return (
+      <p role="status">
+        Activity saved. <Link href={savedHref} className="underline">Open activity</Link>
+      </p>
+    );
+  }
+
+  const fields = (
+    <fieldset disabled={pending || !!retry || !!conflict} className="flex min-w-0 flex-col gap-6">
       {recentPresets.length > 0 && !activityId && (
         <section aria-labelledby="recent-activity-presets-heading">
           <p id="recent-activity-presets-heading" className="text-sm font-medium">
@@ -320,7 +375,11 @@ function ActivityFormFields({
                 type="date"
                 required
                 value={startedDate}
-                onChange={(event) => setStartedDate(event.target.value)}
+                onChange={(event) => {
+                  setStartedDate(event.target.value);
+                  setOffsetChoice(null);
+                  setError(null);
+                }}
               />
             </div>
             <div className="flex min-w-0 flex-col gap-1.5">
@@ -330,15 +389,28 @@ function ActivityFormFields({
                 type="time"
                 required
                 value={startedTime}
-                onChange={(event) => setStartedTime(event.target.value)}
+                onChange={(event) => {
+                  setStartedTime(event.target.value);
+                  setOffsetChoice(null);
+                  setError(null);
+                }}
               />
             </div>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {initialCalendarDate && !initialValues
-              ? "The selected calendar date is prefilled. Enter the actual start time; it will be saved with your device timezone."
-              : "Saved with your device timezone."}
+          <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {initialCalendarDate && !initialValues && "Enter the start time for the selected date. "}
+            {initialValues ? "Recorded time zone" : "Time zone"} · {timezone}
           </p>
+          {start?.outcome === "ambiguous" && (
+            <RepeatedTimeChoice
+              label="Activity start time"
+              value={offsetChoice}
+              onChange={(choice) => {
+                setOffsetChoice(choice);
+                setError(null);
+              }}
+            />
+          )}
         </fieldset>
         <fieldset className="flex min-w-0 flex-col gap-2">
           <legend className="text-sm font-medium">Duration</legend>
@@ -497,17 +569,64 @@ function ActivityFormFields({
           placeholder="Route, weather, effort, how you felt…"
         />
       </div>
+    </fieldset>
+  );
 
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-6">
+      {!error && draft?.reconciled && (
+        <p tabIndex={-1} ref={notice} role="status" className="rounded-lg bg-muted p-3 text-sm">
+          Your choices are in the form. Check the details, then save your changes.
+        </p>
+      )}
+      {draft?.review.measurementWarning && (
+        <p className="rounded-lg bg-muted p-3 text-sm">
+          Some original measurements are missing or don’t match. Check the metric values shown.
+          Only change a measurement if you want to replace it.
+        </p>
+      )}
+      {fields}
+      {conflict && draft && (
+        <ActivityConflict
+          original={draft.review.values}
+          saved={conflict.review.values}
+          draft={conflict.values}
+          onReview={(values) => onReview({ review: conflict.review, values, reconciled: true })}
+        />
+      )}
       {error && (
         <p
+          ref={notice}
+          tabIndex={-1}
           role="alert"
-          className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          className={retry
+            ? "rounded-lg border bg-muted px-3 py-2 text-sm"
+            : "rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"}
         >
           {error}
+          {retry && (
+            <Link className="mt-1 block py-2 font-medium underline" href="/history" target="_blank" rel="noopener">
+              Open History in a new tab
+            </Link>
+          )}
         </p>
       )}
 
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+        {retry && (
+          <Button
+            type="button"
+            className="min-h-11"
+            variant="outline"
+            disabled={pending}
+            onClick={() => {
+              setRetry(null);
+              setError("Your draft is editable again. Check History before saving a new copy.");
+            }}
+          >
+            Edit draft after checking History
+          </Button>
+        )}
         <Button
           render={<Link href={cancelHref} />}
           nativeButton={false}
@@ -516,13 +635,11 @@ function ActivityFormFields({
         >
           Cancel
         </Button>
-        <Button type="submit" disabled={pending}>
-          {pending
-            ? "Saving…"
-            : activityId
-              ? "Save changes"
-              : "Record activity"}
-        </Button>
+        {!conflict && (
+          <Button type="submit" className="min-h-11" disabled={pending}>
+            {pending ? "Saving…" : retry ? "Retry save" : activityId ? "Save changes" : "Record activity"}
+          </Button>
+        )}
       </div>
     </form>
   );

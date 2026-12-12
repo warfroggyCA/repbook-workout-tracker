@@ -3,7 +3,13 @@ import type {
   SessionExerciseData,
   SessionOccurrenceData,
 } from "@/components/session/types";
-import { resolveSetStartingLoad } from "@/lib/set-starting-load";
+import {
+  resolvePreviousSetComparison,
+  resolveSetStartingLoad,
+  resolveSetStartingReps,
+} from "@/lib/set-starting-load";
+import { KG_TO_LB } from "@/lib/units";
+import { ADDED_WORKOUT_SET_NOTE } from "@/lib/session-occurrences";
 
 function exercise(
   patch: Partial<SessionExerciseData> = {},
@@ -76,8 +82,195 @@ function occurrence(
   };
 }
 
+function previousWorkout() {
+  const comparable = exercise({
+    targetLoad: null,
+    targetLoadUnit: null,
+    previousComparable: {
+      status: "available",
+      currentSessionExerciseId: "00000000-0000-4000-8000-000000000001",
+      exerciseId: "00000000-0000-4000-8000-000000000002",
+      semantics: {
+        version: 1,
+        metricType: "weight_reps",
+        loadType: "dumbbell",
+        loadSemantics: "per_implement",
+        loadEntryMeaning: "total_system",
+      },
+      source: {
+        workoutId: "workout-1",
+        localDate: "2026-08-20",
+        startedAtISO: "2026-08-20T12:00:00.000Z",
+        finishedAtISO: "2026-08-20T13:00:00.000Z",
+        historyHref: "/history/workout-1",
+        workoutSource: "tracker",
+      },
+      sets: [{
+        setId: "prior-1",
+        setNo: 1,
+        weight: 20,
+        weightUnit: "lb",
+        reps: 12,
+        distanceKm: null,
+        durationSeconds: null,
+        rpe: null,
+        rir: null,
+        observedCompletedAtISO: "2026-08-20T12:10:00.000Z",
+        observedCompletionProvenance: "live_client",
+        observedCompletionQuality: "trustworthy",
+        hasPainOrLimitation: false,
+        correctionProvenance: { state: "original", count: 0 },
+      }],
+    },
+  });
+  const previous = comparable.previousComparable;
+  if (previous?.status !== "available") throw new Error("Missing previous workout.");
+  return { comparable, previous, first: previous.sets[0] };
+}
+
 describe("set starting load preview", () => {
-  it("uses the same performed-set then Program then comparable precedence", () => {
+  it("keeps the original plan, position, recorded unit and editable load distinct", () => {
+    const { comparable, previous, first } = previousWorkout();
+    const sets = [50, 150, 75].map((weight, index) => ({
+      ...first, setId: `set-${index + 1}`, setNo: index + 1, weight, matchesCurrentPrescription: true,
+    }));
+    const movement = {
+      ...comparable, targetLoad: 100, targetLoadUnit: "lb" as const,
+      previousComparable: { ...previous, sets },
+    };
+    for (const [index, set] of sets.entries()) {
+      const input = {
+        exercise: movement, setNumber: index + 1, unit: "lb" as const,
+        occurrence: occurrence({ kindOrdinal: index, plannedLoad: 100 }),
+        loadEntryMeaning: "total_system" as const,
+      };
+      expect(resolvePreviousSetComparison(input)).toMatchObject({
+        status: "available", set, source: previous.source, matchesCurrentPrescription: true,
+      });
+      expect(resolveSetStartingLoad(input)).toEqual({
+        status: "available", weight: set.weight, unit: "lb", source: "Same set last workout",
+      });
+      expect(resolveSetStartingLoad({ ...input, unit: "kg" })).toMatchObject({
+        weight: set.weight / KG_TO_LB, unit: "kg",
+      });
+      expect(resolvePreviousSetComparison({ ...input, unit: "kg" }).set?.weightUnit).toBe("lb");
+      expect(movement.targetLoad).toBe(100);
+    }
+  });
+
+  it("never borrows another position or silently picks one of two repeated slots", () => {
+    const { comparable, previous, first } = previousWorkout();
+    const other = { ...first, setId: "other", weight: 80 };
+    const exact = { ...first, matchesCurrentPrescription: true };
+    const input = {
+      exercise: comparable, setNumber: 1, unit: "lb" as const, loadEntryMeaning: "total_system" as const,
+    };
+    for (const [sets, reason] of [
+      [[{ ...first, setNo: 2 }], "no_comparable_set_for_position"],
+      [[other, first], "ambiguous_set_position"],
+      [[exact, { ...other, matchesCurrentPrescription: true }], "ambiguous_set_position"],
+    ] as const) {
+      const query = { ...input, exercise: {
+        ...comparable, previousComparable: { ...previous, sets: [...sets] },
+      } };
+      expect(resolvePreviousSetComparison(query)).toMatchObject({
+        status: "unavailable", set: null, source: previous.source, reason,
+      });
+      expect(resolveSetStartingLoad(query)).toEqual({ status: "unavailable" });
+    }
+    const repeated = {
+      ...comparable, targetLoad: 15, targetLoadUnit: "lb" as const,
+      previousComparable: { ...previous, sets: [other, exact] },
+    };
+    const slot = { ...input, exercise: repeated, occurrence: occurrence() };
+    expect(resolvePreviousSetComparison(slot).set?.setId).toBe(first.setId);
+    expect(resolveSetStartingLoad(slot)).toMatchObject({ weight: 20, source: "Same set last workout" });
+  });
+
+  it("keeps a previous observation readable without using a limited or uncertain effort", () => {
+    const { comparable, previous, first } = previousWorkout();
+    for (const hasPainOrLimitation of [true, undefined]) {
+      const input = {
+        exercise: { ...comparable, previousComparable: {
+          ...previous, sets: [{ ...first, hasPainOrLimitation }],
+        } },
+        setNumber: 1, unit: "lb" as const, loadEntryMeaning: "total_system" as const,
+      };
+      const result = resolvePreviousSetComparison(input);
+      expect(result).toMatchObject({ status: "available", set: { weight: 20 }, matchesCurrentPrescription: false });
+      if (hasPainOrLimitation) expect(result.explanation).toContain("limitation");
+      expect(resolveSetStartingLoad(input)).toEqual({ status: "unavailable" });
+      expect(resolvePreviousSetComparison({ ...input, comparisonTemporarilyUnavailable: true }))
+        .toMatchObject({ status: "loading", set: null, source: null });
+    }
+  });
+
+  it("rejects stale exercise, measurement, unit and entry meaning and retains a real zero", () => {
+    const { comparable, previous, first } = previousWorkout();
+    const input = {
+      exercise: comparable, setNumber: 1, unit: "lb" as const, loadEntryMeaning: "total_system" as const,
+    };
+    for (const patch of [
+      { exerciseId: "replacement" }, { id: "other-slot" }, { loadType: "barbell" },
+      { loadSemantics: "total" }, { metricType: "assisted_reps" as const },
+      ...[{ weightUnit: null }, { weight: NaN }, { weight: -5 }, { weight: 2001 }, { durationSeconds: 5 }]
+        .map((change) => ({ previousComparable: { ...previous, sets: [{ ...first, ...change }] } })),
+    ]) {
+      const changed = { ...input, exercise: { ...comparable, ...patch } };
+      expect(resolvePreviousSetComparison(changed).set).toBeNull();
+      expect(resolveSetStartingLoad(changed)).toEqual({ status: "unavailable" });
+    }
+    for (const loadEntryMeaning of ["legacy_unknown", null, "per_loading_point"] as const) {
+      expect(resolvePreviousSetComparison({ ...input, loadEntryMeaning }).set).toBeNull();
+      expect(resolveSetStartingLoad({ ...input, loadEntryMeaning })).toEqual({ status: "unavailable" });
+    }
+    expect(resolveSetStartingLoad({ ...input, exercise: {
+      ...comparable, previousComparable: { ...previous, sets: [{ ...first, weight: 0 }] },
+    } })).toMatchObject({ weight: 0, unit: "lb" });
+    expect(resolveSetStartingLoad({ ...input, exercise: {
+      ...comparable, targetLoad: 100, targetLoadUnit: null,
+    }, occurrence: occurrence() })).toEqual({ status: "unavailable" });
+  });
+
+  it("drops the earlier in-workout weight after a setup change", () => {
+    const earlier = {
+      id: "saved", setNo: 1, clientKey: null, weight: 120, weightUnit: "lb" as const,
+      reps: 10, rpe: null, note: null, matchesCurrentSetup: false,
+    };
+    const input = {
+      setNumber: 2, unit: "lb" as const, loadEntryMeaning: "total_system" as const,
+      exercise: exercise({ sets: [earlier] }),
+    };
+    expect(resolveSetStartingLoad(input)).toMatchObject({ source: "Program target", weight: 15 });
+    expect(resolveSetStartingLoad({ ...input, exercise: exercise({
+      sets: [earlier], targetLoad: null, targetLoadUnit: null,
+    }) })).toEqual({ status: "unavailable" });
+  });
+
+  it("does not treat an appended copy of an earlier load as an independent target", () => {
+    const earlier = {
+      id: "saved", setNo: 1, clientKey: null, weight: 120, weightUnit: "lb" as const,
+      reps: 10, rpe: null, note: null, matchesCurrentSetup: false,
+    };
+    const added = occurrence({
+      origin: "ad_hoc", kindOrdinal: 1, plannedNote: ADDED_WORKOUT_SET_NOTE, plannedLoad: 120,
+    });
+    const input = {
+      exercise: exercise({ sets: [earlier], targetLoad: null, targetLoadUnit: null }),
+      setNumber: 2, occurrence: added, unit: "lb" as const, loadEntryMeaning: "total_system" as const,
+    };
+    expect(resolveSetStartingLoad(input)).toEqual({ status: "unavailable" });
+    expect(resolveSetStartingLoad({ ...input, exercise: exercise({ sets: [earlier] }) }))
+      .toMatchObject({ source: "Program target", weight: 15 });
+    expect(resolveSetStartingLoad({ ...input, occurrence: {
+      ...added, origin: "planned", plannedNote: null, plannedLoad: 95,
+    } })).toMatchObject({ source: "Program target", weight: 95 });
+    const matching = { ...earlier, matchesCurrentSetup: true };
+    expect(resolveSetStartingLoad({ ...input, exercise: { ...input.exercise, sets: [matching] } }))
+      .toMatchObject({ source: "Previous set in this workout", weight: 120 });
+  });
+
+  it("uses the current workout then Program when no same-set match is proven", () => {
     const base = exercise({
       sets: [{
         id: "set-1",
@@ -129,45 +322,7 @@ describe("set starting load preview", () => {
   });
 
   it("uses only semantically compatible comparable history", () => {
-    const comparable = exercise({
-      targetLoad: null,
-      targetLoadUnit: null,
-      previousComparable: {
-        status: "available",
-        currentSessionExerciseId: "00000000-0000-4000-8000-000000000001",
-        exerciseId: "00000000-0000-4000-8000-000000000002",
-        semantics: {
-          version: 1,
-          metricType: "weight_reps",
-          loadType: "dumbbell",
-          loadSemantics: "per_implement",
-          loadEntryMeaning: "total_system",
-        },
-        source: {
-          workoutId: "workout-1",
-          localDate: "2026-08-20",
-          startedAtISO: "2026-08-20T12:00:00.000Z",
-          finishedAtISO: "2026-08-20T13:00:00.000Z",
-          historyHref: "/history/workout-1",
-          workoutSource: "tracker",
-        },
-        sets: [{
-          setId: "prior-1",
-          setNo: 1,
-          weight: 20,
-          weightUnit: "lb",
-          reps: 12,
-          distanceKm: null,
-          durationSeconds: null,
-          rpe: null,
-          rir: null,
-          observedCompletedAtISO: "2026-08-20T12:10:00.000Z",
-          observedCompletionProvenance: "live_client",
-          observedCompletionQuality: "trustworthy",
-          correctionProvenance: { state: "original", count: 0 },
-        }],
-      },
-    });
+    const { comparable, previous } = previousWorkout();
     expect(resolveSetStartingLoad({
       exercise: comparable,
       setNumber: 1,
@@ -184,6 +339,49 @@ describe("set starting load preview", () => {
       unit: "lb",
       loadEntryMeaning: "per_loading_point",
     })).toEqual({ status: "unavailable" });
+
+    const matching = {
+      ...previous.sets[0], setNo: 2, weight: 150,
+      matchesCurrentPrescription: true, hasPainOrLimitation: false,
+    };
+    const today = exercise({
+      targetLoad: 100,
+      sets: [{ id: "first", setNo: 1, clientKey: null, weight: 85, weightUnit: "lb",
+        reps: 10, rpe: null, note: null }],
+      previousComparable: { ...previous, sets: [previous.sets[0], matching] },
+    });
+    const input = {
+      exercise: today, setNumber: 2, unit: "lb" as const,
+      loadEntryMeaning: "total_system" as const,
+      occurrence: occurrence({ kindOrdinal: 1, plannedLoad: 100 }),
+    };
+    expect(resolveSetStartingLoad(input)).toMatchObject({
+      weight: 150, source: "Same set last workout",
+    });
+    expect(resolveSetStartingLoad({ ...input, comparisonTemporarilyUnavailable: true }))
+      .toMatchObject({ weight: 85, source: "Previous set in this workout" });
+    for (const sets of [
+      [{ ...matching, matchesCurrentPrescription: false }],
+      [{ ...matching, setNo: 1 }],
+      [{ ...matching, hasPainOrLimitation: true }],
+      [{ ...matching, weight: NaN }],
+      [matching, matching],
+    ]) {
+      expect(resolveSetStartingLoad({ ...input, exercise: {
+        ...today, sets: [], previousComparable: { ...previous, sets },
+      } })).toMatchObject({ weight: 100, source: "Program target" });
+    }
+    expect(resolveSetStartingLoad({
+      ...input, exercise: { ...today, targetLoad: 120, sets: [] },
+    })).toMatchObject({ weight: 120, source: "Program target" });
+    expect(today.targetLoad).toBe(100);
+  });
+
+  it("leaves a workout-only rep count blank until a set has been recorded", () => {
+    const added = exercise({ modificationType: "added", targetRepsMin: null, targetRepsMax: null });
+    expect(resolveSetStartingReps(added, 1, "reps")).toBeNull();
+    expect(resolveSetStartingReps(exercise(), 1, "duration")).toBeNull();
+    expect(resolveSetStartingReps(exercise(), 1, "weight_reps")).toBe(20);
   });
 
   it("does not inherit load evidence from a different planned exercise", () => {

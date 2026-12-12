@@ -448,11 +448,26 @@ test("keeps the full live workout usable through warm-up, skip, replace, continu
     })
     .click();
   await expect.poll(() => interruptedSkipRequests).toBe(1);
-  await expect.poll(() => page.evaluate(() =>
-    Object.keys(window.sessionStorage).filter((key) =>
-      key.startsWith("workout-tracker:skip-recovery:v1:")
-    ).length
-  )).toBe(1);
+  const readInterruptedSkip = () => page.evaluate(() => {
+    const keys = Object.keys(window.sessionStorage).filter((key) =>
+      key.startsWith("workout-tracker:skip-recovery:v1:"),
+    );
+    if (keys.length !== 1) throw new Error("Expected one interrupted skip.");
+    const key = keys[0]!;
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) throw new Error("Missing interrupted skip.");
+    const marker = JSON.parse(raw) as {
+      exerciseId: string; reason: string; phase: string; expectedHistoryRevision: number;
+    };
+    return { key, marker };
+  });
+  const pending = await readInterruptedSkip();
+  expect(pending.marker).toMatchObject({
+    exerciseId: expect.any(String),
+    reason: "equipment_unavailable_incompatible",
+    phase: "pending",
+  });
+  expect(Number.isSafeInteger(pending.marker.expectedHistoryRevision)).toBe(true);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog", {
     name: "Skip exercise — why?",
@@ -473,30 +488,37 @@ test("keeps the full live workout usable through warm-up, skip, replace, continu
     interruptedSkipTransportSettled,
   ]);
   await page.context().unrouteAll({ behavior: "wait" });
-  await expect.poll(() => page.evaluate(() =>
-    Object.keys(window.sessionStorage).filter((key) =>
-      key.startsWith("workout-tracker:skip-recovery:v1:")
-    ).length
-  )).toBe(1);
-  await page.evaluate(() => {
-    const key = Object.keys(window.sessionStorage).find((candidate) =>
-      candidate.startsWith("workout-tracker:skip-recovery:v1:")
-    );
-    if (key == null) throw new Error("Missing interrupted-skip recovery marker.");
-    const raw = window.sessionStorage.getItem(key);
-    if (raw == null) throw new Error("Missing interrupted-skip recovery value.");
-    const marker = JSON.parse(raw) as { expectedHistoryRevision?: unknown };
-    if (typeof marker.expectedHistoryRevision !== "number") {
-      throw new Error("Missing interrupted-skip history revision.");
-    }
-    marker.expectedHistoryRevision += 10_000;
-    window.sessionStorage.setItem(key, JSON.stringify(marker));
+  // WebKit can cancel the request before pagehide. In that ordering the
+  // runner correctly records "unconfirmed" for a deliberate retry. Check
+  // the real retained copy before reproducing the pending replay case.
+  const retained = await readInterruptedSkip();
+  expect(retained).toEqual({
+    key: pending.key,
+    marker: { ...pending.marker, phase: expect.stringMatching(/^(pending|unconfirmed)$/) },
   });
+  await page.evaluate(({ key, marker }) => {
+    window.sessionStorage.setItem(key, JSON.stringify({
+      ...marker, expectedHistoryRevision: marker.expectedHistoryRevision + 10_000,
+    }));
+  }, pending);
   const resumeInterruptedWorkout = page.getByRole("button", {
     name: "Resume workout",
     exact: true,
   });
   await expect(resumeInterruptedWorkout).toBeVisible();
+  let replayRequests = 0;
+  let watchingWorkoutReads = true;
+  let extraWorkoutReads = 0;
+  const observeReplay = (request: Request) => {
+    if (new URL(request.url()).pathname !== interruptedSessionPathname) return;
+    if (request.method() === "POST" && request.headers()["next-action"] &&
+        request.postData()?.includes('"reason":"equipment_unavailable_incompatible"')) {
+      replayRequests++;
+    }
+    if (watchingWorkoutReads && replayRequests > 0 && request.method() === "GET" &&
+        (request.isNavigationRequest() || request.headers()["rsc"] === "1")) extraWorkoutReads++;
+  };
+  page.on("request", observeReplay);
   await resumeInterruptedWorkout.click();
   await expect.poll(() => page.evaluate(() => ({
     hash: window.location.hash,
@@ -529,6 +551,9 @@ test("keeps the full live workout usable through warm-up, skip, replace, continu
     );
     return key == null ? null : window.sessionStorage.getItem(key);
   })).toContain('"phase":"unconfirmed"');
+  expect(replayRequests).toBe(1);
+  expect(extraWorkoutReads).toBe(0);
+  watchingWorkoutReads = false;
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.getByRole("button", { name: "Full workout", exact: true })).toHaveAttribute("aria-pressed", "true");
   incompatible = exerciseCard(page, "Suspension Push-Up");
@@ -536,7 +561,8 @@ test("keeps the full live workout usable through warm-up, skip, replace, continu
   await expect(incompatible).toContainText(
     "equipment unavailable or incompatible skip",
   );
-  await expect.poll(() => interruptedSkipRequests).toBe(1);
+  page.off("request", observeReplay);
+  expect(replayRequests).toBe(1);
   await expect(page.getByRole("button", { name: /^Log / })).toHaveCount(0);
   const rehydratedFailedSkipRecovery = page.getByRole("button", {
     name: "Resolve Suspension Push-Up",
@@ -588,10 +614,13 @@ test("keeps the full live workout usable through warm-up, skip, replace, continu
   const earlyFinishReview = page.getByRole("dialog", {
     name: "Finish workout",
   });
-  await expect(earlyFinishReview).toContainText("Choose one reason for all");
-  await expect(earlyFinishReview).toContainText(
-    "you do not need to skip sets or exercises one at a time",
+  const earlyReason = earlyFinishReview.getByLabel("Why are you finishing this workout early?");
+  await expect(earlyReason).toHaveValue("");
+  await expect(earlyReason).toHaveAccessibleDescription(
+    /Saving marks (?:1 remaining planned item|all [1-9]\d* remaining planned items) as not completed/,
   );
+  await expect(earlyFinishReview.getByText(/Saving marks/)).toHaveCount(1);
+  await expect(earlyFinishReview.getByRole("button", { name: "Save workout" })).toBeDisabled();
   await expect(earlyFinishReview).not.toContainText(
     "Resolve the skipped exercise",
   );

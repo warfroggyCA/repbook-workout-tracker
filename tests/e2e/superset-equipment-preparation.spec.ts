@@ -1,4 +1,10 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Request,
+} from "@playwright/test";
 import { resolve } from "node:path";
 import {
   installNextDevelopmentRefreshControl,
@@ -166,7 +172,24 @@ test("keeps confirmed equipment out of the common path while preserving current-
 
   await page.setViewportSize({ width: 390, height: 844 });
   const weightField = currentCard.getByRole("textbox", { name: "Total load", exact: true });
-  await weightField.fill("115.5");
+  await expect(page.getByTestId("sticky-current-exercise")).toHaveText(
+    await currentCard.getByRole("heading", { level: 2 }).first().innerText(),
+  );
+  await weightField.fill("115x");
+  await expect(weightField).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByTestId("active-log-set")).toBeDisabled();
+  await weightField.fill("");
+  await weightField.pressSequentially("115.");
+  await expect(weightField).toHaveValue("115.");
+  await expect(page.getByTestId("active-log-set")).toBeDisabled();
+  await expect(weightField).not.toHaveAttribute("aria-invalid", "true");
+  await weightField.blur();
+  await expect(weightField).toHaveAttribute("aria-invalid", "true");
+  await expect(weightField).toHaveAccessibleDescription("Enter a load like 25 or 22.5.");
+  await weightField.focus();
+  await weightField.press("End");
+  await weightField.pressSequentially("5");
+  await expect(page.getByTestId("active-log-set")).toBeEnabled();
   // Fractional loads must remain readable between accessible 44px controls.
   const weightFieldBox = await weightField.boundingBox();
   expect(weightFieldBox?.width ?? 0).toBeGreaterThanOrEqual(100);
@@ -231,6 +254,9 @@ test("keeps confirmed equipment out of the common path while preserving current-
     fullPage: true,
   });
 
+  await weightField.fill("");
+  await weightField.pressSequentially("92,5");
+  await expect(weightField).toHaveValue("92,5");
   await extraLargeLog.click();
   const workoutStatus = page.getByRole("complementary", {
     name: "Workout status",
@@ -258,6 +284,7 @@ test("keeps confirmed equipment out of the common path while preserving current-
   const completedSets = resumedCard.getByTestId("completed-sets");
   await expect(completedSets).toContainText("1 completed");
   await expect(completedSets).toContainText("Saved");
+  await expect(completedSets).toContainText("92.5 lb");
   await expect(page.getByTestId("active-workout-sticky-summary")).toContainText(
     "1/13 planned",
   );
@@ -603,9 +630,47 @@ test("presents immutable superset order, truthful progress, and next-member equi
     "aria-label",
     /Dumbbell Lateral Raise, Set 1/i,
   );
-  await page.context().setOffline(false);
-  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  // Do not reload while WebKit is still consuming this skip. Chromium may
+  // cancel the response tail after React has handled the result. Check that
+  // exact request, then verify the saved member and count after reloading.
+  const reconnect = async () => {
+    await page.context().setOffline(false);
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  };
+  const settled = new Set<Request>();
+  const onSettled = (request: Request) => {
+    if (request.method() === "POST") settled.add(request);
+  };
+  page.on("requestfinished", onSettled);
+  page.on("requestfailed", onSettled);
+  try {
+    const [skipResponse] = await Promise.all([
+      page.waitForResponse((response) => {
+        const request = response.request();
+        const body = request.postData() ?? "";
+        return (
+          request.method() === "POST" &&
+          !!request.headers()["next-action"] &&
+          new URL(request.url()).pathname === new URL(currentActionUrl).pathname &&
+          body.includes(`"occurrenceId":"${currentOccurrenceId}"`) &&
+          body.includes('"operation":"skip"')
+        );
+      }, { timeout: 30_000 }),
+      reconnect(),
+    ]);
+    expect(skipResponse.status()).toBe(200);
+    const skipRequest = skipResponse.request();
+    await expect.poll(() => settled.has(skipRequest)).toBe(true);
+    const failure = skipRequest.failure();
+    if (failure) {
+      expect(browserName).toBe("chromium");
+      expect(failure.errorText).toBe("net::ERR_ABORTED");
+    }
+  } finally {
+    page.off("requestfinished", onSettled);
+    page.off("requestfailed", onSettled);
+  }
   await expect(currentCard.getByRole("heading", { level: 2 })).toHaveText(
     "Pallof Press",
   );
@@ -651,6 +716,10 @@ test("presents immutable superset order, truthful progress, and next-member equi
   await expect(restoredGroup).toContainText(
     "Current member: 2 of 2 · Pallof Press",
   );
+  await expect(advancedGuidance).toContainText("10 skipped");
+  await expect(
+    page.getByRole("button", { name: "Open unsaved workout changes" }),
+  ).toHaveCount(0);
 
   const firstGroupMember = restoredGroup.getByRole("link", { name: /1\. Dumbbell Lateral Raise/ });
   await expect(firstGroupMember).toBeVisible();

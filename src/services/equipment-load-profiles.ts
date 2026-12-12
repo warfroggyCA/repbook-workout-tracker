@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
 import {
@@ -27,6 +27,42 @@ type RawProfileRow = {
   available: boolean;
   profile: unknown;
 };
+
+// Use the same ordered cable fields for inventory and for the atomic set
+// guard. Recorded geometry excludes mutable row IDs and attachment lists.
+function cableFieldsSql(withStepIds: boolean) {
+  return sql`
+    'geometryCertainty', profile.geometry_certainty,
+    'stackCount', profile.stack_count,
+    'topology', profile.topology,
+    'displayedUnit', profile.displayed_unit,
+    'ratioStatus', profile.ratio_status,
+    'ratioNumerator', profile.ratio_numerator,
+    'ratioDenominator', profile.ratio_denominator,
+    'stackSteps', coalesce((
+      SELECT jsonb_agg(jsonb_build_object(
+        ${withStepIds ? sql`'id', step.id,` : sql.empty()}
+        'stackIndex', step.stack_index,
+        'stepIndex', step.step_index,
+        'displayedLoad', step.displayed_load,
+        'positionLabel', step.position_label
+      ) ORDER BY step.stack_index, step.step_index)
+      FROM cable_stack_steps step
+      WHERE step.cable_profile_id = profile.id
+        AND step.user_id = profile.user_id
+    ), '[]'::jsonb)
+  `;
+}
+
+export function selectedCableIsCurrentSql(snapshot: SQL) {
+  return sql`CASE WHEN ${snapshot}.profile_kind = 'cable_machine' THEN EXISTS (
+    SELECT 1 FROM cable_machine_profiles profile
+    WHERE profile.equipment_item_id = ${snapshot}.equipment_item_id
+      AND profile.user_id = ${snapshot}.user_id
+      AND ${snapshot}.geometry_snapshot =
+        jsonb_build_object('version', 1, 'kind', 'cable_machine', ${cableFieldsSql(false)})
+  ) ELSE true END`;
+}
 
 /**
  * One owner-scoped projection of every executable equipment profile. This is
@@ -91,25 +127,7 @@ export async function loadEquipmentLoadProfiles(
            jsonb_build_object(
              'kind', 'cable_machine',
              'id', profile.id,
-             'geometryCertainty', profile.geometry_certainty,
-             'stackCount', profile.stack_count,
-             'topology', profile.topology,
-             'displayedUnit', profile.displayed_unit,
-             'ratioStatus', profile.ratio_status,
-             'ratioNumerator', profile.ratio_numerator,
-             'ratioDenominator', profile.ratio_denominator,
-             'stackSteps', coalesce((
-               SELECT jsonb_agg(jsonb_build_object(
-                 'id', step.id,
-                 'stackIndex', step.stack_index,
-                 'stepIndex', step.step_index,
-                 'displayedLoad', step.displayed_load,
-                 'positionLabel', step.position_label
-               ) ORDER BY step.stack_index, step.step_index)
-               FROM cable_stack_steps step
-               WHERE step.cable_profile_id = profile.id
-                 AND step.user_id = profile.user_id
-             ), '[]'::jsonb),
+             ${cableFieldsSql(true)},
              'compatibleAttachmentItemIds', coalesce((
                SELECT jsonb_agg(attachment.equipment_item_id ORDER BY attachment.equipment_item_id)
                FROM cable_attachment_compatibilities link

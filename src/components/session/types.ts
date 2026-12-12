@@ -1,3 +1,4 @@
+import type { WorkoutRehearsalSource } from "@/services/workout-rehearsal-source";
 import type { FroggyFormDemo } from "@/lib/froggy-form-demo";
 import type { PlateMathConfig, IncrementalLoadConfig } from "@/engine/plate-math";
 import type { RoutineWarmupSet } from "@/db/schema/user";
@@ -6,6 +7,7 @@ import type { ExerciseMediaPreview } from "@/lib/exercise-discovery";
 import type { LoadUnit } from "@/lib/units";
 import type { WorkoutSetLoadEntryMeaning } from "@/lib/workout-set-outbox";
 import type { MachineLoadConfig } from "@/engine/machine-load-math";
+import type { CableLoadConfig } from "@/engine/cable-load-selection";
 import type { PerformedMetricType } from "@/lib/set-metric-semantics";
 import type {
   LimitationCause,
@@ -23,6 +25,11 @@ export type LoggedSet = {
   /** Exact planned action owned by an optimistic device command. */
   occurrenceId?: string | null;
   setNo: number;
+  /** Performed setup, never inferred from the currently selected equipment. */
+  equipmentSnapshotId?: string | null;
+  loadEntryMeaning?: string | null;
+  /** Derived for this render only. Never written to the set or its outbox. */
+  matchesCurrentSetup?: boolean;
   weight: number | null;
   weightUnit: LoadUnit | null;
   reps: number | null;
@@ -97,6 +104,7 @@ export type SessionExerciseData = {
 
 export type SessionEquipmentOption = {
   key: string;
+  cableRevision?: string;
   equipmentItemId: string;
   equipmentLabel: string;
   attachmentItemId: string | null;
@@ -134,10 +142,12 @@ export type SessionEquipmentSetup = {
     Record<"per_stack" | "combined_stacks", string>
   >;
   currentSelectionAvailable: boolean;
+  cableSetupChanged?: boolean;
   loadEntryMeaning: Exclude<WorkoutSetLoadEntryMeaning, "legacy_unknown"> | null;
   loadEntryMeaningChoices: Array<"per_stack" | "combined_stacks">;
   /** Immutable current-session machine geometry used by live set guidance. */
   machineLoadConfig?: MachineLoadConfig | null;
+  cableLoadConfig?: CableLoadConfig | null;
   options: SessionEquipmentOption[];
 };
 
@@ -178,6 +188,7 @@ export type SessionExerciseGroupData = {
 };
 
 export type SessionRunnerProps = {
+  rehearsalSource?: WorkoutRehearsalSource | null;
   ownerId: string;
   sessionId: string;
   historyRevision: number;
@@ -197,6 +208,8 @@ export type SessionRunnerProps = {
   /** keyed by session exercise id; never by broad load type. */
   plateConfigs: Record<string, PlateMathConfig>;
   equipmentSetups: Record<string, SessionEquipmentSetup>;
+  /** Separate evidence for explicitly combined cable loads, keyed by slot. */
+  previousCombinedByExercise?: Record<string, PreviousComparableSetResult>;
   /** Server-derived from retained exercise requirements and saved inventory. */
   sessionPreparation: SessionPreparationEquipmentProjection;
   /** keyed by loadType: "dumbbell" | "kettlebell" */

@@ -28,6 +28,7 @@ import { resolveProspectiveMachinePlates } from "@/lib/machine-plate-compatibili
 import { canonicalJson, sha256Hex } from "@/services/snapshot-crypto";
 import {
   loadEquipmentLoadProfiles,
+  selectedCableIsCurrentSql,
   type LoadedEquipmentLoadProfile,
 } from "@/services/equipment-load-profiles";
 import { inventoryRevisionExpression } from "@/services/equipment-inventory";
@@ -44,6 +45,7 @@ export type SessionEquipmentSelectionInput =
       sessionExerciseId: string;
       equipmentItemId: string;
       attachmentItemId: string | null;
+      expectedCableRevision?: string;
       expectedCurrentSnapshotId: string | null;
       clientKey: string;
       provenance: "auto_unique" | "user_selected";
@@ -58,7 +60,10 @@ export type SessionEquipmentSelectionInput =
 export type SessionEquipmentSelectionResult =
   | {
       outcome: "applied" | "no_change" | "replayed";
+      /** The original receipt. Queued sets depend on this identity. */
       snapshotId: string | null;
+      /** Only present on a superseded replay. Null means the selection was cleared. */
+      currentSnapshotId?: string | null;
       occurrenceStates: EquipmentSelectionOccurrenceState[];
     }
   | {
@@ -130,8 +135,17 @@ type ExactRequirementRow = {
   requires_known_geometry: boolean;
 };
 
+export function cableGeometryRevision(geometry: SessionEquipmentGeometrySnapshot) {
+  return sha256Hex(Buffer.from(canonicalJson(geometry), "utf8"));
+}
+
 function payloadHash(input: SessionEquipmentSelectionInput): string {
-  return sha256Hex(Buffer.from(canonicalJson(input), "utf8"));
+  // Absent optional fields must preserve the exact pre-revision receipt hash.
+  const payload = { ...input };
+  if (payload.operation === "select" && payload.expectedCableRevision === undefined) {
+    delete payload.expectedCableRevision;
+  }
+  return sha256Hex(Buffer.from(canonicalJson(payload), "utf8"));
 }
 
 function parseOccurrenceStates(value: unknown): EquipmentSelectionOccurrenceState[] {
@@ -175,31 +189,47 @@ function parseOccurrenceStates(value: unknown): EquipmentSelectionOccurrenceStat
   });
 }
 
-async function loadOwnedOccurrenceStates(
+// A replay acknowledges the original choice, while the open workout needs
+// the selection that owns the current occurrence revisions. Read both live
+// facts in one statement, including a clear or an exercise with no rows.
+async function replaySelection(
   db: Db,
   userId: string,
   sessionExerciseId: string,
-): Promise<EquipmentSelectionOccurrenceState[]> {
+  snapshotId: string | null,
+): Promise<SessionEquipmentSelectionResult> {
   const rows = resultRows(await db.execute(sql`
-    SELECT occurrence.id, occurrence.outcome::text AS outcome,
+    SELECT exercise.current_equipment_snapshot_id, occurrence.id,
+           occurrence.outcome::text AS outcome,
            occurrence.outcome_reason, occurrence.outcome_note,
            occurrence.revision, occurrence.resolved_at,
            occurrence.completed_set_id
-    FROM session_occurrences occurrence
-    JOIN workout_sessions session ON session.id = occurrence.session_id
-    WHERE occurrence.session_exercise_id = ${sessionExerciseId}::uuid
+    FROM session_exercises exercise
+    JOIN workout_sessions session ON session.id = exercise.session_id
+    LEFT JOIN session_occurrences occurrence
+      ON occurrence.session_exercise_id = exercise.id
+     AND occurrence.session_id = session.id
+    WHERE exercise.id = ${sessionExerciseId}::uuid
       AND session.user_id = ${userId}::uuid
     ORDER BY occurrence.sequence_idx, occurrence.id
   `));
-  return parseOccurrenceStates(rows.map((row) => ({
-    id: row.id,
-    outcome: row.outcome,
-    outcomeReason: row.outcome_reason,
-    outcomeNote: row.outcome_note,
-    revision: row.revision,
-    resolvedAt: row.resolved_at,
-    completedSetId: row.completed_set_id,
-  })));
+  if (!rows.length) return { outcome: "not_found" };
+  const current = rows[0].current_equipment_snapshot_id;
+  const currentSnapshotId = current == null ? null : String(current);
+  return {
+    outcome: "replayed",
+    snapshotId,
+    ...(currentSnapshotId !== snapshotId ? { currentSnapshotId } : {}),
+    occurrenceStates: parseOccurrenceStates(rows.filter((row) => row.id != null).map((row) => ({
+      id: row.id,
+      outcome: row.outcome,
+      outcomeReason: row.outcome_reason,
+      outcomeNote: row.outcome_note,
+      revision: row.revision,
+      resolvedAt: row.resolved_at,
+      completedSetId: row.completed_set_id,
+    }))),
+  };
 }
 
 /** One CAS identity for every live fact copied into an equipment snapshot. */
@@ -247,18 +277,12 @@ async function replayedReceipt(
   ) {
     return { outcome: "conflict" };
   }
-  return {
-    outcome: "replayed",
-    snapshotId:
-      receipt.resulting_snapshot_id == null
-        ? null
-        : String(receipt.resulting_snapshot_id),
-    occurrenceStates: await loadOwnedOccurrenceStates(
-      db,
-      userId,
-      input.sessionExerciseId,
-    ),
-  };
+  return replaySelection(
+    db,
+    userId,
+    input.sessionExerciseId,
+    receipt.resulting_snapshot_id == null ? null : String(receipt.resulting_snapshot_id),
+  );
 }
 
 async function loadContext(db: Db, userId: string, sessionExerciseId: string) {
@@ -509,11 +533,18 @@ export async function resolveSessionEquipmentAvailability(
         !context.uses_retained_requirements && !context.uses_prescribed_meaning,
         sql`session_exercise.equipment_requirements_snapshot`,
       )} AS source_revision,
-      owner.analysis_evidence_revision AS owner_evidence_revision
+      owner.analysis_evidence_revision AS owner_evidence_revision,
+      ${selectedCableIsCurrentSql(sql`current_snapshot`)} AS current_cable_matches
       FROM session_exercises session_exercise
       JOIN workout_sessions session ON session.id = session_exercise.session_id
       JOIN users owner ON owner.id = session.user_id
+      LEFT JOIN session_equipment_snapshots current_snapshot
+        ON current_snapshot.id = session_exercise.current_equipment_snapshot_id
+       AND current_snapshot.user_id = session.user_id
+       AND current_snapshot.session_id = session.id
+       AND current_snapshot.session_exercise_id = session_exercise.id
       WHERE session_exercise.id = ${sessionExerciseId}::uuid
+        AND session_exercise.current_equipment_snapshot_id IS NOT DISTINCT FROM ${context.current_equipment_snapshot_id}::uuid
         AND session_exercise.exercise_id = ${context.exercise_id}::uuid
         AND session.user_id = ${userId}::uuid
     `))[0];
@@ -534,7 +565,7 @@ export async function resolveSessionEquipmentAvailability(
               ? "unavailable"
               : presentation.setup.decisionState,
         currentSnapshotId: context.current_equipment_snapshot_id,
-        currentSelectionAvailable,
+        currentSelectionAvailable: currentSelectionAvailable && currentRevision.current_cable_matches === true,
         usesPrescribedMeaning: context.uses_prescribed_meaning,
         requirementsEvidence: context.uses_retained_requirements
           ? "retained"
@@ -957,13 +988,10 @@ async function applySelection(
   if (!row) throw new Error("Equipment selection returned no outcome.");
   const outcome = String(row.outcome) as SessionEquipmentSelectionResult["outcome"];
   if (outcome === "applied" || outcome === "no_change" || outcome === "replayed") {
-    return {
-      outcome,
-      snapshotId: row.snapshot_id == null ? null : String(row.snapshot_id),
-      occurrenceStates: outcome === "replayed"
-        ? await loadOwnedOccurrenceStates(db, userId, input.sessionExerciseId)
-        : parseOccurrenceStates(row.occurrence_states),
-    };
+    const snapshotId = row.snapshot_id == null ? null : String(row.snapshot_id);
+    return outcome === "replayed"
+      ? replaySelection(db, userId, input.sessionExerciseId, snapshotId)
+      : { outcome, snapshotId, occurrenceStates: parseOccurrenceStates(row.occurrence_states) };
   }
   return { outcome } as SessionEquipmentSelectionResult;
 }
@@ -1072,13 +1100,9 @@ async function applyClear(
   if (!row) throw new Error("Equipment clear returned no outcome.");
   const outcome = String(row.outcome) as SessionEquipmentSelectionResult["outcome"];
   if (outcome === "applied" || outcome === "no_change" || outcome === "replayed") {
-    return {
-      outcome,
-      snapshotId: null,
-      occurrenceStates: outcome === "replayed"
-        ? await loadOwnedOccurrenceStates(db, userId, input.sessionExerciseId)
-        : parseOccurrenceStates(row.occurrence_states),
-    };
+    return outcome === "replayed"
+      ? replaySelection(db, userId, input.sessionExerciseId, null)
+      : { outcome, snapshotId: null, occurrenceStates: parseOccurrenceStates(row.occurrence_states) };
   }
   return { outcome } as SessionEquipmentSelectionResult;
 }
@@ -1087,6 +1111,7 @@ export async function mutateSessionEquipmentSelection(
   db: Db,
   userId: string,
   input: SessionEquipmentSelectionInput,
+  origin: "server" | "device" = "server",
 ): Promise<SessionEquipmentSelectionResult> {
   const hash = payloadHash(input);
   const replay = await replayedReceipt(db, userId, input, hash);
@@ -1269,6 +1294,14 @@ export async function mutateSessionEquipmentSelection(
   }
 
   const geometry = geometrySnapshot(primaryProfile, plates);
+  // An old device command can still recover an existing receipt above. For
+  // new work we cannot prove which settings that device showed without a key.
+  if (geometry.kind === "cable_machine") {
+    if ((origin === "device" || input.expectedCableRevision != null) &&
+        input.expectedCableRevision !== cableGeometryRevision(geometry)) return { outcome: "stale" };
+  } else if (input.expectedCableRevision != null) {
+    return { outcome: "stale" };
+  }
   const attachmentProfile =
     attachment?.profile.kind === "attachment" ? attachment.profile : null;
   const configurationIdentity = buildSessionEquipmentConfigurationIdentity({

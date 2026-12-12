@@ -2,18 +2,23 @@ import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { checkedJournal, prefixGuard } from "./lib/migration-journal.mjs";
 
 const journal = JSON.parse(
   await readFile("./src/db/migrations/meta/_journal.json", "utf8")
 );
-const expectedCount = journal.entries.length;
+const migrationsFolder = "./src/db/migrations";
+const reviewed = checkedJournal(journal.entries, readMigrationFiles({ migrationsFolder }));
+const expectedCount = reviewed.length;
 const latest = journal.entries.at(-1);
 if (!latest) throw new Error("The migration journal is empty.");
 
 const client = new PGlite();
 const db = drizzle(client);
 const startedAt = performance.now();
-await migrate(db, { migrationsFolder: "./src/db/migrations" });
+await migrate(db, { migrationsFolder });
+await client.exec(prefixGuard(reviewed, reviewed.length - 1));
 
 const [applied, tables, sentinels] = await Promise.all([
   client.query(

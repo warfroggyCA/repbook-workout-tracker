@@ -13,6 +13,7 @@ import {
 
 export const TODAY_EMPTY_EMAIL = "today-empty.e2e@example.com";
 export const HISTORY_CALENDAR_EMAIL = "history-calendar.e2e@example.com";
+const ACTIVITY_RETRIES_EMAIL = "activity-retries.e2e@example.com";
 export const HISTORY_WORKSPACE_SPARSE_EMAIL =
   "history-workspace-sparse.e2e@example.com";
 
@@ -27,6 +28,7 @@ async function main() {
   for (const email of [
     TODAY_EMPTY_EMAIL,
     HISTORY_CALENDAR_EMAIL,
+    ACTIVITY_RETRIES_EMAIL,
     HISTORY_WORKSPACE_SPARSE_EMAIL,
   ]) {
     const existing = await db.query.users.findFirst({
@@ -114,6 +116,7 @@ async function main() {
       HISTORY_CALENDAR_EMAIL,
       "History Calendar",
     ),
+    activityRetries: await seedUser(ACTIVITY_RETRIES_EMAIL, "Activity Retries"),
     historyWorkspaceSparse: await seedUser(
       HISTORY_WORKSPACE_SPARSE_EMAIL,
       "History Workspace Sparse",

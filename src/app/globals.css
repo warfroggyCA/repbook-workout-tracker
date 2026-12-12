@@ -17,8 +17,32 @@
 }
 .one-next-today [data-testid="today-decision"] .ui-section-title { font-size: clamp(1.35rem, 1.1rem + 1vw, 1.9rem); line-height: 1.18; }
 .one-next-quick-log { width: 100%; min-height: 3rem; white-space: normal; background: transparent; }
-.one-next-start { min-height: 3.625rem; font-size: 1rem; font-weight: 700; }
 .one-next-workout-shell { background: var(--background); }
+
+/* Outside the workout, each save action gets a full touch target in the page. */
+.device-save-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.device-save-actions:not(:empty) {
+  padding: .75rem 1rem;
+}
+.device-save-actions > .fixed {
+  position: static;
+  max-width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+.device-save-actions button {
+  min-height: 2.75rem;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.device-save-actions > button { padding: .5rem .75rem; }
 .one-next-workout {
   color: var(--foreground);
   background: var(--background);
@@ -89,22 +113,6 @@
 }
 @media (max-width: 360px) {
   .one-next-review .one-next-decision-actions { position: static; }
-}
-html:is([data-font-size="large"], [data-font-size="extra-large"]) .one-next-review .one-next-decision-actions { position: static; }
-
-@media (max-width: 767px) {
-  .one-next-today { padding-bottom: calc(11rem + env(safe-area-inset-bottom)); }
-  .one-next-today .one-next-start {
-    position: fixed;
-    z-index: 30;
-    inset-inline: 1rem;
-    width: calc(100% - 2rem);
-    bottom: calc(4.75rem + env(safe-area-inset-bottom));
-    background: var(--action);
-    color: var(--action-foreground);
-    border: 1px solid var(--primary);
-    box-shadow: 0 0 0 .5rem var(--background);
-  }
 }
 
 /* Tailwind dark variants retain their default prefers-color-scheme media query. */
@@ -221,46 +229,56 @@ html:is([data-font-size="large"], [data-font-size="extra-large"]) .one-next-revi
   --overlay: rgb(7 19 13 / 42%);
 }
 
-html[data-font-size="compact"] {
-  font-size: 100%;
-}
-
-html[data-font-size="default"] {
-  font-size: 115%;
-}
-
-html[data-font-size="large"] {
-  font-size: 130%;
-}
-
-html[data-font-size="extra-large"] {
-  font-size: 145%;
-}
-
-/*
- * WCAG 2.4.11 Focus Not Obscured: keyboard and programmatic focus must land
- * clear of the fixed active-workout dock. The dock publishes its live height
- * (plus gap and safe area) in --active-workout-overlay-bottom and removes it
- * on unmount, so this is zero everywhere else in the app.
- */
+/* The protected layout includes the profile size in the server HTML. Keep
+ * controls at the same position through hydration. A live Settings choice
+ * always takes precedence over the initial value, including a switch to default. */
 html {
+  font-size: 115%;
+
+  /*
+   * WCAG 2.4.11 Focus Not Obscured. The workout dock publishes its height,
+   * gap and safe area while mounted. Keep focus above it and use zero padding
+   * elsewhere.
+   */
   scroll-padding-bottom: var(--active-workout-overlay-bottom, 0px);
 }
 
-@media (max-width: 420px) {
-  html[data-font-size="extra-large"] .active-set-measures-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+html[data-font-size="compact"],
+html:not([data-font-size]):has([data-initial-font-size="compact"]) {
+  font-size: 100%;
+}
 
-  html[data-font-size="extra-large"] .active-set-measure-heading {
-    grid-template-columns: minmax(0, 1fr);
-  }
+html[data-font-size="large"],
+html:not([data-font-size]):has([data-initial-font-size="large"]) {
+  font-size: 130%;
+}
 
-  html[data-font-size="extra-large"] .active-set-prefill-source {
-    overflow: visible;
-    text-align: left;
-    text-overflow: clip;
-    white-space: normal;
+html[data-font-size="extra-large"],
+html:not([data-font-size]):has([data-initial-font-size="extra-large"]) {
+  font-size: 145%;
+
+  @media (max-width: 420px) {
+    .active-set-measures-grid,
+    .active-set-measure-heading {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .active-set-prefill-source {
+      overflow: visible;
+      text-align: left;
+      text-overflow: clip;
+      white-space: normal;
+    }
+  }
+}
+
+html:is([data-font-size="large"], [data-font-size="extra-large"]),
+html:not([data-font-size]):has([data-initial-font-size="large"], [data-initial-font-size="extra-large"]) {
+  .one-next-review .one-next-decision-actions { position: static; }
+
+  /* At narrow enlarged-text widths, retain the rest dock's original space budget. */
+  @media (max-width: 359px) {
+    .one-next-workout [data-testid="active-log-set"] { min-height: 3.125rem; padding-block: .25rem; }
   }
 }
 
@@ -482,10 +500,4 @@ html {
 
 ::selection {
   background: color-mix(in oklab, var(--primary) 22%, transparent);
-}
-
-/* At narrow enlarged-text widths, retain the rest dock's original space budget. */
-@media (max-width: 359px) {
-  html:is([data-font-size="large"], [data-font-size="extra-large"])
-    .one-next-workout [data-testid="active-log-set"] { min-height: 3.125rem; padding-block: .25rem; }
 }

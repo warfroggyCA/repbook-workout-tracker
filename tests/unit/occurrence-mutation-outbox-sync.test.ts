@@ -1,8 +1,11 @@
+import { watchDeviceSession } from "@/lib/device-session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UnrecognizedActionError } from "next/dist/client/components/unrecognized-action-error";
 import {
   OCCURRENCE_MUTATION_OUTBOX_STATUS_EVENT,
+  OCCURRENCE_MUTATION_OUTBOX_MAX_AUTO_ATTEMPTS,
   enqueueOccurrenceMutationOutboxEntry,
+  markOccurrenceMutationTransientFailure,
   readOccurrenceMutationOutbox,
   retryOccurrenceMutationOutboxEntry,
   type NewOccurrenceMutationOutboxEntry,
@@ -51,6 +54,7 @@ function entry(): NewOccurrenceMutationOutboxEntry {
 
 describe("occurrence mutation outbox sync", () => {
   let storage: MemoryStorage;
+  let stopSession: () => void;
   let statusEvents: OccurrenceMutationOutboxClientEvent[];
 
   beforeEach(() => {
@@ -65,10 +69,7 @@ describe("occurrence mutation outbox sync", () => {
         );
       },
     );
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: events.dispatchEvent.bind(events),
-    });
+    vi.stubGlobal("window", Object.assign(events, { localStorage: storage }));
     vi.stubGlobal("navigator", { onLine: true, locks: { request: async (_name: string, _options: unknown, task: () => unknown) => task() } });
     vi.stubGlobal(
       "CustomEvent",
@@ -82,9 +83,14 @@ describe("occurrence mutation outbox sync", () => {
     );
     actionMocks.mutateOccurrence.mockReset();
     enqueueOccurrenceMutationOutboxEntry(storage, entry());
+    vi.stubGlobal("document", new EventTarget());
+    stopSession = watchDeviceSession(10, vi.fn());
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    stopSession();
+    vi.unstubAllGlobals();
+  });
 
   it("delivers the persisted stable key and removes only an acknowledged receipt", async () => {
     actionMocks.mutateOccurrence.mockResolvedValueOnce({
@@ -224,7 +230,10 @@ describe("occurrence mutation outbox sync", () => {
     });
   });
 
-  it("retains a stale-build workout change and waits for reload", async () => {
+  it.each([0, OCCURRENCE_MUTATION_OUTBOX_MAX_AUTO_ATTEMPTS - 1])("replays a stale-build workout change after reload without spending a retry after %i failures", async (failures) => {
+    for (let i = 0; i < failures; i++) {
+      markOccurrenceMutationTransientFailure(storage, entry().clientKey, "Offline", new Date(0));
+    }
     actionMocks.mutateOccurrence.mockRejectedValueOnce(
       new UnrecognizedActionError("old action"),
     );
@@ -233,7 +242,8 @@ describe("occurrence mutation outbox sync", () => {
     expect(readOccurrenceMutationOutbox(storage).entries[0]).toMatchObject({
       clientKey: entry().clientKey,
       status: "queued",
-      attemptCount: 1,
+      attemptCount: failures,
+      nextAttemptAtISO: null,
       lastError:
         "Repbook was updated. This workout change is safe on this device and will retry after you reload.",
     });
@@ -241,6 +251,17 @@ describe("occurrence mutation outbox sync", () => {
 
     await syncNextOccurrenceMutation(entry().ownerId);
     expect(actionMocks.mutateOccurrence).toHaveBeenCalledOnce();
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
+    actionMocks.mutateOccurrence.mockResolvedValueOnce({
+      outcome: "replayed",
+      occurrence: {
+        id: entry().occurrenceId, state: "skipped", reason: "user_skipped",
+        note: null, revision: 1, resolvedAt: "2026-07-21T12:00:01.000Z",
+      },
+    });
+    await syncNextOccurrenceMutation(entry().ownerId);
+    expect(actionMocks.mutateOccurrence.mock.calls[1]).toEqual(actionMocks.mutateOccurrence.mock.calls[0]);
+    expect(readOccurrenceMutationOutbox(storage).entries).toEqual([]);
   });
 
   it("releases a never-settling mutation and replays its exact identity only in a new document", async () => {
@@ -272,10 +293,7 @@ describe("occurrence mutation outbox sync", () => {
     expect(actionMocks.mutateOccurrence).toHaveBeenCalledOnce();
 
     const nextEvents = new EventTarget();
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: nextEvents.dispatchEvent.bind(nextEvents),
-    });
+    vi.stubGlobal("window", Object.assign(nextEvents, { localStorage: storage }));
     actionMocks.mutateOccurrence.mockResolvedValueOnce({
       outcome: "replayed",
       occurrence: {

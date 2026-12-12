@@ -9,6 +9,7 @@ import {
   resolveSessionEquipmentAvailability,
 } from "@/services/session-equipment-selection";
 import { logWorkoutSet } from "../helpers/log-workout-set";
+import { readSessionEquipmentGuidance } from "@/services/session-equipment-guidance";
 import {
   restoreRecordVersion,
   updateSessionExerciseWithVersion,
@@ -371,6 +372,153 @@ async function seedLegacyUnknownDumbbell(database: TestDatabase) {
 describe("session equipment selection service", () => {
   let database: TestDatabase | undefined;
   afterEach(async () => database?.close());
+
+  it("reads the current setup only for the same active workout, owner and revision", async () => {
+    database = await createMigratedTestDatabase();
+    await seed(database);
+    const { db, client } = database;
+    const read = (owner = ids.user, revision = 0) =>
+      readSessionEquipmentGuidance(db, owner, "lb", ids.session, revision);
+
+    expect(await read(ids.otherUser)).toBeNull();
+    expect(await read(ids.user, 1)).toBeNull();
+    const before = await read();
+    expect(before?.equipmentSetups[ids.sessionExercise].currentSnapshotId).toBeNull();
+    const selected = await mutateSessionEquipmentSelection(db, ids.user, {
+      operation: "select",
+      sessionExerciseId: ids.sessionExercise,
+      equipmentItemId: ids.bar,
+      attachmentItemId: null,
+      expectedCurrentSnapshotId: null,
+      clientKey: ids.selectKey,
+      provenance: "user_selected",
+    });
+    if (!("snapshotId" in selected) || !selected.snapshotId) throw new Error("Expected selection");
+    const after = await read();
+    expect(after?.equipmentSetups[ids.sessionExercise]).toMatchObject({
+      currentSnapshotId: selected.snapshotId,
+      currentSelectionAvailable: true,
+      sourceExerciseId: ids.exercise,
+    });
+    expect(after?.previousComparableByExercise[ids.sessionExercise].currentSessionExerciseId)
+      .toBe(ids.sessionExercise);
+    expect(after?.occurrences).toEqual([{
+      id: ids.occurrence, revision: selected.occurrenceStates[0].revision,
+      sessionExerciseId: ids.sessionExercise, outcome: "pending",
+    }]);
+    expect(await read()).toEqual(after);
+    await client.exec(`UPDATE workout_sessions SET status = 'completed', finished_at = now() WHERE id = '${ids.session}'`);
+    expect(await read()).toBeNull();
+  });
+
+  it("requires fresh cable confirmation after a pin correction without rewriting history or queued loads", async () => {
+    database = await createMigratedTestDatabase();
+    await seedOptionalCableSelection(database);
+    const { db, client } = database;
+    await client.exec(`
+      INSERT INTO session_occurrences (
+        session_id, session_exercise_id, kind, origin, sequence_idx, kind_ordinal, planned_exercise_id, outcome
+      ) VALUES ('${ids.session}', '${ids.sessionExercise}', 'working_set', 'planned', 1, 1, '${ids.cableExercise}', 'pending')
+    `);
+    const read = async () => (await readSessionEquipmentGuidance(db, ids.user, "lb", ids.session, 0))
+      ?.equipmentSetups[ids.sessionExercise];
+    const initial = await read();
+    const select = {
+      operation: "select", sessionExerciseId: ids.sessionExercise, equipmentItemId: ids.cable,
+      attachmentItemId: null, expectedCurrentSnapshotId: null, clientKey: ids.selectKey,
+      provenance: "auto_unique",
+      expectedCableRevision: initial?.options[0].cableRevision,
+    } as const;
+    const selected = await mutateSessionEquipmentSelection(db, ids.user, select, "device");
+    if (!("snapshotId" in selected) || !selected.snapshotId) throw new Error("Expected cable selection");
+    const first = {
+      sessionExerciseId: ids.sessionExercise, setNo: 1, weight: 50, weightUnit: "lb",
+      reps: 8, clientKey: "cable-set-one", equipmentSnapshotId: selected.snapshotId,
+      loadEntryMeaning: "displayed_stack",
+    } as const;
+    const saved = await logWorkoutSet(db, ids.user, first);
+    expect(saved).toMatchObject({ outcome: "saved" });
+    await client.exec(`UPDATE cable_stack_steps SET displayed_load = 55 WHERE cable_profile_id = '${ids.cableProfile}'`);
+
+    const queued = { ...first, setNo: 2, clientKey: "cable-set-two" };
+    await expect(logWorkoutSet(db, ids.user, queued)).resolves.toEqual({ outcome: "equipment_selection_conflict" });
+    await expect(logWorkoutSet(db, ids.user, first)).resolves.toEqual(saved);
+    await expect(mutateSessionEquipmentSelection(db, ids.user, select, "device")).resolves.toMatchObject({
+      outcome: "replayed", snapshotId: selected.snapshotId,
+    });
+    await expect(resolveSessionEquipmentAvailability(db, ids.user, ids.sessionExercise))
+      .resolves.toMatchObject({ currentSelectionAvailable: false, availableOptionCount: 1 });
+    const stale = await read();
+    expect(stale).toMatchObject({
+      currentSnapshotId: selected.snapshotId, currentSelectionAvailable: false,
+      currentGuidance: null, currentGuidanceByLoadEntryMeaning: {}, cableLoadConfig: null,
+      loadEntryMeaning: null, loadEntryMeaningChoices: [],
+    });
+    expect(stale?.options).toHaveLength(1);
+    expect(select.expectedCableRevision).toMatch(/^[0-9a-f]{64}$/);
+    const reselect = {
+      ...select, expectedCurrentSnapshotId: selected.snapshotId, clientKey: ids.staleKey, provenance: "user_selected",
+    } as const;
+    await expect(mutateSessionEquipmentSelection(db, ids.user, reselect, "device")).resolves.toEqual({ outcome: "stale" });
+    const confirmed = await mutateSessionEquipmentSelection(db, ids.user, {
+      ...reselect, clientKey: ids.ambiguousKey, expectedCableRevision: stale?.options[0].cableRevision,
+    }, "device");
+    if (!("snapshotId" in confirmed) || !confirmed.snapshotId) throw new Error("Expected fresh selection");
+    expect(confirmed.snapshotId).not.toBe(selected.snapshotId);
+    const fresh = await read();
+    expect(fresh?.currentSelectionAvailable).toBe(true);
+    expect(fresh?.cableLoadConfig?.schedules?.[0].steps[0].displayedLoad).toBe(55);
+    await expect(logWorkoutSet(db, ids.user, queued)).resolves.toEqual({ outcome: "equipment_selection_conflict" });
+    await expect(logWorkoutSet(db, ids.user, {
+      ...queued, equipmentSnapshotId: confirmed.snapshotId, weight: 52, clientKey: "manual-weight",
+    })).resolves.toMatchObject({ outcome: "saved" });
+    expect((await client.query(`
+      SELECT cs.weight, ss.geometry_snapshot #>> '{stackSteps,0,displayedLoad}' AS pin
+      FROM completed_sets cs JOIN session_equipment_snapshots ss ON ss.id = cs.equipment_snapshot_id
+      WHERE cs.session_exercise_id = '${ids.sessionExercise}' ORDER BY cs.set_no
+    `)).rows).toEqual([{ weight: 50, pin: "50" }, { weight: 52, pin: "55" }]);
+  });
+
+  it("allows old cable receipts to replay but never binds a new device choice to unseen settings", async () => {
+    database = await createMigratedTestDatabase();
+    await seedOptionalCableSelection(database);
+    const { db } = database;
+    const legacy = {
+      operation: "select", sessionExerciseId: ids.sessionExercise, equipmentItemId: ids.cable,
+      attachmentItemId: null, expectedCurrentSnapshotId: null, clientKey: ids.selectKey,
+      provenance: "auto_unique",
+    } as const;
+    await expect(mutateSessionEquipmentSelection(db, ids.user, legacy, "device")).resolves.toEqual({ outcome: "stale" });
+    const receipt = await mutateSessionEquipmentSelection(db, ids.user, legacy);
+    if (!("snapshotId" in receipt) || !receipt.snapshotId) throw new Error("Expected old receipt");
+    await expect(mutateSessionEquipmentSelection(db, ids.user, {
+      ...legacy, expectedCableRevision: undefined,
+    }, "device")).resolves.toMatchObject({ outcome: "replayed", snapshotId: receipt.snapshotId });
+  });
+
+  it("keeps broad cable logging manual when there is no selected or saved load profile", async () => {
+    database = await createMigratedTestDatabase();
+    await seedOptionalCableSelection(database);
+    const { db, client } = database;
+    await client.exec(`
+      DELETE FROM exercise_execution_requirements WHERE exercise_id = '${ids.cableExercise}';
+      DELETE FROM cable_machine_profiles WHERE id = '${ids.cableProfile}';
+    `);
+    const guidance = await readSessionEquipmentGuidance(db, ids.user, "lb", ids.session, 0);
+    expect(guidance).not.toBeNull();
+    expect(guidance?.equipmentSetups[ids.sessionExercise]).toBeUndefined();
+    const command = {
+      sessionExerciseId: ids.sessionExercise, setNo: 1, weight: 52, weightUnit: "lb",
+      reps: 8, clientKey: "manual-cable-set", equipmentSnapshotId: null, loadEntryMeaning: "legacy_unknown",
+    } as const;
+    const saved = await logWorkoutSet(db, ids.user, command);
+    expect(saved).toMatchObject({ outcome: "saved" });
+    await expect(logWorkoutSet(db, ids.user, command)).resolves.toEqual(saved);
+    expect((await client.query(`
+      SELECT weight, equipment_snapshot_id, load_entry_meaning FROM completed_sets
+      WHERE session_exercise_id = '${ids.sessionExercise}'
+    `)).rows).toEqual([{ weight: 52, equipment_snapshot_id: null, load_entry_meaning: "legacy_unknown" }]);
+  });
 
   it("requires acknowledged exact equipment and stores identical set and occurrence evidence", async () => {
     database = await createMigratedTestDatabase();
@@ -1158,6 +1306,48 @@ describe("session equipment selection service", () => {
       "SELECT count(*)::int AS count FROM session_equipment_snapshots",
     );
     expect(snapshots.rows).toEqual([{ count: 0 }]);
+  });
+
+  it("replays the original receipt with the current selection and its own occurrence revisions", async () => {
+    database = await createMigratedTestDatabase();
+    await seed(database);
+    const { db } = database;
+    const select = {
+      operation: "select" as const,
+      sessionExerciseId: ids.sessionExercise,
+      equipmentItemId: ids.bar,
+      attachmentItemId: null,
+      expectedCurrentSnapshotId: null,
+      clientKey: ids.selectKey,
+      provenance: "user_selected" as const,
+    };
+    const first = await mutateSessionEquipmentSelection(db, ids.user, select);
+    if (!("snapshotId" in first) || !first.snapshotId) throw new Error("Expected first selection");
+    const clear = {
+      operation: "clear" as const,
+      sessionExerciseId: ids.sessionExercise,
+      expectedCurrentSnapshotId: first.snapshotId,
+      clientKey: ids.clearKey,
+    };
+    expect(await mutateSessionEquipmentSelection(db, ids.user, clear)).toMatchObject({
+      outcome: "applied", snapshotId: null,
+    });
+    expect(await mutateSessionEquipmentSelection(db, ids.user, select)).toMatchObject({
+      outcome: "replayed", snapshotId: first.snapshotId, currentSnapshotId: null,
+      occurrenceStates: [{ id: ids.occurrence, revision: 2 }],
+    });
+    const latest = await mutateSessionEquipmentSelection(db, ids.user, {
+      ...select, clientKey: ids.staleKey,
+    });
+    if (!("snapshotId" in latest) || !latest.snapshotId) throw new Error("Expected second selection");
+    expect(latest.snapshotId).not.toBe(first.snapshotId);
+    for (const [input, receipt] of [[select, first.snapshotId], [clear, null]] as const) {
+      expect(await mutateSessionEquipmentSelection(db, ids.user, input)).toMatchObject({
+        outcome: "replayed", snapshotId: receipt, currentSnapshotId: latest.snapshotId,
+        occurrenceStates: [{ id: ids.occurrence, revision: 3 }],
+      });
+    }
+    expect(await mutateSessionEquipmentSelection(db, ids.otherUser, select)).toEqual({ outcome: "not_found" });
   });
 
   it("clears only pending references with a revision and detects stale or foreign input", async () => {

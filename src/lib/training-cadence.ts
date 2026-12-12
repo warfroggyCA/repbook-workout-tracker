@@ -81,6 +81,12 @@ export function buildTrainingCadence(input: {
   const weekly: TrainingCadence["weekly"] = [];
 
   if (effectiveStart != null) {
+    // Bin each saved local date once, even when showing years of training.
+    const sessionsByWeek = new Map<string, number>();
+    for (const session of completed) {
+      const week = localWeekStart(session.localDate);
+      sessionsByWeek.set(week, (sessionsByWeek.get(week) ?? 0) + 1);
+    }
     for (
       let weekStart = firstCompleteWeekStart(effectiveStart), guard = 0;
       weekStart < currentWeekStart && guard < 600;
@@ -88,9 +94,7 @@ export function buildTrainingCadence(input: {
     ) {
       weekly.push({
         weekStart,
-        sessions: completed.filter(
-          (session) => localWeekStart(session.localDate) === weekStart,
-        ).length,
+        sessions: sessionsByWeek.get(weekStart) ?? 0,
       });
     }
   }

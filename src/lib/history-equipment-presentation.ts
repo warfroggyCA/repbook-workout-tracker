@@ -5,11 +5,13 @@ import {
 import { solvePlates } from "@/engine/plate-math";
 import { solveMachineLoad } from "@/engine/machine-load-math";
 import {
+  MAX_CABLE_SUM_ATTEMPTS,
   selectCableLoad,
   selectCombinedIndependentCableLoad,
   type CableLoadConfig,
   type CableStackStep,
 } from "@/engine/cable-load-selection";
+import { cableConfigFromSnapshot } from "@/lib/cable-load-guidance";
 
 const MAX_HISTORY_SETUP_SUMS = 20_000;
 
@@ -110,37 +112,6 @@ function platesText(plates: number[], unit: "lb" | "kg") {
     : "no added plates";
 }
 
-function cableConfig(
-  geometry: Extract<SessionEquipmentGeometrySnapshot, { kind: "cable_machine" }>,
-): CableLoadConfig {
-  const stackIndexes = [...new Set(geometry.stackSteps.map((step) => step.stackIndex))]
-    .sort((left, right) => left - right);
-  return {
-    geometryStatus: geometry.geometryCertainty,
-    stackCount: geometry.stackCount,
-    topology: geometry.topology,
-    unit: geometry.displayedUnit,
-    schedules: stackIndexes.map((stackOrdinal) => ({
-      stackOrdinal,
-      steps: geometry.stackSteps
-        .filter((step) => step.stackIndex === stackOrdinal)
-        .map((step) => ({
-          stepIndex: step.stepIndex,
-          displayedLoad: step.displayedLoad,
-          positionLabel: step.positionLabel,
-        })),
-    })),
-    ratio: geometry.ratioStatus === "known" &&
-      geometry.ratioNumerator != null && geometry.ratioDenominator != null
-      ? {
-          status: "known",
-          numerator: geometry.ratioNumerator,
-          denominator: geometry.ratioDenominator,
-        }
-      : { status: "unknown" },
-  };
-}
-
 function cablePosition(step: CableStackStep) {
   return step.positionLabel ?? `recorded position ${step.stepIndex}`;
 }
@@ -164,9 +135,14 @@ function uniqueCombinedCableSteps(
   type Selection = { stackOrdinal: number; step: CableStackStep };
   type Choice = { count: 1 | 2; selections: Selection[] };
   let sums = new Map<number, Choice>([[0, { count: 1, selections: [] }]]);
+  let attempts = 0;
   for (const schedule of [...(config.schedules ?? [])].sort(
     (left, right) => left.stackOrdinal - right.stackOrdinal,
   )) {
+    // History also counts alternate positions with the same displayed
+    // load. A large set of duplicates must not exhaust this second search.
+    attempts += sums.size * schedule.steps.length;
+    if (attempts > MAX_CABLE_SUM_ATTEMPTS) return null;
     const next = new Map<number, Choice>();
     for (const [sum, choice] of sums) {
       for (const step of schedule.steps) {
@@ -301,7 +277,7 @@ export function formatHistoryPerformedSetup(
   ) {
     return "Exact performed cable setup is unknown because complete matching stack geometry was not recorded.";
   }
-  const config = cableConfig(geometry);
+  const config = cableConfigFromSnapshot(geometry);
   if (
     geometry.topology === "shared_selection" &&
     set.loadEntryMeaning === "displayed_stack"
@@ -368,6 +344,9 @@ export function formatHistoryPerformedSetup(
     set.loadEntryMeaning === "combined_stacks"
   ) {
     const result = selectCombinedIndependentCableLoad(set.weight, config);
+    if (result.status === "unavailable" && result.reason === "search_limit_exceeded") {
+      return "The total weight was saved, but the individual cable settings are unknown.";
+    }
     if (result.status === "unavailable" || result.exact == null) {
       return "Exact performed cable setup is unknown because the combined load does not match saved positions across all stacks.";
     }

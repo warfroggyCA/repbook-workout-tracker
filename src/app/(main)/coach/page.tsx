@@ -13,15 +13,16 @@ import {
   RecommendationCard,
   type RecommendationCardData,
 } from "@/components/coach/recommendation-card";
+import { DecisionReturn } from "@/components/coach/decision-return";
 import { CoachTools } from "@/components/coach/coach-tools";
+import { ReviewOutcomes } from "@/components/coach/review-outcomes";
 import {
   CoachAnswerCard,
   CoachReview,
 } from "@/components/coach/coach-insights";
 import {
-  parseStoredCoachingAnswer,
+  getSavedCoachingAnswers,
   parseStoredCoachingReview,
-  questionFromInsightDigest,
 } from "@/services/coaching";
 import {
   buildReviewEvidenceItems,
@@ -45,7 +46,8 @@ import {
 } from "@/lib/set-exception-context";
 import { formatPainEvidence } from "@/lib/pain-evidence";
 import { externalAnalysisImportDigestSchema } from "@/lib/external-analysis-import";
-import { getExternalAnalysisSourceBindingFreshness } from "@/services/external-analysis-validation";
+import { analysisPackageOwnerNamespace } from "@/services/analysis-package";
+import { getExternalAnalysisSourceBindingFreshnessBatch } from "@/services/external-analysis-validation";
 
 import {
   buildHistoryHref,
@@ -53,7 +55,6 @@ import {
   historyReturnContext,
 } from "@/lib/history-navigation";
 import { coachReviewStatus, hasReviewableTraining } from "@/lib/coach-review-status";
-import { workoutLocalDate } from "@/lib/workout-calendar";
 import { getHistoryPatterns } from "@/services/history-patterns";
 
 export default async function CoachPage({
@@ -76,7 +77,7 @@ export default async function CoachPage({
 
   const [
     review,
-    insightRows,
+    answers,
     externalImportRows,
     report,
     activityReport,
@@ -87,21 +88,15 @@ export default async function CoachPage({
     patterns,
   ] = await Promise.all([
     getReviewDecisionData(db, user.id),
+    getSavedCoachingAnswers(db, user.id),
     db.query.coachingInsights.findMany({
-      where: and(
-        eq(coachingInsights.userId, user.id),
-        isNull(coachingInsights.archivedAt),
-      ),
-      orderBy: desc(coachingInsights.createdAt),
-      limit: 12,
-    }),
-    db.query.coachingInsights.findMany({
+      columns: { id: true, dataDigest: true, createdAt: true },
       where: and(
         eq(coachingInsights.userId, user.id),
         eq(coachingInsights.kind, "external_analysis_import"),
         isNull(coachingInsights.archivedAt),
       ),
-      orderBy: desc(coachingInsights.createdAt),
+      orderBy: [desc(coachingInsights.createdAt), desc(coachingInsights.id)],
       limit: 20,
     }),
     getHistoryReport(
@@ -111,6 +106,7 @@ export default async function CoachPage({
       user.profile.weeklyFrequency,
       new Date(),
       { timezone: user.profile.timezone, unit: user.profile.unit },
+      "summary",
     ),
     getActivityReport(db, user.id, "12w"),
     getWorkoutTestDataCount(db, user.id),
@@ -143,64 +139,49 @@ export default async function CoachPage({
       : Promise.resolve([]),
   ]);
   const pattern = patterns.find((item) => item.key === patternKey);
-  const freshness = coachReviewStatus(
-    latestReviewRow?.dataDigest,
-    String(evidenceOwner?.analysisEvidenceRevision ?? "unknown"),
-    workoutLocalDate(new Date(), user.profile.timezone),
-  );
+  const revision = String(evidenceOwner?.analysisEvidenceRevision ?? "unknown");
+  const checkedAt = new Date();
+  const statusFor = (digest: unknown) =>
+    coachReviewStatus(digest, revision, checkedAt, user.profile.timezone);
+  const freshness = statusFor(latestReviewRow?.dataDigest);
   const latestReview = latestReviewRow
     ? parseStoredCoachingReview(latestReviewRow.contentMd)
     : null;
-  const answers = insightRows
-    .filter((row) => row.kind === "qa")
-    .map((row) => ({
-      row,
-      answer: parseStoredCoachingAnswer(row.contentMd),
-      question: questionFromInsightDigest(row.dataDigest),
-    }))
-    .filter(
-      (
-        item,
-      ): item is typeof item & {
-        answer: NonNullable<typeof item.answer>;
-        question: string;
-      } => item.answer !== null && item.question !== null,
-    );
+  const namespace = analysisPackageOwnerNamespace(user.id);
   const parsedExternalImports = externalImportRows.flatMap((row) => {
     const parsed = externalAnalysisImportDigestSchema.safeParse(row.dataDigest);
-    if (!parsed.success) return [];
+    if (!parsed.success || parsed.data.package.namespace !== namespace || !parsed.data.observations.length) return [];
     return [{ row, digest: parsed.data }];
   });
-  const externalObservations = (
-    await Promise.all(
-      parsedExternalImports.map(async ({ row, digest }) => {
-        const freshness = await getExternalAnalysisSourceBindingFreshness(
-          db,
-          user.id,
-          digest.sourceBindings,
-          digest.package.sourceEvidenceRevision,
-        );
-        return digest.observations.map((observation) => ({
-          importId: row.id,
-          importedAt: row.createdAt,
-          packageId: digest.package.id,
-          responseId: digest.response.id,
-          observation,
-          current: freshness.ok,
-        }));
-      }),
-    )
-  ).flat();
+  const externalChecks = await getExternalAnalysisSourceBindingFreshnessBatch(
+    db, user.id, parsedExternalImports.map(({ digest }) => ({
+      bindings: digest.sourceBindings,
+      expectedSourceEvidenceRevision: digest.package.sourceEvidenceRevision,
+    })),
+  );
+  const externalObservations = parsedExternalImports.flatMap(({ row, digest }, index) =>
+    digest.observations.map((observation) => ({
+      importId: row.id,
+      importedAt: row.createdAt,
+      packageId: digest.package.id,
+      responseId: digest.response.id,
+      observation,
+      current: externalChecks[index]?.ok === true,
+    })),
+  );
   const externalObservationDateFormatter = new Intl.DateTimeFormat("en-CA", {
     dateStyle: "medium",
     timeStyle: "short",
     timeZone: user.profile.timezone,
   });
+  const outcomeCount = new Set(
+    [...review.outcomes, ...(review.loadComparisons ?? [])].map((item) => item.recommendationId),
+  ).size;
   const supportingItemCount =
     externalObservations.length +
     review.recentExceptions.length +
     review.recent.length +
-    review.outcomes.length;
+    outcomeCount;
   const hasDecisionHistoryOrEvidence =
     supportingItemCount > 0 || review.acceptedDecisionCount > 0;
 
@@ -283,6 +264,7 @@ export default async function CoachPage({
           Review proposed changes to future workouts.
         </p>
       </header>
+      <DecisionReturn />
       {pattern && (
         <section
           className="space-y-2 border-l-2 border-primary pl-4"
@@ -398,11 +380,12 @@ export default async function CoachPage({
           previousAnswers={
             answers.length ? (
               <div className="space-y-3">
-                {answers.slice(0, 5).map(({ row, answer, question }) => (
+                {answers.map(({ row, answer, question }) => (
                   <CoachAnswerCard
                     key={row.id}
                     answer={answer}
                     question={question}
+                    historical={!statusFor(row.dataDigest).current}
                     createdAt={row.createdAt}
                     timezone={user.profile.timezone}
                   />
@@ -700,111 +683,14 @@ export default async function CoachPage({
               </section>
             ) : null}
 
-            {review.acceptedDecisionCount > 0 || review.outcomes.length > 0 ? (
-              <section
-                className="flex flex-col gap-3"
-                aria-labelledby="outcomes-heading"
-              >
-                <div>
-                  <h2 id="outcomes-heading" className="ui-section-title">
-                    Outcomes ready to assess
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Follow-up appears only when a later completed planned
-                    workout carries the accepted load target and records working
-                    sets performed at that load.
-                  </p>
-                </div>
-                {review.outcomes.length === 0 ? (
-                  <p className="rounded-xl border border-dashed p-4 text-sm text-muted-foreground">
-                    {review.acceptedDecisionCount === 0
-                      ? "No accepted decision has follow-up training to assess yet."
-                      : review.outcomeSupportedDecisionCount === 0
-                        ? "Accepted decisions remain in history, but current data cannot support automatic outcome assessment for those decision types."
-                        : "No outcomes are ready yet. A load change appears only after a later completed planned workout records working sets at the accepted load."}
-                  </p>
-                ) : (
-                  <ol
-                    className="grid gap-3 md:grid-cols-2"
-                    aria-label="Outcomes ready to assess"
-                  >
-                    {review.outcomes.map((outcome) => (
-                      <li
-                        key={outcome.recommendationId}
-                        className="ui-surface p-4"
-                        data-ui-surface="inset"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div>
-                            <p className="font-medium">
-                              {outcome.exerciseName}
-                            </p>
-                            <p className="text-sm text-muted-foreground">
-                              {outcome.changeSummary}
-                            </p>
-                          </div>
-                          <Badge variant="secondary">Ready to assess</Badge>
-                        </div>
-                        <dl className="mt-3 grid grid-cols-2 gap-2 text-xs">
-                          <div className="rounded-lg bg-muted/55 p-2">
-                            <dt className="text-muted-foreground">Follow-up</dt>
-                            <dd className="mt-0.5 font-medium">
-                              {outcome.followupSessions} workout
-                              {outcome.followupSessions === 1 ? "" : "s"} ·{" "}
-                              {outcome.workingSets} sets
-                            </dd>
-                          </div>
-                          <div className="rounded-lg bg-muted/55 p-2">
-                            <dt className="text-muted-foreground">
-                              Targets recorded
-                            </dt>
-                            <dd className="mt-0.5 font-medium">
-                              {outcome.measurableSets > 0
-                                ? `${outcome.targetsMet}/${outcome.measurableSets} met · ${outcome.measurableSets}/${outcome.workingSets} recorded`
-                                : "Not recorded"}
-                            </dd>
-                          </div>
-                          <div className="rounded-lg bg-muted/55 p-2">
-                            <dt className="text-muted-foreground">
-                              Effort recorded
-                            </dt>
-                            <dd className="mt-0.5 font-medium">
-                              {outcome.averageRpe == null
-                                ? "Not recorded"
-                                : `${outcome.averageRpe} avg. RPE · ${outcome.rpeCount}/${outcome.workingSets} recorded`}
-                            </dd>
-                          </div>
-                          <div className="rounded-lg bg-muted/55 p-2">
-                            <dt className="text-muted-foreground">
-                              Pain details
-                            </dt>
-                            <dd className="mt-0.5 font-medium">
-                              {outcome.positivePainReports === 0
-                                ? "No pain details recorded"
-                                : `${outcome.positivePainReports} positive report${
-                                    outcome.positivePainReports === 1 ? "" : "s"
-                                  } · max ${outcome.maxPainSeverity}/10`}
-                            </dd>
-                          </div>
-                        </dl>
-                        {outcome.evidenceLimited && (
-                          <p className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/5 p-2 text-xs text-amber-800 dark:text-amber-300">
-                            Some results or effort ratings are missing. There is not enough information to tell whether the change helped.
-                          </p>
-                        )}
-                        <Link
-                          href={`/history/${outcome.latestSessionId}`}
-                          data-ui-touch
-                          className="mt-3 inline-flex items-center text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
-                        >
-                          Open {outcome.latestSessionName} ·{" "}
-                          {formatRecordedLocalDate(outcome.latestLocalDate)}
-                        </Link>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </section>
+            {review.acceptedDecisionCount > 0 || outcomeCount > 0 ? (
+              <ReviewOutcomes
+                outcomes={review.outcomes}
+                comparisons={review.loadComparisons}
+                acceptedDecisionCount={review.acceptedDecisionCount}
+                outcomeSupportedDecisionCount={review.outcomeSupportedDecisionCount}
+                timezone={user.profile.timezone}
+              />
             ) : null}
           </div>
         </details>

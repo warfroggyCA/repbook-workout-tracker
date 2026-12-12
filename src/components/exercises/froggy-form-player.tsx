@@ -7,7 +7,7 @@ import type { FroggyDemoKey } from "@/lib/froggy-form-demo";
 import { FROGGY_FORMS, type FroggyMode } from "@/lib/froggy-form-config";
 import curlFrames from "@/lib/froggy-incline-curl-anchors.json";
 import styles from "./froggy-form-player.module.css";
-import { froggyClipCompleted } from "@/lib/froggy-playback";
+import { froggyClipCompleted, froggyPausedSeekTarget } from "@/lib/froggy-playback";
 
 import pressFrames from "@/lib/froggy-incline-press-anchors.json";
 import latFrames from "@/lib/froggy-lat-pulldown-anchors.json";
@@ -52,7 +52,7 @@ const TRACKS: Record<FroggyDemoKey, number[][][]> = {
   "bulgarian-split-squat-v109": splitFrames, "ez-bar-curl-v109": ezFrames,
 };
 type Mode = FroggyMode;
-export type FroggyPlayerSnapshot = { time: number; cue: number; userPaused: boolean; mode: Mode; speed: number };
+export type FroggyPlayerSnapshot = { time: number; seekToEnd?: boolean; cue: number; userPaused: boolean; mode: Mode; speed: number };
 
 export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot }: { demoKey: FroggyDemoKey; initialSnapshot: FroggyPlayerSnapshot | null; onSnapshot: (value: FroggyPlayerSnapshot) => void }) {
   const config = FROGGY_FORMS[demoKey];
@@ -66,7 +66,7 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
   const [cue, setCue] = useState(initial.cue);
   const [userPaused, setUserPaused] = useState(initial.userPaused);
   const pauseIntent = useRef(initial.userPaused);
-  const seekToEnd = useRef(false);
+  const seekToEnd = useRef(initial.seekToEnd ?? false);
   const syncPlayback = useRef<() => void>(() => {});
   const resetPlaybackHealth = useRef<() => void>(() => {});
   const playbackFailed = useRef(false);
@@ -124,9 +124,30 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
     if (typeof v.requestVideoFrameCallback === "function") callback = v.requestVideoFrameCallback(frameCallback);
     else raf = requestAnimationFrame(fallback);
     const seek = () => paint(v.currentTime);
+    let sampledTime = v.currentTime, progressedAt = performance.now(), recoveryAttempts = 0;
+    const showStalled = () => {
+      playbackFailed.current = true; v.pause(); setPlaying(false); setFailed(true);
+      setStatus("Video stalled. Retry playback, or read the form tips below.");
+    };
+    const restorePausedFrame = () => {
+      const target = froggyPausedSeekTarget(v, resumeTime.current);
+      // Readiness and timeupdate can arrive together. Allow each correction
+      // time to settle and never loop on a decoder that refuses the seek.
+      const now = performance.now();
+      if (target === null || (recoveryAttempts > 0 && now - progressedAt < 1000)) return;
+      if (recoveryAttempts >= 2) return showStalled();
+      recoveryAttempts++;
+      progressedAt = now;
+      v.currentTime = target;
+    };
     const sync = () => {
       if (disposed) return;
-      if (!visible || document.hidden || pauseIntent.current || playbackFailed.current) { v.pause(); return; }
+      if (!visible || document.hidden || playbackFailed.current) { v.pause(); return; }
+      if (pauseIntent.current) {
+        if (!v.paused) v.pause();
+        restorePausedFrame();
+        return;
+      }
       // WebKit can queue canplay before ended after replenishing buffered data.
       // play() at that point rewinds and clears ended before our completion
       // handler can advance the tip. Only that handler owns an ended replay.
@@ -135,7 +156,6 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
         if (disposed || !visible || document.hidden || pauseIntent.current || playbackFailed.current) v.pause();
       }).catch(() => { if (!disposed && visible && !pauseIntent.current && !playbackFailed.current) setStatus("Tap to play"); });
     };
-    let sampledTime = v.currentTime, progressedAt = performance.now(), recoveryAttempts = 0;
     const resetHealth = () => {
       sampledTime = v.currentTime; progressedAt = performance.now(); recoveryAttempts = 0;
       playbackFailed.current = false;
@@ -147,20 +167,17 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
     const healthTimer = setInterval(() => {
       const now = performance.now();
       if (disposed || playbackFailed.current) return;
-      if (!visible || document.hidden || pauseIntent.current || v.seeking) {
+      if (!visible || document.hidden || v.seeking) {
         sampledTime = v.currentTime; progressedAt = now; return;
       }
+      if (pauseIntent.current) return restorePausedFrame();
       if (v.currentTime > sampledTime + .05) {
         sampledTime = v.currentTime; progressedAt = now; recoveryAttempts = 0; return;
       }
       if (v.currentTime < sampledTime) sampledTime = v.currentTime;
       if (now - progressedAt < 4000) return;
       progressedAt = now;
-      if (recoveryAttempts >= 2) {
-        playbackFailed.current = true; v.pause(); setPlaying(false); setFailed(true);
-        setStatus("Video stalled. Retry playback, or read the form tips below.");
-        return;
-      }
+      if (recoveryAttempts >= 2) return showStalled();
       recoveryAttempts++;
       v.pause();
       if (recoveryAttempts === 2) {
@@ -189,7 +206,7 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
     v.addEventListener("ended", complete); v.addEventListener("timeupdate", complete);
     paint(v.currentTime);
     return () => {
-      onSnapshot({ ...settings.current, time: Number.isFinite(v.duration) ? v.currentTime : resumeTime.current });
+      onSnapshot({ ...settings.current, time: pauseIntent.current || !Number.isFinite(v.duration) ? resumeTime.current : v.currentTime });
       disposed = true; syncPlayback.current = () => {}; resetPlaybackHealth.current = () => {};
       clearInterval(healthTimer);
       v.pause(); observer.disconnect(); document.removeEventListener("visibilitychange", hide);
@@ -200,7 +217,7 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
   }, [onSnapshot, config, frames]);
 
   useEffect(() => {
-    settings.current = { time: position, cue, userPaused, mode, speed };
+    settings.current = { time: position, seekToEnd: seekToEnd.current, cue, userPaused, mode, speed };
     // Save before an inline/dialog remount; cleanup runs too late for the next render.
     onSnapshot(settings.current);
     // Keep both pointers aligned after a paused seek or player remount.
@@ -209,8 +226,7 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
 
   function loadMode(next: Mode) {
     const v = video.current!;
-    resumeTime.current = v.currentTime;
-    seekToEnd.current = false;
+    if (!pauseIntent.current) resumeTime.current = v.currentTime;
     resetPlaybackHealth.current();
     v.pause(); setFailed(false); setStatus("Loading video…"); setMode(next);
   }
@@ -218,7 +234,17 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
     const v = video.current!;
     // Honor the displayed action even while an automatic reload has temporarily
     // paused the media element between repetitions.
+    if (playing && Number.isFinite(v.duration)) {
+      // The chosen frame belongs to the user until the next scrub or resume.
+      resumeTime.current = v.currentTime;
+      setPosition(v.currentTime);
+    } else if (pauseIntent.current && !seekToEnd.current && !v.ended) {
+      // Resume may come before a silent reset has emitted timeupdate.
+      const target = froggyPausedSeekTarget(v, resumeTime.current);
+      if (target !== null) v.currentTime = target;
+    }
     pauseIntent.current = playing;
+    resetPlaybackHealth.current();
     if (!pauseIntent.current && (seekToEnd.current || v.ended)) {
       // Some engines report ended on the last frame even short of duration.
       // Explicit resume restarts that frame without counting the paused seek.
@@ -244,9 +270,9 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
             // A newly loaded clip already starts at zero. Seeking to zero here
             // can stall WebKit's fresh decoder while it is still buffering.
             if (resumeTime.current > 0) {
-              v.currentTime = Math.min(resumeTime.current, Math.max(0, v.duration - .01));
+              v.currentTime = Math.min(resumeTime.current, Math.max(0, v.duration - .001));
             }
-            seekToEnd.current = false; v.playbackRate = speed;
+            v.playbackRate = speed;
             setFailed(false); setStatus("Paused");
             // Metadata-only preload may stop before canplay in WebKit. Start
             // loading playback here instead of waiting for that later event.
@@ -259,8 +285,10 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
           onPlaying={() => { if (!playbackFailed.current) setStatus("Playing"); }}
           onError={() => { playbackFailed.current = true; setFailed(true); setPlaying(false); setStatus("Video unavailable. You can still read the form tips below."); }}
           onTimeUpdate={() => {
-            const v = video.current!;
-            setPosition(v.currentTime);
+            // Loading a new source can publish zero both before and after a
+            // successful metadata seek. Never save that reset over a pause.
+            if (pauseIntent.current) syncPlayback.current();
+            else setPosition(video.current!.currentTime);
           }} />
         <>
           <div key={cue} data-form-banner={cue} className={`${styles.cue} ${config.floatingCue ? styles.floatingCue : ""} ${current.kind === "AVOID" ? styles.avoid : ""}`}>
@@ -306,6 +334,7 @@ export default function FroggyFormPlayer({ demoKey, initialSnapshot, onSnapshot 
             const v = video.current!;
             if (!Number.isFinite(v.duration) || v.duration <= 0) return;
             const requested = Number(e.target.value);
+            resetPlaybackHealth.current();
             seekToEnd.current = requested >= v.duration;
             // A paused scrub to the end must retain its frame and tip. The
             // subsequent resume restarts the clip without counting that seek.

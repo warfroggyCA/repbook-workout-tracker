@@ -1,3 +1,4 @@
+import { getEditableActivity, createActivityWithAudit } from "@/services/activity-writes";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
@@ -68,6 +69,12 @@ describe("immutable record version history", () => {
         AND EXISTS (SELECT 1 FROM authorized)
         AND (SELECT count(*) FROM removed_occurrence) >= 0
     `);
+  }
+
+  async function reviewedEdit() {
+    const review = await getEditableActivity(db, userId, activityId);
+    if (!review) throw new Error("Missing activity");
+    return { expectedRevision: review.revision, clientMutationId: crypto.randomUUID() };
   }
 
   const originalActivity = () =>
@@ -220,12 +227,114 @@ describe("immutable record version history", () => {
     await client.close();
   });
 
+  it("rolls back activity creation and versioned edits when audit fails", async () => {
+    await client.exec(`
+      CREATE FUNCTION reject_activity_audit() RETURNS trigger LANGUAGE plpgsql AS
+      $body$ BEGIN RAISE EXCEPTION 'synthetic audit failure'; END $body$;
+      CREATE TRIGGER fail_activity_audit BEFORE INSERT ON audit_logs
+      FOR EACH ROW EXECUTE FUNCTION reject_activity_audit();
+    `);
+    await expect(createActivityWithAudit(db, userId, editedActivity(), crypto.randomUUID()))
+      .rejects.toMatchObject({ cause: { message: "synthetic audit failure" } });
+    await expect(updateActivityWithVersion(db, userId, activityId, editedActivity(), await reviewedEdit()))
+      .rejects.toMatchObject({ cause: { message: "synthetic audit failure" } });
+    expect(await db.query.healthActivities.findMany()).toMatchObject([{ title: "Original walk" }]);
+    expect(await db.query.recordVersions.findMany()).toHaveLength(0);
+    expect(await db.query.auditLogs.findMany()).toHaveLength(0);
+  });
+
+  it("replays only matching activity commands while their exact result is still current", async () => {
+    const key = crypto.randomUUID();
+    const created = await createActivityWithAudit(db, userId, editedActivity(), key);
+    if (!created.ok) throw new Error(created.reason);
+    expect(await createActivityWithAudit(db, userId, editedActivity(), key)).toEqual(created);
+    expect(await createActivityWithAudit(db, userId, { ...editedActivity(), notes: "Other" }, key))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("different details") });
+    const other = crypto.randomUUID();
+    expect(await getEditableActivity(db, other, created.id)).toBeNull();
+    await db.update(healthActivities).set({ archivedAt: new Date() }).where(eq(healthActivities.id, created.id));
+    expect(await createActivityWithAudit(db, userId, editedActivity(), key))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
+    expect(await createActivityWithAudit(db, userId, editedActivity(), crypto.randomUUID()))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("Archive") });
+    expect(await updateActivityWithVersion(db, userId, activityId, editedActivity(), await reviewedEdit()))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("Archive") });
+    expect(await db.query.auditLogs.findMany()).toHaveLength(1);
+    expect(await db.query.recordVersions.findMany()).toHaveLength(0);
+    expect(await db.query.healthActivities.findMany()).toHaveLength(2);
+  });
+
+  it("checks exact activity revisions, retains metadata and does not invent missing unit evidence", async () => {
+    await db.execute(sql`
+      UPDATE health_activities SET updated_at = '2026-07-02T00:00:00.123001Z',
+        started_at = started_at + interval '5 microseconds',
+        source_metadata = '{"origin":"fixture"}', original_metrics = '{"extra":"fixture"}'
+    `);
+    const stale = await reviewedEdit();
+    await db.execute(sql`SET TIME ZONE 'Asia/Tokyo'`);
+    expect((await reviewedEdit()).expectedRevision).toBe(stale.expectedRevision);
+    await db.execute(sql`UPDATE health_activities SET updated_at = '2026-07-02T00:00:00.123002Z'`);
+    const values = { ...originalActivity(), title: "Revised" };
+    expect(await updateActivityWithVersion(db, userId, activityId, values, stale))
+      .toMatchObject({ ok: false, conflict: { values: { title: "Original walk" } } });
+    const request = await reviewedEdit();
+    expect(await updateActivityWithVersion(db, crypto.randomUUID(), activityId, values, request))
+      .toEqual({ ok: false, reason: expect.stringContaining("no longer available") });
+    const saved = await updateActivityWithVersion(db, userId, activityId, values, request);
+    expect(saved).toMatchObject({ ok: true, changed: true });
+    expect(await updateActivityWithVersion(db, userId, activityId, values, request)).toEqual(saved);
+    expect(await db.query.recordVersions.findMany()).toMatchObject([{
+      changedFields: ["title"],
+      afterData: { source_metadata: { origin: "fixture" }, original_metrics: { extra: "fixture" } },
+    }]);
+    expect(await updateActivityWithVersion(db, userId, activityId, editedActivity(), await reviewedEdit()))
+      .toMatchObject({ ok: true, changed: true });
+    expect(await updateActivityWithVersion(db, userId, activityId, values, request))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
+    expect(await db.query.recordVersions.findMany()).toHaveLength(2);
+  });
+
+  it("does not reinterpret partial or contradictory activity measurements during an unrelated correction", async () => {
+    await db.execute(sql`
+      UPDATE health_activities SET distance_km = 1.609344, elevation_gain_m = 30.48,
+        average_pace_seconds_per_km = NULL, fingerprint = 'legacy-marker',
+        original_metrics = '{"distanceUnit":"mi","elevationValue":55,"elevationUnit":"ft"}'
+    `);
+    const review = await getEditableActivity(db, userId, activityId);
+    if (!review) throw new Error("Missing review");
+    expect(review).toMatchObject({ measurementWarning: true, values: {
+      distanceValue: 1.609344, distanceUnit: "km", elevationValue: 30.48, elevationUnit: "m",
+    } });
+    const edit = { expectedRevision: review.revision, clientMutationId: crypto.randomUUID() };
+    const saved = await updateActivityWithVersion(db, userId, activityId,
+      normalizeActivityInput({ ...review.values, title: "New name" }), edit);
+    expect(saved).toMatchObject({ ok: true, changed: true });
+    expect(await db.query.recordVersions.findMany()).toMatchObject([{
+      changedFields: ["title"],
+      afterData: { average_pace_seconds_per_km: null, fingerprint: "legacy-marker" },
+    }]);
+    const unchanged = await reviewedEdit();
+    const same = normalizeActivityInput({ ...review.values, title: "New name" });
+    const result = await updateActivityWithVersion(db, userId, activityId, same, unchanged);
+    expect(result).toMatchObject({ ok: true, changed: false, versionId: null });
+    expect(await updateActivityWithVersion(db, userId, activityId, same, unchanged)).toEqual(result);
+    expect(await updateActivityWithVersion(db, userId, activityId, editedActivity(), unchanged))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("different details") });
+    expect(await db.query.recordVersions.findMany()).toHaveLength(1);
+    const corrected = normalizeActivityInput({ ...review.values, title: "New name", elevationValue: 100, elevationUnit: "ft" });
+    expect(await updateActivityWithVersion(db, userId, activityId, corrected, await reviewedEdit()))
+      .toMatchObject({ ok: true, changed: true });
+    expect((await db.query.healthActivities.findFirst())?.originalMetrics)
+      .toEqual({ distanceUnit: "mi", elevationValue: 100, elevationUnit: "ft" });
+  });
+
   it("versions meaningful activity edits, ignores identical saves, and restores either state", async () => {
     const edited = await updateActivityWithVersion(
       db,
       userId,
       activityId,
-      editedActivity()
+      editedActivity(),
+      await reviewedEdit(),
     );
     expect(edited).toMatchObject({ ok: true, changed: true });
     if (!edited.ok || !edited.versionId) throw new Error("Missing activity version");
@@ -252,7 +361,8 @@ describe("immutable record version history", () => {
       db,
       userId,
       activityId,
-      editedActivity()
+      editedActivity(),
+      await reviewedEdit(),
     );
     expect(identical).toMatchObject({ ok: true, changed: false, versionId: null });
     expect(await db.query.recordVersions.findMany()).toHaveLength(1);
@@ -302,7 +412,8 @@ describe("immutable record version history", () => {
       db,
       userId,
       activityId,
-      editedActivity()
+      editedActivity(),
+      await reviewedEdit(),
     );
     if (!edited.ok || !edited.versionId) throw new Error("Missing activity version");
     await db.insert(healthActivities).values({

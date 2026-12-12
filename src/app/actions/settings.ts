@@ -13,10 +13,29 @@ import {
 import { getCurrentUser } from "@/lib/user";
 import { audit } from "@/services/audit";
 import { isValidIanaTimezone } from "@/lib/workout-calendar";
-import { signOut } from "@/lib/auth";
+import { auth, signOut } from "@/lib/auth";
 
-export async function signOutCurrentUser() {
-  await signOut({ redirectTo: "/sign-in" });
+export async function signOutCurrentUser(expectedSignedInAt: number) {
+  if (!Number.isSafeInteger(expectedSignedInAt) || expectedSignedInAt < 0) {
+    return { status: "changed" } as const;
+  }
+  const session = await auth();
+  // A response may have been lost after cookies were already cleared.
+  if (!session) return { status: "no_session" } as const;
+  const at = session.lastProviderSignInAt === null ? 0 : session.lastProviderSignInAt;
+  if (at !== expectedSignedInAt) return { status: "changed" } as const;
+  const result: unknown = await signOut({ redirect: false, redirectTo: "/sign-in" });
+  // Auth.js can return an error Response instead of throwing. Only the
+  // successful JWT sign-out result includes a session-cookie deletion.
+  if (!result || typeof result !== "object" || !("cookies" in result) ||
+      !Array.isArray(result.cookies) ||
+      !result.cookies.some((cookie) =>
+        typeof cookie?.name === "string" &&
+        /^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(cookie.name) &&
+        cookie.value === "" && cookie.options?.maxAge === 0)) {
+    return { status: "unconfirmed" } as const;
+  }
+  return { status: "signed_out" } as const;
 }
 
 export async function saveTimezonePreference(

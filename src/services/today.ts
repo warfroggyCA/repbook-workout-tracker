@@ -1,11 +1,10 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
 import {
   recommendations,
   sessionOccurrences,
   workoutSessions,
-  workoutTemplates,
 } from "@/db/schema";
 import {
   getActiveProgramVersionWithSchedule,
@@ -19,6 +18,7 @@ import {
   type ActiveSessionTiming,
 } from "@/lib/active-session-timing";
 import type { ScheduledProgramEventIntentSnapshot } from "@/lib/program-schedule";
+import { workingSetDisplayPosition } from "@/lib/session-occurrences";
 
 export type TodayData = {
   programName: string;
@@ -69,7 +69,8 @@ export type TodayData = {
     plannedExerciseId: string | null;
     currentExerciseId: string | null;
     currentExerciseName: string | null;
-    kindOrdinal: number;
+    origin: string;
+    workingSetLabel: string | null;
     plannedRepsMin: number | null;
     plannedRepsMax: number | null;
     plannedLoad: number | null;
@@ -84,7 +85,7 @@ export type TodayData = {
 
 /**
  * Rotation rule: the next workout is the day lineage after the most recently
- * completed planned day, cycling in current-version order. Template-less
+ * completed day still in the Program, cycling in current-version order. Template-less
  * sessions (quick logs) must not reset the rotation — but they do count as
  * training days for the gap calculation, which uses the newest session of
  * any kind. The values are lineage IDs even though this legacy helper keeps
@@ -94,14 +95,69 @@ export function pickNextTemplateId(
   templateIdsInOrder: string[],
   recentCompletedTemplateIds: Array<string | null>
 ): string {
-  const lastTemplated = recentCompletedTemplateIds.find((id) => id != null);
-  if (lastTemplated != null) {
-    const idx = templateIdsInOrder.indexOf(lastTemplated);
+  for (const lineage of recentCompletedTemplateIds) {
+    if (lineage == null) continue;
+    const idx = templateIdsInOrder.indexOf(lineage);
     if (idx >= 0) {
       return templateIdsInOrder[(idx + 1) % templateIdsInOrder.length];
     }
   }
   return templateIdsInOrder[0];
+}
+
+/** One snapshot for the training gap and routine history. The database returns
+ * at most one row per current day plus one marker for retired days. */
+async function getRotationHistory(
+  db: Db,
+  userId: string,
+  programId: string,
+  versionId: string,
+) {
+  const rows = await db.execute(sql`
+    WITH latest_training AS (
+      SELECT local_date
+      FROM workout_sessions
+      WHERE user_id = ${userId}::uuid AND status = 'completed' AND archived_at IS NULL
+      ORDER BY started_at DESC, id DESC
+      LIMIT 1
+    ), last_by_day AS (
+      SELECT DISTINCT ON (current_day.lineage_id)
+        current_day.lineage_id, ws.local_date, ws.started_at, ws.id
+      FROM workout_sessions ws
+      LEFT JOIN workout_templates physical ON physical.id = ws.template_id
+      LEFT JOIN program_versions source_version
+        ON source_version.id = coalesce(ws.source_program_version_id, physical.program_version_id)
+      LEFT JOIN workout_templates current_day
+        ON current_day.program_version_id = ${versionId}::uuid
+       AND current_day.lineage_id = coalesce(ws.source_day_lineage_id, physical.lineage_id)
+      WHERE ws.user_id = ${userId}::uuid AND ws.status = 'completed' AND ws.archived_at IS NULL
+        AND (
+          -- Legacy rows without a frozen lineage require a retained physical link.
+          (ws.source_program_id IS NULL AND ws.template_id IS NOT NULL
+            AND source_version.program_id = ${programId}::uuid)
+          OR
+          -- Keep durable lineage when the physical row is gone. Contradictory
+          -- retained evidence cannot move this Program's rotation.
+          (ws.source_program_id = ${programId}::uuid
+            AND (source_version.id IS NULL OR source_version.program_id = ws.source_program_id)
+            AND (physical.id IS NULL OR (
+              physical.program_version_id = ws.source_program_version_id
+              AND physical.lineage_id = ws.source_day_lineage_id
+            )))
+        )
+      ORDER BY current_day.lineage_id, ws.started_at DESC, ws.id DESC
+    )
+    SELECT to_char(latest_training.local_date, 'YYYY-MM-DD') AS last_training_date,
+           last_by_day.lineage_id,
+           to_char(last_by_day.local_date, 'YYYY-MM-DD') AS day_date
+    FROM latest_training LEFT JOIN last_by_day ON true
+    ORDER BY last_by_day.started_at DESC, last_by_day.id DESC
+  `);
+  return resultRows<{
+    last_training_date: string;
+    lineage_id: string | null;
+    day_date: string | null;
+  }>(rows);
 }
 
 /**
@@ -114,7 +170,7 @@ export async function getTodayData(
   timezone: string,
   now = new Date(),
 ): Promise<TodayData | null> {
-  const [active, inProgress, recent] = await Promise.all([
+  const [active, inProgress] = await Promise.all([
     getActiveProgramVersionWithSchedule(db, userId),
     db.query.workoutSessions.findFirst({
       where: and(
@@ -136,74 +192,31 @@ export async function getTodayData(
         },
       },
     }),
-    db.query.workoutSessions.findMany({
-      where: and(
-        eq(workoutSessions.userId, userId),
-        eq(workoutSessions.status, "completed"),
-        isNull(workoutSessions.archivedAt)
-      ),
-      orderBy: desc(workoutSessions.startedAt),
-      limit: 50,
-    }),
   ]);
   if (!active) return null;
   const currentLocalDate = workoutLocalDate(now, timezone);
 
-  const historicalTemplateIds = [
-    ...new Set(
-      recent
-        .map((session) => session.templateId)
-        .filter((id): id is string => id != null)
-    ),
-  ];
-  const [templates, historicalTemplates] = await Promise.all([
+  const [templates, history] = await Promise.all([
     getTemplatesWithSlots(db, active.version.id),
-    historicalTemplateIds.length
-      ? db.query.workoutTemplates.findMany({
-          where: inArray(workoutTemplates.id, historicalTemplateIds),
-          with: { programVersion: true },
-        })
-      : Promise.resolve([]),
+    getRotationHistory(db, userId, active.program.id, active.version.id),
   ]);
   if (!templates.length) return null;
-  const historicalLineageByTemplateId = new Map(
-    historicalTemplates
-      .filter(
-        (template) => template.programVersion.programId === active.program.id
-      )
-      .map((template) => [template.id, template.lineageId])
-  );
   const currentTemplateByLineage = new Map(
     templates.map((template) => [
       template.template.lineageId,
       template,
     ])
   );
-  const lineageForSession = (session: (typeof recent)[number]) =>
-    session.sourceProgramId === active.program.id &&
-    session.sourceDayLineageId != null
-      ? session.sourceDayLineageId
-      : session.templateId
-        ? (historicalLineageByTemplateId.get(session.templateId) ?? null)
-        : null;
-
   const lastDoneByTemplateId: Record<string, string> = {};
-  for (const s of recent) {
-    const lineageId = lineageForSession(s);
-    const currentTemplate = lineageId
-      ? currentTemplateByLineage.get(lineageId)
-      : null;
-    if (
-      currentTemplate &&
-      !lastDoneByTemplateId[currentTemplate.template.id]
-    ) {
-      lastDoneByTemplateId[currentTemplate.template.id] = s.localDate;
-    }
+  for (const day of history) {
+    if (!day.lineage_id || !day.day_date) continue;
+    const current = currentTemplateByLineage.get(day.lineage_id);
+    if (current) lastDoneByTemplateId[current.template.id] = day.day_date;
   }
 
   const nextTemplateLineageId = pickNextTemplateId(
     templates.map((t) => t.template.lineageId),
-    recent.map(lineageForSession)
+    history.map((day) => day.lineage_id)
   );
   const legacyNextTemplate =
     currentTemplateByLineage.get(nextTemplateLineageId) ?? templates[0];
@@ -218,29 +231,25 @@ export async function getTodayData(
     ? scheduledTemplate
     : legacyNextTemplate;
 
-  const lastCompletedProgramDay =
-    recent.find((session) => lineageForSession(session) != null) ?? null;
-  const previousLineageId = lastCompletedProgramDay
-    ? lineageForSession(lastCompletedProgramDay)
-    : null;
-  const previousCurrentTemplate = previousLineageId
-    ? currentTemplateByLineage.get(previousLineageId)
+  const lastCompletedProgramDay = history.find((day) => day.lineage_id != null);
+  const previousCurrentTemplate = lastCompletedProgramDay?.lineage_id
+    ? currentTemplateByLineage.get(lastCompletedProgramDay.lineage_id)
     : null;
   const nextTemplateReason: TodayData["nextTemplateReason"] =
-    previousCurrentTemplate && lastCompletedProgramDay
+    previousCurrentTemplate && lastCompletedProgramDay?.day_date
       ? {
           kind: "after_completed_program_day",
           previousTemplateName: previousCurrentTemplate.template.name,
-          previousLocalDate: lastCompletedProgramDay.localDate,
+          previousLocalDate: lastCompletedProgramDay.day_date,
         }
-      : lastCompletedProgramDay
+      : history.some((day) => day.day_date != null)
         ? { kind: "program_changed" }
         : { kind: "no_completed_program_day" };
 
   // Gap days count ANY completed session — a quick log is still training.
-  const lastCompleted = recent[0] ?? null;
-  const daysSinceLastSession = lastCompleted
-    ? localDateDifference(currentLocalDate, lastCompleted.localDate)
+  const lastTrainingDate = history[0]?.last_training_date;
+  const daysSinceLastSession = lastTrainingDate
+    ? localDateDifference(currentLocalDate, lastTrainingDate)
     : null;
 
   return {
@@ -261,7 +270,7 @@ export async function getTodayData(
       ? {
           scheduleVersionId: active.schedule.version.id,
           scheduleVersionHash: active.schedule.version.contentHash,
-          complete: active.schedule.nextEvent == null,
+          complete: active.schedule.canStartNextCycle,
           nextEvent: active.schedule.nextEvent
             ? {
                 id: active.schedule.nextEvent.id,
@@ -284,7 +293,7 @@ export async function getTodayData(
             : null,
         }
       : null,
-    inProgressOccurrences: (inProgress?.occurrences ?? []).map((occurrence) => ({
+    inProgressOccurrences: (inProgress?.occurrences ?? []).map((occurrence, _, siblings) => ({
       id: occurrence.id,
       sequenceIdx: occurrence.sequenceIdx,
       kind: occurrence.kind,
@@ -294,7 +303,10 @@ export async function getTodayData(
       plannedExerciseId: occurrence.plannedExerciseId,
       currentExerciseId: occurrence.sessionExercise?.exerciseId ?? null,
       currentExerciseName: occurrence.sessionExercise?.exercise.name ?? null,
-      kindOrdinal: occurrence.kindOrdinal,
+      origin: occurrence.origin,
+      workingSetLabel: occurrence.kind === "working_set"
+        ? workingSetDisplayPosition(occurrence, siblings).lowercaseLabel
+        : null,
       plannedRepsMin: occurrence.plannedRepsMin,
       plannedRepsMax: occurrence.plannedRepsMax,
       plannedLoad: occurrence.plannedLoad,

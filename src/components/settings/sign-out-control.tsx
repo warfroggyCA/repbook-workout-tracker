@@ -2,11 +2,12 @@
 
 import {
   useCallback,
+  useRef,
   useState,
   useSyncExternalStore,
-  useTransition,
 } from "react";
-import { signOutCurrentUser } from "@/app/actions/settings";
+import { useDeviceSignOut } from "@/components/device-session-boundary";
+import { captureDeviceSession } from "@/lib/device-session";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,9 +24,12 @@ import {
   getSignOutDeviceWorkServerSnapshot,
   getSignOutDeviceWorkSnapshot,
   subscribeToSignOutDeviceWork,
+  type SignOutDeviceWorkSnapshot,
 } from "@/lib/sign-out-device-work";
 
 export function SignOutControl({ ownerId }: { ownerId: string }) {
+  const finishSignOut = useDeviceSignOut();
+  const popup = useRef<HTMLDivElement>(null);
   const subscribe = useCallback(
     (onStoreChange: () => void) =>
       subscribeToSignOutDeviceWork(ownerId, onStoreChange),
@@ -45,19 +49,18 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
     getServerSnapshot,
   );
   const [open, setOpen] = useState(false);
+  const [reviewed, setReviewed] = useState<SignOutDeviceWorkSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isDiscarding, setIsDiscarding] = useState(false);
-  const [isPending, startTransition] = useTransition();
-  const isBusy = isPending || isDiscarding;
-
-  function finishSignOut() {
-    startTransition(() => void signOutCurrentUser());
-  }
+  const listedStores = snapshot.stores.filter(
+    (store) => store.ownerEntryCount > 0 || store.quarantinedCount > 0 || store.error != null,
+  );
 
   function beginSignOut() {
     setError(null);
     const latest = getSignOutDeviceWorkSnapshot(ownerId);
     if (latest.needsReview) {
+      setReviewed(latest);
       setOpen(true);
       return;
     }
@@ -65,18 +68,26 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
   }
 
   function keepCopiesAndSignOut() {
-    if (isBusy) return;
+    if (isDiscarding) return;
     setError(null);
-    getSignOutDeviceWorkSnapshot(ownerId);
+    const latest = getSignOutDeviceWorkSnapshot(ownerId);
+    if (latest.finishDetails !== reviewed?.finishDetails) {
+      setReviewed(latest);
+      setError("Finish details changed. Review this message before signing out.");
+      return;
+    }
     finishSignOut();
   }
 
   async function discardAndSignOut() {
-    if (isDiscarding) return;
+    if (isDiscarding || !reviewed) return;
     setError(null);
     setIsDiscarding(true);
-    const result = await discardSignOutDeviceWork(ownerId);
+    const stillCurrent = captureDeviceSession();
+    const result = await discardSignOutDeviceWork(ownerId, reviewed);
+    if (!stillCurrent()) return;
     if (!result.ok) {
+      setReviewed(getSignOutDeviceWorkSnapshot(ownerId));
       setError(result.reason);
       setIsDiscarding(false);
       return;
@@ -90,35 +101,51 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
         type="button"
         variant="outline"
         className="w-full"
-        disabled={isBusy}
+        disabled={isDiscarding}
         onClick={beginSignOut}
       >
-        {isBusy ? "Signing out…" : "Sign out"}
+        {isDiscarding ? "Signing out…" : "Sign out"}
       </Button>
 
       <Dialog
         open={open}
         onOpenChange={(nextOpen) => {
-          if (isBusy && !nextOpen) return;
+          if (isDiscarding && !nextOpen) return;
           setOpen(nextOpen);
         }}
       >
-        <DialogContent>
+        <DialogContent
+          ref={popup}
+          tabIndex={-1}
+          initialFocus={popup}
+          showCloseButton={false}
+          className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto [overflow-wrap:anywhere]"
+        >
           <DialogHeader>
-            <DialogTitle>Unsaved work is on this device</DialogTitle>
+            <DialogTitle className="leading-tight">Before you sign out</DialogTitle>
             <DialogDescription>
-              Review all saved device work before choosing whether to keep or
-              discard this account&apos;s readable copies.
+              {snapshot.finishDetails === "retained"
+                ? "Finish details stay on this device. Resume the workout from Today or check the saved workout in History."
+                : snapshot.finishDetails === "unknown"
+                  ? "We couldn’t check for Finish details. Signing out keeps any copies on this device."
+                  : "Review the copies saved on this device for your account."}
             </DialogDescription>
           </DialogHeader>
-          <ul
-            aria-label="Saved device work"
-            className="space-y-1 text-sm text-muted-foreground"
-          >
-            {snapshot.stores.map((store) => (
-              <li key={store.kind}>{describeSignOutDeviceStore(store)}</li>
-            ))}
-          </ul>
+          {listedStores.length > 0 && (
+            <div className="space-y-2">
+              {snapshot.canDiscardOwnerCopies && (
+                <p className="font-medium">Only the listed copies can be discarded.</p>
+              )}
+              <ul
+                aria-label="Saved device work"
+                className="space-y-1 text-sm text-muted-foreground"
+              >
+                {listedStores.map((store) => (
+                  <li key={store.kind}>{describeSignOutDeviceStore(store)}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {(snapshot.quarantinedCount > 0 || snapshot.errorCount > 0) && (
             <p className="text-sm text-muted-foreground">
               Unreadable or unattributable copies cannot be safely discarded in
@@ -130,13 +157,14 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
               {error}
             </p>
           )}
-          <DialogFooter className="sm:flex-wrap">
+          <DialogFooter className="flex-col sm:flex-col">
             <DialogClose
               render={
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={isBusy}
+                  size="touch"
+                  disabled={isDiscarding}
                 />
               }
             >
@@ -144,8 +172,8 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
             </DialogClose>
             <Button
               type="button"
-              variant="outline"
-              disabled={isBusy}
+              size="touch"
+              disabled={isDiscarding}
               onClick={keepCopiesAndSignOut}
             >
               Sign out and keep copies
@@ -154,12 +182,13 @@ export function SignOutControl({ ownerId }: { ownerId: string }) {
               <Button
                 type="button"
                 variant="destructive"
-                disabled={isBusy}
+                size="touch"
+                disabled={isDiscarding}
                 onClick={discardAndSignOut}
               >
                 {isDiscarding
                   ? "Discarding copies…"
-                  : "Discard this account\u2019s copies and sign out"}
+                  : "Discard listed copies and sign out"}
               </Button>
             )}
           </DialogFooter>

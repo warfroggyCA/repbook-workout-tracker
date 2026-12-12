@@ -1,11 +1,10 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { and, eq, isNull } from "drizzle-orm";
+import { z } from "zod";
 import { ArrowLeft } from "lucide-react";
 import { getDb } from "@/db";
-import { healthActivities } from "@/db/schema";
+import { getEditableActivity } from "@/services/activity-writes";
 import { getCurrentUser } from "@/lib/user";
-import type { ActivityIntensity, ActivityType } from "@/lib/activities";
 import {
   buildActivityHistoryHref,
   firstSearchParam,
@@ -42,18 +41,11 @@ export default async function EditActivityPage(props: EditActivityPageProps) {
     calendarDate: parseHistoryCalendarDate(query.calendarDate),
   };
   const user = await getCurrentUser();
-  const db = await getDb();
-  const activity = await db.query.healthActivities.findFirst({
-    where: and(
-      eq(healthActivities.id, id),
-      eq(healthActivities.userId, user.id),
-      isNull(healthActivities.archivedAt)
-    ),
-  });
-  if (!activity || activity.source !== "manual") notFound();
+  if (!z.string().uuid().safeParse(id).success) notFound();
+  const review = await getEditableActivity(await getDb(), user.id, id);
+  if (!review) notFound();
 
-  const detailHref = buildActivityHistoryHref(activity.id, context);
-  const original = activity.originalMetrics;
+  const detailHref = buildActivityHistoryHref(id, context);
 
   return (
     <main className="mx-auto flex max-w-3xl flex-col gap-5 p-4 sm:p-6 lg:p-8">
@@ -77,26 +69,11 @@ export default async function EditActivityPage(props: EditActivityPageProps) {
       <Card>
         <CardContent>
           <ActivityForm
-            activityId={activity.id}
+            key={id}
+            activityId={id}
+            review={review}
             successHref={detailHref}
             cancelHref={detailHref}
-            initialValues={{
-              activityType: activity.activityType as ActivityType,
-              title: activity.title,
-              startedAtISO: activity.startedAt.toISOString(),
-              timezone: activity.timezone,
-              durationSeconds: activity.durationSeconds,
-              distanceValue:
-                original.distanceValue ?? activity.distanceKm ?? null,
-              distanceUnit: original.distanceUnit ?? "km",
-              intensity: activity.intensity as ActivityIntensity | null,
-              elevationValue:
-                original.elevationValue ?? activity.elevationGainM ?? null,
-              elevationUnit: original.elevationUnit ?? "m",
-              averageHeartRateBpm: activity.averageHeartRateBpm,
-              energyKcal: activity.energyKcal,
-              notes: activity.notes,
-            }}
           />
         </CardContent>
       </Card>

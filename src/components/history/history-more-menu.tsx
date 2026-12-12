@@ -7,7 +7,6 @@ import {
   Archive,
   ChevronDown,
   Download,
-  Ellipsis,
   FilePenLine,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -40,24 +39,22 @@ export function HistoryMoreMenu({
       <Popover.Trigger
         render={<Button variant="outline" aria-label="More History actions" />}
       >
-        <Ellipsis className="size-4" aria-hidden="true" />
         More
-        <ChevronDown className="size-3.5" aria-hidden="true" />
+        <ChevronDown className="hidden size-3.5 @min-[12rem]:block" aria-hidden="true" />
       </Popover.Trigger>
       <Popover.Portal keepMounted>
         <Popover.Positioner sideOffset={8} align="end" className="z-50">
-          <Popover.Popup className="w-[min(20rem,calc(100vw-2rem))] rounded-2xl border bg-popover p-3 text-popover-foreground shadow-lg outline-none transition data-ending-style:scale-95 data-ending-style:opacity-0 data-starting-style:scale-95 data-starting-style:opacity-0">
+          <Popover.Popup className="max-h-[var(--available-height)] w-[min(20rem,calc(100vw-2rem))] max-w-[var(--available-width)] overflow-y-auto overscroll-contain rounded-2xl border bg-popover p-3 text-popover-foreground shadow-lg outline-none transition data-ending-style:scale-95 data-ending-style:opacity-0 data-starting-style:scale-95 data-starting-style:opacity-0">
             <Popover.Title className="px-1 text-sm font-semibold">
               History actions
             </Popover.Title>
             <Popover.Description className="mt-0.5 px-1 text-xs text-muted-foreground">
               Add context, prepare a useful download, or manage recoverable History records.
             </Popover.Description>
-            <div className="mt-3 grid gap-2">
+            <div className="mt-3 grid grid-cols-1 gap-2 [&_:is(a,button)]:h-auto [&_:is(a,button)]:min-h-11 [&_:is(a,button)]:w-full [&_:is(a,button)]:justify-start [&_:is(a,button)]:py-2 [&_:is(a,button)]:text-left [&_:is(a,button)]:whitespace-normal">
               <Button
                 type="button"
                 variant="outline"
-                className="justify-start"
                 data-testid="contextual-note-trigger"
                 onClick={() => {
                   setOpen(false);
@@ -70,7 +67,6 @@ export function HistoryMoreMenu({
                 href={`/export?briefRange=${briefRange}#training-brief`}
                 className={buttonVariants({
                   variant: "outline",
-                  className: "justify-start",
                 })}
               >
                 <Download className="size-4" aria-hidden="true" />
@@ -80,7 +76,6 @@ export function HistoryMoreMenu({
                 href="/export"
                 className={buttonVariants({
                   variant: "outline",
-                  className: "justify-start",
                 })}
               >
                 <Download className="size-4" aria-hidden="true" />
@@ -88,7 +83,7 @@ export function HistoryMoreMenu({
               </Link>
               <HistoryRefreshButton />
               <div
-                className="[&_[data-slot=button]]:w-full [&_[data-slot=button]]:justify-start [&_[data-slot=button]]:border [&_[data-slot=button]]:bg-background"
+                className="[&_[data-slot=button]]:border [&_[data-slot=button]]:bg-background"
                 onClick={() => setOpen(false)}
               >
                 <ContextualNoteManager />
@@ -97,7 +92,6 @@ export function HistoryMoreMenu({
                 href="/archive"
                 className={buttonVariants({
                   variant: "outline",
-                  className: "justify-start",
                 })}
               >
                 <Archive className="size-4" aria-hidden="true" />

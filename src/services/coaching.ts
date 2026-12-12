@@ -19,12 +19,10 @@ import {
   type CoachingAnswer,
 } from "@/ai/tasks/coaching-qa/schema";
 import { coachingQaSystemPrompt } from "@/ai/tasks/coaching-qa/prompt";
-import { buildTrainingDigest, renderCoachingBrief } from "@/services/digest";
-import { TEST_DATA_PREFIX } from "@/services/workout-test-data";
+import { buildTrainingDigest, renderCoachingBrief, sampleStatusForWorkout, sampleWorkoutColumns } from "@/services/digest";
 import { TRAINING_CADENCE_ALGORITHM_VERSION } from "@/lib/training-cadence";
 import { PRESCRIPTION_OUTCOME_ALGORITHM_VERSION } from "@/lib/set-metric-semantics";
-
-const COACHING_WINDOW_DAYS = 84;
+import { COACHING_WINDOW_DAYS, coachingWindowStart } from "@/lib/coach-review-status";
 
 export type CoachingContext = Awaited<ReturnType<typeof buildCoachingContext>>;
 
@@ -34,14 +32,13 @@ export async function buildCoachingContext(
   coachingPreferences: CoachingPrefs,
   now = new Date(),
 ) {
-  const since = new Date(
-    now.getTime() - COACHING_WINDOW_DAYS * 24 * 60 * 60 * 1000,
-  );
+  const since = coachingWindowStart(now);
   const [trainingDigest, visibleContextualNotes] = await Promise.all([
     buildTrainingDigest(db, userId, since, now),
     db
       .select({
         id: contextualNotes.id,
+        linkedWorkout: sampleWorkoutColumns,
         body: contextualNotes.body,
         attachmentKind: contextualNotes.attachmentKind,
         sessionId: contextualNotes.sessionId,
@@ -67,7 +64,7 @@ export async function buildCoachingContext(
           isNull(contextualNotes.archivedAt),
           or(
             isNull(contextualNotes.sessionId),
-            isNull(workoutSessions.archivedAt),
+            and(eq(workoutSessions.userId, userId), isNull(workoutSessions.archivedAt)),
           ),
           gte(contextualNotes.recordedAt, since),
           lte(contextualNotes.recordedAt, now),
@@ -76,23 +73,29 @@ export async function buildCoachingContext(
       .orderBy(desc(contextualNotes.recordedAt), desc(contextualNotes.id))
       .limit(40),
   ]);
-  const sampleSessions = trainingDigest.sessions.filter((session) =>
-    session.template?.startsWith(TEST_DATA_PREFIX),
-  );
+  const sampleSessions = trainingDigest.sessions.filter(s => s.sampleStatus === "verified");
+  const unverified = trainingDigest.sessions.filter(s => s.sampleStatus === "uncertain");
+  const linkedExamples =
+    trainingDigest.pain.some(row => row.sampleStatus) ||
+    trainingDigest.fatigue.some(row => row.sampleStatus) ||
+    trainingDigest.liveCoachContext.messages.some(row => row.sampleStatus) ||
+    visibleContextualNotes.some(row => sampleStatusForWorkout(row.linkedWorkout));
 
   return {
     generatedAt: now.toISOString(),
     windowDays: COACHING_WINDOW_DAYS,
     coachingPreferences,
     sampleData: {
-      included: sampleSessions.length > 0,
+      included: sampleSessions.length > 0 || unverified.length > 0 || linkedExamples,
       sessionCount: sampleSessions.length,
-      realSessionCount: trainingDigest.sessions.length - sampleSessions.length,
-      rule: "Sample sessions are a labelled demonstration only. Never treat them as the user's real performance or use them to change the real program.",
+      realSessionCount: trainingDigest.sessions.length - sampleSessions.length - unverified.length,
+      unverifiedSessionCount: unverified.length,
+      rule: "Verified samples are examples. Records marked uncertain may be older examples. Exclude both, and totals containing either, from personal conclusions and Program decisions. A title alone cannot identify a sample.",
     },
     trainingDigest,
-    contextualNotes: visibleContextualNotes.map((note) => ({
+    contextualNotes: visibleContextualNotes.map(({ linkedWorkout, ...note }) => ({
       ...note,
+      sampleStatus: sampleStatusForWorkout(linkedWorkout),
       body: note.body.slice(0, 1_000),
       semantics: "User observation; not an objective diagnosis.",
     })),
@@ -120,6 +123,22 @@ export function coachingModelContext(context: CoachingContext) {
   };
 }
 
+// The provider receives context transiently. Keep only the facts needed to
+// date a saved review or answer and check the inputs behind its calculations.
+function savedCoachDigest(context: CoachingContext) {
+  return {
+    schemaVersion: "2",
+    modelContextRetained: false,
+    generatedAt: context.generatedAt,
+    windowDays: context.windowDays,
+    sourceEvidenceRevision: context.trainingDigest.reporting.evidenceRevision,
+    sinceLocalDate: context.trainingDigest.range.sinceLocalDate,
+    untilLocalDate: context.trainingDigest.range.untilLocalDate,
+    cadenceAlgorithmVersion: TRAINING_CADENCE_ALGORITHM_VERSION,
+    prescriptionOutcomeAlgorithmVersion: PRESCRIPTION_OUTCOME_ALGORITHM_VERSION,
+  };
+}
+
 export async function createTrainingReview(
   db: Db,
   userId: string,
@@ -138,19 +157,7 @@ export async function createTrainingReview(
       userId,
       kind: "manual_review",
       contentMd: JSON.stringify(result.value),
-      dataDigest: {
-        generatedAt: context.generatedAt,
-        windowDays: context.windowDays,
-        sampleData: context.sampleData,
-        completedSessions: context.trainingDigest.sessions.length,
-        sourceEvidenceRevision:
-          context.trainingDigest.reporting.evidenceRevision,
-        sinceLocalDate: context.trainingDigest.range.sinceLocalDate,
-        untilLocalDate: context.trainingDigest.range.untilLocalDate,
-        cadenceAlgorithmVersion: TRAINING_CADENCE_ALGORITHM_VERSION,
-        prescriptionOutcomeAlgorithmVersion:
-          PRESCRIPTION_OUTCOME_ALGORITHM_VERSION,
-      },
+      dataDigest: savedCoachDigest(context),
       model: result.model,
     })
     .returning();
@@ -183,18 +190,7 @@ export async function createCoachingAnswer(
       userId,
       kind: "qa",
       contentMd: JSON.stringify(result.value),
-      dataDigest: {
-        question,
-        generatedAt: context.generatedAt,
-        windowDays: context.windowDays,
-        sourceEvidenceRevision:
-          context.trainingDigest.reporting.evidenceRevision,
-        sinceLocalDate: context.trainingDigest.range.sinceLocalDate,
-        untilLocalDate: context.trainingDigest.range.untilLocalDate,
-        cadenceAlgorithmVersion: TRAINING_CADENCE_ALGORITHM_VERSION,
-        prescriptionOutcomeAlgorithmVersion:
-          PRESCRIPTION_OUTCOME_ALGORITHM_VERSION,
-      },
+      dataDigest: { ...savedCoachDigest(context), question },
       model: result.model,
     })
     .returning();
@@ -229,9 +225,29 @@ export function questionFromInsightDigest(digest: unknown): string | null {
     typeof digest !== "object" ||
     digest === null ||
     !("question" in digest) ||
-    typeof digest.question !== "string"
+    typeof digest.question !== "string" ||
+    !digest.question.trim() ||
+    digest.question.length > 600
   ) {
     return null;
   }
   return digest.question;
+}
+
+export async function getSavedCoachingAnswers(db: Db, userId: string) {
+  const rows = await db.query.coachingInsights.findMany({
+    where: and(
+      eq(coachingInsights.userId, userId),
+      eq(coachingInsights.kind, "qa"),
+      isNull(coachingInsights.archivedAt),
+    ),
+    columns: { id: true, createdAt: true, contentMd: true, dataDigest: true },
+    orderBy: [desc(coachingInsights.createdAt), desc(coachingInsights.id)],
+    limit: 12,
+  });
+  return rows.flatMap((row) => {
+    const answer = parseStoredCoachingAnswer(row.contentMd);
+    if (!answer) return [];
+    return [{ row, answer, question: questionFromInsightDigest(row.dataDigest) }];
+  }).slice(0, 5);
 }

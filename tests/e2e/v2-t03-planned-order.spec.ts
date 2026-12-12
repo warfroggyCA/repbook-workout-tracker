@@ -6,6 +6,7 @@ import {
   waitForHydratedReactHandler,
   waitForHydratedServerAction,
 } from "../helpers/react-readiness";
+import { discardWorkout } from "../helpers/discard-workout";
 import { observeGauntletPageErrors } from "../helpers/v2-gauntlet-a-errors";
 
 async function signInAndStartDayA(page: Page) {
@@ -136,7 +137,16 @@ test("keeps planned work authoritative around extra-before-plan and grouped work
   const finish = page.getByRole("dialog", { name: "Finish workout" });
   await expect(finish).toContainText("0 of 13 planned sets done");
   await expect(finish).toContainText("1 extra set performed");
-  await finish.getByText("Optional note and fatigue", { exact: true }).click();
+  // The drawer exposes its text before its opening transition has settled.
+  await expect.poll(() => finish.evaluate((drawer) =>
+    !drawer.hasAttribute("data-starting-style") &&
+    !drawer.getAnimations().some((animation) =>
+      animation.pending || animation.playState === "running",
+    ),
+  )).toBe(true);
+  await openNativeDetails(finish.locator("details", {
+    hasText: "Optional note and fatigue",
+  }));
   const fatigue = finish.getByRole("group", { name: "Overall fatigue" });
   const fatigueThree = fatigue.getByRole("button", {
     name: "3",
@@ -161,5 +171,64 @@ test("keeps planned work authoritative around extra-before-plan and grouped work
     .first();
   await expect(extraLedgerItem).toContainText("added during workout");
   await expect(extraLedgerItem.getByText("completed", { exact: true })).toBeVisible();
+  await pageErrors.expectNoUnexpected();
+});
+
+test("keeps an unfinished observation with its own set when skipping ahead", async ({
+  page, browserName,
+}) => {
+  const pageErrors = observeGauntletPageErrors(page, browserName);
+  await signInAndStartDayA(page);
+  const card = page.getByRole("region", { name: "Barbell Back Squat", exact: true });
+  const entry = card.getByTestId("current-set-entry");
+  const details = card.getByTestId("active-exercise-details");
+  const note = details.getByLabel("Set note (optional)");
+  const reps = entry.getByLabel("Reps", { exact: true });
+  const hard = entry.getByRole("radio", { name: /^Hard — RPE 8/ });
+  await expect(entry).toContainText("Set 1");
+  await reps.fill("17");
+  await hard.check();
+  await openNativeDetails(details);
+  await details.getByRole("button", { name: "Bracing", exact: true }).click();
+  await details.getByRole("button", { name: "Record pain", exact: true }).click();
+  await details.getByRole("button", { name: "back", exact: true }).click();
+  await details.getByRole("button", { name: "Pain severity 4" }).click();
+  await details.getByLabel("Pain note (optional)").fill("Only during the first attempt");
+  await note.fill("First attempt only");
+  await expect(note).toHaveValue("First attempt only");
+  await expect(reps).toHaveValue("17");
+  await expect(hard).toBeChecked();
+
+  await skipCurrentSet(page);
+  await expect(entry).toContainText("Set 2");
+  await openNativeDetails(details);
+  await expect(note).toHaveValue("");
+  await expect(hard).not.toBeChecked();
+  await expect(reps).not.toHaveValue("17");
+  await expect(details.getByRole("button", { name: "Record pain", exact: true })).toBeVisible();
+  await expect(details.getByRole("button", { name: "Bracing", exact: true })).toHaveAttribute("aria-pressed", "false");
+  await note.fill("Second set only");
+  await openNativeDetails(card.getByTestId("focused-set-history"));
+  await card.getByRole("button", { name: /Undo skip · Set 1/i }).click();
+  await expect(entry).toContainText("Set 1");
+  await openNativeDetails(details);
+  await expect(note).toHaveValue("First attempt only");
+  await expect(reps).toHaveValue("17");
+  await expect(hard).toBeChecked();
+  await expect(details.getByLabel("Pain note (optional)")).toHaveValue("Only during the first attempt");
+  await skipCurrentSet(page);
+  await expect(entry).toContainText("Set 2");
+  await openNativeDetails(details);
+  await expect(note).toHaveValue("Second set only");
+  await page.getByTestId("active-log-set").click();
+  await expect(card.getByTestId("completed-sets")).toContainText("Saved");
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(card.getByTestId("completed-sets")).toContainText("1 completed");
+  await expect(card.getByTestId("completed-sets")).toContainText("Second set only");
+  await expect(card.getByTestId("completed-sets")).not.toContainText(
+    /First attempt only|Only during the first attempt|Pain: back|Technique: Bracing|RPE 8|Hard/,
+  );
+  // The next scenario shares this synthetic owner and needs a fresh start.
+  await discardWorkout(page);
   await pageErrors.expectNoUnexpected();
 });

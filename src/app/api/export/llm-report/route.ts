@@ -1,6 +1,7 @@
 import { renderAiTrainingBrief } from "@/lib/ai-training-brief";
 import { getActiveProgramPresentation } from "@/services/program-presentation";
 import { getDb } from "@/db";
+import { withConsistentRead } from "@/db/transaction";
 import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { sensitiveResponse } from "@/lib/http-security";
@@ -22,38 +23,37 @@ export async function GET(request: Request) {
 
   try {
     const db = await getDb();
+    const now = new Date();
     const controlled = await runExpensiveOperation(
       db,
       user.id,
       "export",
       async () => {
-        const now = new Date();
         let report: string | null = null;
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const digest = await buildTrainingDigest(db, user.id, null, now);
-          if (brief) {
-            const program = await getActiveProgramPresentation(db, user.id);
-            const finalOwner = await db.query.users.findFirst({
-              where: eq(users.id, user.id),
-              columns: { analysisEvidenceRevision: true },
-            });
-            if (!finalOwner || String(finalOwner.analysisEvidenceRevision) !== digest.reporting.evidenceRevision) {
-              continue;
+          // Keep supplemental notes, messages and Program details in the same
+          // snapshot as the digest, even when they have no analytical revision.
+          const evidence = await withConsistentRead(db, async (tx) => {
+            const digest = await buildTrainingDigest(tx, user.id, null, now);
+            if (brief) {
+              const program = await getActiveProgramPresentation(tx, user.id);
+              const finalOwner = await tx.query.users.findFirst({
+                where: eq(users.id, user.id),
+                columns: { analysisEvidenceRevision: true },
+              });
+              if (!finalOwner || String(finalOwner.analysisEvidenceRevision) !== digest.reporting.evidenceRevision) {
+                return null;
+              }
+              return { kind: "brief" as const, digest, program };
             }
-            report = renderAiTrainingBrief(digest, program);
-            break;
-          }
-          const retainedSource = await buildLlmTrainingSource(db, user.id, now);
-          if (
-            digest.reporting.evidenceRevision !==
-            retainedSource.evidenceRevision
-          ) {
-            continue;
-          }
-          report = buildLlmReadyTrainingReport(
-            renderCoachingBrief(digest),
-            retainedSource,
-          );
+            const source = await buildLlmTrainingSource(tx, user.id, now);
+            if (digest.reporting.evidenceRevision !== source.evidenceRevision) return null;
+            return { kind: "complete" as const, digest, source };
+          });
+          if (!evidence) continue;
+          report = evidence.kind === "brief"
+            ? renderAiTrainingBrief(evidence.digest, evidence.program)
+            : buildLlmReadyTrainingReport(renderCoachingBrief(evidence.digest), evidence.source);
           break;
         }
         if (report == null) {
@@ -81,7 +81,7 @@ export async function GET(request: Request) {
         "Content-Type": download ? "application/octet-stream" : "text/markdown; charset=utf-8",
         "Content-Length": String(Buffer.byteLength(controlled.value, "utf8")),
         ...(download ? {
-          "Content-Disposition": `attachment; filename="repbook-${brief ? "ai-brief" : "complete-report"}-${new Date().toISOString().slice(0, 10)}.md"`,
+          "Content-Disposition": `attachment; filename="repbook-${brief ? "ai-brief" : "complete-report"}-${now.toISOString().slice(0, 10)}.md"`,
         } : {}),
       },
     });

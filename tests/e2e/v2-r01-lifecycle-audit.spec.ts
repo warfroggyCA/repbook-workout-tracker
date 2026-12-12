@@ -324,3 +324,117 @@ test("times out a stalled report and permits retry without a duplicate request",
   await prepare.click();
   await expect(page.getByRole("button", { name: "Copy AI brief", exact: true })).toBeEnabled();
 });
+
+test("warns before downloading a verified snapshot and sends nothing on cancel", async ({ page }) => {
+  await signIn(page);
+  await page.goto("/recovery");
+  const title = "Recovery download check";
+  const create = page.getByRole("button", { name: "Create snapshot now", exact: true });
+  await waitForReactHandler(create);
+  await page.getByLabel("Snapshot name", { exact: true }).fill(title);
+  await create.click();
+  const card = page.locator('[data-slot="card"]').filter({ has: page.getByText(title, { exact: true }) });
+  await expect(card.getByText("Verified", { exact: true })).toBeVisible();
+  const restore = await card.locator('a[href$="/restore"]').getAttribute("href");
+  const id = restore?.match(/^\/recovery\/([a-f0-9-]+)\/restore$/)?.[1];
+  if (!id) throw new Error("The verified snapshot has no restore link");
+  const path = `/api/snapshots/${id}/download`;
+  const requests: string[] = [];
+  let downloads = 0;
+  page.on("request", request => {
+    if (/^\/api\/snapshots\/[^/]+\/download$/.test(new URL(request.url()).pathname)) {
+      requests.push(request.method());
+    }
+  });
+  page.on("download", () => { downloads++; });
+
+  const trigger = card.getByRole("button", { name: "Download", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Download this backup?", exact: true });
+  await trigger.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect.poll(() => dialog.evaluate(el => el.scrollTop)).toBe(0);
+  await expect(dialog).toHaveAccessibleDescription(/Recovery download check/);
+  await expect(dialog).toHaveAccessibleDescription(/unencrypted/i);
+  await expect(dialog).toHaveAccessibleDescription(/Anyone with the file/i);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).press("Enter");
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(requests).toEqual([]);
+  expect(downloads).toBe(0);
+
+  await page.keyboard.press("Enter");
+  const confirm = dialog.getByRole("button", { name: "Download unencrypted JSON", exact: true });
+  await expect(confirm).toBeVisible();
+  expect(requests).toEqual([]);
+  const [response, file] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === path),
+    page.waitForEvent("download"),
+    confirm.press("Enter"),
+  ]);
+  expect(response.status()).toBe(200);
+  expect(response.headers()["cache-control"]).toBe("private, no-store");
+  expect(response.headers()["content-type"]).toMatch(/^application\/json\b/);
+  expect(response.headers()["content-disposition"]).toMatch(/^attachment;/);
+  expect(file.suggestedFilename()).toBe(`workout-tracker-snapshot-${id}.json`);
+  expect(await file.failure()).toBeNull();
+  // Never include the backup body or a JSON parser excerpt in a failure.
+  const { readFile } = await import("node:fs/promises");
+  const schemaVersion = await readFile((await file.path())!, "utf8")
+    .then(text => JSON.parse(text).schemaVersion)
+    .catch(() => null);
+  expect(typeof schemaVersion === "string" && /^\d+$/.test(schemaVersion)).toBe(true);
+  expect(requests).toEqual(["GET"]);
+  expect(downloads).toBe(1);
+  await expect(dialog).toBeHidden();
+
+  // A busy server or a successful-looking error page must never produce
+  // another file. Keep the same choice available for an explicit retry.
+  await trigger.click();
+  await page.route("**" + path, route => route.fulfill({ status: 429, body: "private error" }), { times: 1 });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("Wait a moment");
+  await expect(dialog).not.toContainText("private error");
+  await page.route("**" + path, route => route.fulfill({
+    status: 200, contentType: "text/html", body: "<p>Unexpected response</p>",
+  }), { times: 1 });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("couldn’t verify");
+  expect(downloads).toBe(1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  const edit = card.getByRole("button", { name: "Edit details", exact: true });
+  await edit.click();
+  const name = card.getByRole("textbox", { name: "Snapshot name", exact: true });
+  await name.fill("Keep this unsaved name");
+  await page.route("**/recovery", route =>
+    route.request().method() === "POST" ? route.abort("failed") : route.continue(),
+  );
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(card.getByRole("alert")).toContainText("Check the snapshot details");
+  await expect(name).toHaveValue("Keep this unsaved name");
+  await card.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(edit).toBeVisible();
+  await edit.click();
+  await expect(name).toHaveValue(title);
+});
+
+test("offers the same safe way back to Archive for malformed and missing deletion previews", async ({ page }) => {
+  await signIn(page);
+  for (const operationId of ["invalid-operation", "6cbcac4d-7f85-4c2a-bae2-064e2d4e066d"]) {
+    await page.goto(`/archive/${operationId}/delete?reauth=failed`);
+    const preview = page.getByRole("main", { name: "Deletion preview unavailable" });
+    await expect(preview.getByRole("heading", { level: 1 })).toBeVisible();
+    await expect(preview).toContainText("Check which records are still in Archive before trying again.");
+    await expect(preview).not.toContainText(operationId);
+    await expect(preview).not.toContainText(/\d|was deleted|were deleted|deletion failed/i);
+    await expect(preview.getByRole("button")).toHaveCount(0);
+    await expect(preview.locator("input, form")).toHaveCount(0);
+    const back = preview.getByRole("link");
+    await expect(back).toHaveAccessibleName("Back to Archive");
+    await expect(back).toHaveAttribute("href", "/archive");
+    await back.press("Enter");
+    await expect(page).toHaveURL(/\/archive$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Archive", exact: true })).toBeVisible();
+  }
+});

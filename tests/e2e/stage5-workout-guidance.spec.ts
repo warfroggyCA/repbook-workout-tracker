@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { observeEquipmentReads } from "../helpers/equipment-read-cancellations";
 import {
   installNextDevelopmentRefreshControl,
   openNativeDetails,
@@ -218,6 +219,7 @@ test("keeps Stage 5 guidance truthful, persistent, and usable on narrow mobile s
   });
   const browserErrors: string[] = [];
   const requestFailures: string[] = [];
+  const equipmentReads = observeEquipmentReads(page);
   const httpErrors: string[] = [];
   page.on("pageerror", (error) => browserErrors.push(error.message));
   page.on("console", (message) => {
@@ -229,6 +231,7 @@ test("keeps Stage 5 guidance truthful, persistent, and usable on narrow mobile s
     }
   });
   page.on("requestfailed", (request) => {
+    if (equipmentReads.deferEarlyAbort(request)) return;
     requestFailures.push(
       `${request.method()} ${request.url()} — ${request.failure()?.errorText ?? "failed"}`,
     );
@@ -263,6 +266,7 @@ test("keeps Stage 5 guidance truthful, persistent, and usable on narrow mobile s
   await page.setViewportSize({ width: 440, height: 956 });
   await page.goto("/today");
   await startProgramDay(page, "Day B — Hinge");
+  await equipmentReads.confirmSettledStart();
 
   const dock = page.getByTestId("current-exercise-card");
   const statusBar = page.getByRole("complementary", { name: "Workout status" });
@@ -686,6 +690,7 @@ test("keeps Stage 5 guidance truthful, persistent, and usable on narrow mobile s
   expect(
     browserErrors.filter((message) => message !== "NEXT_REDIRECT"),
   ).toEqual([]);
+  expect(await equipmentReads.unreplacedAborts()).toBe(0);
   expect(
     requestFailures.filter(
       (failure) => !isExpectedOptimizedRequestCancellation(failure),

@@ -30,11 +30,12 @@ export default async function PermanentDeleteReauthPage({
   const result = await authenticatePermanentDeleteGrant(
     db,
     user.id,
+    operationId,
     token,
     "github",
     authenticatedAt
   );
-  if (!result.ok || result.operationId !== operationId) {
+  if (!result.ok || result.operationId !== operationId.toLowerCase()) {
     redirect(`/archive/${operationId}/delete?reauth=failed`);
   }
   redirect(`/archive/${operationId}/delete?reauth=verified`);

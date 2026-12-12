@@ -1,55 +1,18 @@
 import { randomUUID } from "node:crypto";
 import Link from "next/link";
 import { ArrowLeft, CalendarDays } from "lucide-react";
-import { ProgramScheduleEditor, type SimpleScheduleDraft } from "@/components/program/program-schedule-editor";
-import { Button } from "@/components/ui/button";
+import {
+  ProgramScheduleEditor,
+  ScheduleSummary,
+} from "@/components/program/program-schedule-editor";
+import { defaultCardio, simpleDraft } from "@/components/program/program-schedule-draft";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { getDb } from "@/db";
-import type { ProgramScheduleDocument } from "@/lib/program-schedule";
+import { programScheduleDocumentSchema } from "@/lib/program-schedule";
 import { getCurrentUser } from "@/lib/user";
 import { workoutLocalDate } from "@/lib/workout-calendar";
 import { getActiveProgramPresentation } from "@/services/program-presentation";
 import { getProgramScheduleEditorState } from "@/services/program-schedules";
-
-function simpleDraft(document: ProgramScheduleDocument): SimpleScheduleDraft | null {
-  if (document.phases.length !== 1) return null;
-  const phase = document.phases[0];
-  if (
-    phase.boundary.kind !== "program_week_range" ||
-    phase.boundary.startWeek !== 1 ||
-    (phase.schedule.kind === "rolling" && phase.schedule.lengthDays > 14)
-  ) {
-    return null;
-  }
-  const cardioEvents = phase.schedule.days
-    .map((day) => day.event)
-    .filter((event) => event.kind === "cardio");
-  const firstCardio = cardioEvents[0] ?? null;
-  if (firstCardio && cardioEvents.some((event) => JSON.stringify(event.durationMinutes) !== JSON.stringify(firstCardio.durationMinutes) || event.modality !== firstCardio.modality || event.intensity !== firstCardio.intensity || event.notes !== firstCardio.notes)) {
-    return null;
-  }
-  return {
-    phaseId: phase.id,
-    phaseName: phase.name,
-    startsOn: document.startsOn,
-    durationWeeks: phase.boundary.endWeek,
-    scheduleKind: phase.schedule.kind,
-    slots: phase.schedule.days.map((day) => ({
-      id: day.event.id,
-      selection: day.event.kind === "resistance"
-        ? `resistance:${day.event.routineLineageId}`
-        : day.event.kind,
-    })),
-    cardio: firstCardio
-      ? {
-          modality: firstCardio.modality,
-          minMinutes: firstCardio.durationMinutes.min,
-          maxMinutes: firstCardio.durationMinutes.max,
-          intensity: firstCardio.intensity ?? "",
-          notes: firstCardio.notes ?? "",
-        }
-      : { modality: "Elliptical", minMinutes: 20, maxMinutes: 25, intensity: "RPE 3–4", notes: "" },
-  };
-}
 
 export default async function ProgramSchedulePage() {
   const user = await getCurrentUser();
@@ -58,59 +21,100 @@ export default async function ProgramSchedulePage() {
   if (!presentation) {
     return <main className="p-4"><p>No active Program is available.</p></main>;
   }
-  const current = await getProgramScheduleEditorState(db, user.id, presentation.program.id);
-  const existingDraft = current ? simpleDraft(current.version.document) : null;
-  const draft = existingDraft ?? {
+  const timezone = user.profile.timezone;
+  const current = await getProgramScheduleEditorState(db, user.id, presentation.program.id, timezone);
+  const document = current ? programScheduleDocumentSchema.safeParse(current.version.document).data : null;
+  if (current && (!document || !current.intact)) {
+    return (
+      <main className="space-y-3 p-4">
+        <h1 className="text-xl font-semibold">Schedule unavailable</h1>
+        <p>We could not verify every day of this schedule. Your saved schedule is unchanged.</p>
+        <Link className="underline" href="/program">Back to Program</Link>
+      </main>
+    );
+  }
+  const nextCycle = current?.canStartNextCycle && current.earliestNextStartDate
+    ? { earliestStartDate: current.earliestNextStartDate, expectedOwnerRevision: current.expectedOwnerRevision }
+    : null;
+  const routines = presentation.days.map(({ lineageId, name }) => ({ lineageId, name }));
+  const simple = document ? simpleDraft(document) : {
     phaseId: randomUUID(),
     phaseName: "Training",
-    startsOn: workoutLocalDate(new Date(), user.profile.timezone),
-    durationWeeks: 12,
+    phaseNotes: "",
+    startsOn: workoutLocalDate(new Date(), timezone),
+    durationWeeks: "12",
+    explicitTargetEnd: false,
     scheduleKind: "fixed_7_day" as const,
+    rotationDays: "7",
     slots: Array.from({ length: 7 }, (_, index) => ({
       id: randomUUID(),
-      selection: index < presentation.days.length
-        ? `resistance:${presentation.days[index].lineageId}`
-        : "rest",
+      selection: index < routines.length ? `resistance:${routines[index].lineageId}` : "rest",
     })),
-    cardio: { modality: "Elliptical", minMinutes: 20, maxMinutes: 25, intensity: "RPE 3–4", notes: "" },
+    cardio: defaultCardio,
   };
+  const locked = current && !nextCycle && (current.inUse || current.hasStartedEvent || !current.nextEvent);
 
   return (
     <main className="p-4 sm:p-6 lg:p-8">
-      <div className="mx-auto max-w-5xl">
-        <Button variant="ghost" render={<Link href="/program" />} nativeButton={false}><ArrowLeft /> Back to Program</Button>
-        <header className="mt-3 mb-5">
+      <div className="mx-auto max-w-3xl">
+        <Button variant="ghost" size="touch" render={<Link href="/program" />} nativeButton={false}>
+          <ArrowLeft /> Back to Program
+        </Button>
+        <header className="mb-5 mt-3">
           <p className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">{presentation.program.name}</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">Schedule</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">Put routines, cardio, recovery, and rest in order. Repbook never automatically compresses missed lifting days.</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">
+            {nextCycle ? "Plan your next cycle" : current && !locked ? "Upcoming schedule" : "Schedule"}
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-muted-foreground">
+            {nextCycle
+              ? "Your last cycle is complete. Review the new dates before saving. Previous workouts, skips and changes stay on their original records."
+              : current && !locked
+                ? "Your saved schedule stays in place until you review and save a change."
+                : "Choose when to train and when to rest. Missed days only move when you change them."}
+          </p>
+          {current && !locked && !nextCycle && (
+            <Link href="/today" className={buttonVariants({ size: "touch", variant: "outline", className: "mt-3" })}>
+              View on Today
+            </Link>
+          )}
         </header>
-        {current?.inUse ? (
+        {locked ? (
           <section className="rounded-2xl border bg-card p-5">
             <CalendarDays className="size-5 text-primary" />
-            <h2 className="mt-3 font-semibold">
-              {current.nextEvent ? "This schedule is in progress" : "This schedule is complete"}
-            </h2>
+            <h2 className="mt-3 font-semibold">This schedule is in progress</h2>
             <p className="mt-1 text-sm leading-6 text-muted-foreground">
-              {current.nextEvent
-                ? "Its completed, skipped, moved, and started events are preserved. Use Today to complete, skip, reschedule, or shift the next event."
-                : "Its workout and schedule outcomes remain preserved. No scheduled event remains."}
+              {current.hasStartedEvent
+                ? "Finish the workout you started before planning another cycle."
+                : current.nextEvent
+                  ? "Use Today to complete, skip or move the next event. You can plan your next cycle once every event is settled."
+                  : "There are no upcoming events. Check Today before planning another cycle."}
             </p>
-            <p className="mt-3 text-sm">{current.version.document.phases.map((phase) => `${phase.name} · ${phase.schedule.kind === "rolling" ? "rolling" : "seven-day"}`).join(" · ")}</p>
-            <Button className="mt-4" render={<Link href="/today" />} nativeButton={false}>Go to Today</Button>
+            <Button className="mt-4" size="touch" render={<Link href="/today" />} nativeButton={false}>Go to Today</Button>
+            <details className="mt-4 border-t pt-3">
+              <summary className="min-h-11 cursor-pointer font-medium">Original plan</summary>
+              <ScheduleSummary document={current.version.document} routines={routines} />
+            </details>
           </section>
-        ) : current && !existingDraft ? (
-          <section className="rounded-2xl border bg-card p-5">
+        ) : document && !simple && !nextCycle ? (
+          <section className="space-y-3 rounded-2xl border bg-card p-5">
             <h2 className="font-semibold">Advanced schedule</h2>
-            <p className="mt-1 text-sm leading-6 text-muted-foreground">This schedule has different phases or cardio targets. It will run as saved, but cannot be changed in this simple editor.</p>
-            <ul className="mt-3 space-y-2 text-sm">{current.version.document.phases.map((phase) => <li key={phase.id}>{phase.order}. {phase.name} · {phase.schedule.kind === "rolling" ? "rolling rotation" : "seven-day schedule"}</li>)}</ul>
+            <p className="text-sm leading-6 text-muted-foreground">
+              This plan has details the simple editor cannot change. It will run as saved.
+            </p>
+            <ScheduleSummary document={document} routines={routines} />
           </section>
         ) : (
           <ProgramScheduleEditor
+            key={`${presentation.version.id}/${current?.version.id ?? "new"}`}
             programId={presentation.program.id}
             sourceProgramVersionId={presentation.version.id}
             expectedCurrentScheduleVersionId={current?.version.id ?? null}
-            routines={presentation.days.map((day) => ({ lineageId: day.lineageId, name: day.name }))}
-            initial={draft}
+            routines={routines}
+            timezone={timezone}
+            earliestReplacementDate={current?.earliestReplacementDate ?? null}
+            nextCycle={nextCycle}
+            initial={simple ? { ...simple, startsOn: nextCycle?.earliestStartDate ?? simple.startsOn } : null}
+            repeat={simple ? null : document ?? null}
           />
         )}
       </div>

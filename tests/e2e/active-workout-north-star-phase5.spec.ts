@@ -66,7 +66,7 @@ async function capturePhase5Evidence(
   }
 }
 
-async function signInAndStartDayA(page: Page) {
+async function openDayA(page: Page) {
   await installNextDevelopmentRefreshControl(page);
   await page.goto("/sign-in");
   await page.waitForLoadState("networkidle");
@@ -83,6 +83,10 @@ async function signInAndStartDayA(page: Page) {
   await waitForHydratedServerAction(start);
   await start.click();
   await expect(page).toHaveURL(/\/session\/[0-9a-f-]+$/);
+}
+
+async function signInAndStartDayA(page: Page) {
+  await openDayA(page);
   await waitForEquipmentSelectionsToSettle(page);
   await expect(page.getByTestId("active-log-set")).toHaveAccessibleName(
     "Log set 1",
@@ -171,6 +175,30 @@ async function expectOutboxCount(page: Page, count: number) {
   }, SET_OUTBOX_KEY)).toBe(count);
 }
 
+async function retainFailedSet(page: Page) {
+  await page.evaluate((storageKey) => {
+    const raw = localStorage.getItem(storageKey);
+    if (raw == null) throw new Error("The retained set was not written.");
+    const stored = JSON.parse(raw) as {
+      entries?: Array<{
+        status: string;
+        attemptCount: number;
+        nextAttemptAtISO: string | null;
+        lastAttemptAtISO: string | null;
+        lastError: string | null;
+      }>;
+    };
+    const entry = stored.entries?.[0];
+    if (entry == null) throw new Error("The retained set entry is missing.");
+    entry.status = "needs_attention";
+    entry.attemptCount = 6;
+    entry.nextAttemptAtISO = null;
+    entry.lastAttemptAtISO = new Date().toISOString();
+    entry.lastError = "Repbook could not confirm this saved set.";
+    localStorage.setItem(storageKey, JSON.stringify(stored));
+  }, SET_OUTBOX_KEY);
+}
+
 test("keeps a retained set coherent through saving, reload failure, and explicit discard", async ({
   context,
   page,
@@ -223,27 +251,7 @@ test("keeps a retained set coherent through saving, reload failure, and explicit
     "Log set 3",
   );
   await dismissRest(page);
-  await page.evaluate((storageKey) => {
-    const raw = localStorage.getItem(storageKey);
-    if (raw == null) throw new Error("The retained set was not written.");
-    const stored = JSON.parse(raw) as {
-      entries?: Array<{
-        status: string;
-        attemptCount: number;
-        nextAttemptAtISO: string | null;
-        lastAttemptAtISO: string | null;
-        lastError: string | null;
-      }>;
-    };
-    const entry = stored.entries?.[0];
-    if (entry == null) throw new Error("The retained set entry is missing.");
-    entry.status = "needs_attention";
-    entry.attemptCount = 6;
-    entry.nextAttemptAtISO = null;
-    entry.lastAttemptAtISO = new Date().toISOString();
-    entry.lastError = "Repbook could not confirm this saved set.";
-    localStorage.setItem(storageKey, JSON.stringify(stored));
-  }, SET_OUTBOX_KEY);
+  await retainFailedSet(page);
   await context.setOffline(false);
   await page.reload({ waitUntil: "domcontentloaded" });
 
@@ -274,6 +282,170 @@ test("keeps a retained set coherent through saving, reload failure, and explicit
     "Log set 2",
   );
   await discardWorkout(page);
+});
+
+test("keeps the workout and typed reps when an equipment read loses connectivity", async ({ page, context }) => {
+  const selection = deferred();
+  const read = deferred();
+  let saving = false;
+  let reading = false;
+  await page.route("**/session/**", async (route) => {
+    if (route.request().method() === "POST" && route.request().headers()["next-action"]) {
+      saving = true;
+      await selection.promise;
+    }
+    await route.continue();
+  });
+  const second = await context.newPage();
+  await second.route("**/api/session/equipment?*", async (route) => {
+    if (reading) return route.continue();
+    reading = true;
+    await read.promise;
+    await route.abort("internetdisconnected");
+  });
+  try {
+    // Read the original setup before the first tab commits its selection.
+    await openDayA(page);
+    await expect.poll(() => saving).toBe(true);
+    await second.goto(page.url());
+    await expect(second.locator('section[aria-label^="Equipment setup for "]')
+      .filter({ hasText: "Pending " }).first()).toBeAttached();
+    const entry = second.getByTestId("active-set-ledger").first().getByTestId("current-set-entry");
+    const reps = entry.getByLabel("Reps", { exact: true });
+    await waitForHydratedReactHandler(entry.getByRole("button", { name: "Decrease reps" }));
+    const weight = entry.getByRole("textbox").first();
+    await weight.fill("150");
+    await reps.fill("7");
+    const navigations: string[] = [];
+    second.on("request", (request) => {
+      if (request.isNavigationRequest()) navigations.push(request.method());
+    });
+    selection.resolve();
+    await expect.poll(() => reading).toBe(true);
+    await waitForEquipmentSelectionsToSettle(page);
+    await context.setOffline(true);
+    read.resolve();
+    await expect(second.getByText(/Equipment changed\. Reconnect/).first()).toBeVisible();
+    await expect(weight).not.toBeEditable();
+    await expect(reps).toHaveValue("7");
+    await expect(reps).toBeEditable();
+    await expectOutboxCount(second, 0);
+    await context.setOffline(false);
+    await waitForEquipmentSelectionsToSettle(second);
+    await expect(reps).toHaveValue("7");
+    await expect(weight).toBeEditable();
+    await expect(weight).toHaveValue("150");
+    await second.getByTestId("active-log-set").click();
+    const saved = second.locator('[data-set-row-state="saved"]');
+    await expect(saved).toHaveCount(1);
+    await expect(saved).toContainText("150 lb × 7");
+    await expectOutboxCount(second, 0);
+    expect(navigations).toEqual([]);
+    await second.reload();
+    await expect(saved).toHaveCount(1);
+    await expect(saved).toContainText("150 lb × 7");
+  } finally {
+    selection.resolve();
+    read.resolve();
+    await context.setOffline(false);
+    await second.close();
+  }
+  await discardWorkout(page);
+});
+
+test("keeps device copies until a workout discard is confirmed", async ({ page, context }) => {
+  await signInAndStartDayA(page);
+  await context.setOffline(true);
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+  await page.getByTestId("active-log-set").click();
+  await expectOutboxCount(page, 1);
+  await retainFailedSet(page);
+  await context.setOffline(false);
+  await page.goto("/today", { waitUntil: "networkidle" });
+  const raw = () => page.evaluate((key) => localStorage.getItem(key), SET_OUTBOX_KEY);
+  const original = await raw();
+  await expectOutboxCount(page, 1);
+  const discard = page.getByRole("button", { name: "Discard this workout", exact: true });
+  const dialog = page.getByRole("dialog", { name: /^Discard .+\?$/ });
+  const confirm = dialog.getByRole("button", { name: "Discard current device copies & abandon" });
+  await discard.click();
+  await expect(confirm).toBeVisible();
+  const release = deferred();
+  let waiting = false;
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST" && request.headers()["next-action"]) {
+      waiting = true;
+      await release.promise;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await confirm.click();
+    await expect.poll(() => waiting).toBe(true);
+    await expect(dialog.getByRole("button", { name: "Discarding…" })).toBeDisabled();
+    expect(await raw()).toBe(original);
+  } finally {
+    release.resolve();
+  }
+  await expect(dialog).toContainText("Your device copies were kept");
+  await page.unrouteAll({ behavior: "wait" });
+  await page.reload({ waitUntil: "networkidle" });
+  expect(await raw()).toBe(original);
+  await discard.click();
+  await confirm.click();
+  await expectOutboxCount(page, 0);
+  await expect(page.getByRole("button", { name: "Resume workout" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Train as planned", exact: true })).toBeVisible();
+});
+
+test("keeps a device set for review when a confirmed discard reply is lost", async ({ page, context }) => {
+  await signInAndStartDayA(page);
+  const sessionUrl = page.url();
+  await context.setOffline(true);
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+  await page.getByTestId("active-log-set").click();
+  await expectOutboxCount(page, 1);
+  await retainFailedSet(page);
+  await context.setOffline(false);
+  await page.goto("/today", { waitUntil: "networkidle" });
+  const raw = () => page.evaluate((key) => localStorage.getItem(key), SET_OUTBOX_KEY);
+  const original = await raw();
+  await expectOutboxCount(page, 1);
+  await page.getByRole("button", { name: "Discard this workout", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: /^Discard .+\?$/ });
+  let committedRequests = 0;
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    if (request.method() !== "POST" || !request.headers()["next-action"]) {
+      return route.continue();
+    }
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    committedRequests++;
+    await route.abort("failed");
+  });
+  await dialog.getByRole("button", { name: "Discard current device copies & abandon" }).click();
+  await expect(dialog).toContainText("Your device copies were kept");
+  expect(await raw()).toBe(original);
+  expect(committedRequests).toBe(1);
+  // Close the submitting document. Another tab must see the terminal
+  // workout and the exact undelivered set, with no implicit retry.
+  const next = await context.newPage();
+  await page.close();
+  await next.goto(sessionUrl);
+  await expect(next).toHaveURL(sessionUrl.replace("/session/", "/history/"));
+  await next.goto("/today", { waitUntil: "networkidle" });
+  await expect(next.getByRole("button", { name: "Resume workout" })).toHaveCount(0);
+  await expect(next.getByRole("button", { name: "Train as planned", exact: true })).toBeVisible();
+  expect(await next.evaluate((key) => localStorage.getItem(key), SET_OUTBOX_KEY)).toBe(original);
+  await next.getByRole("button", { name: "Open sets waiting to save" }).click();
+  const copies = next.getByRole("list", { name: "Unsaved workout sets" });
+  await expect(copies).toContainText("Barbell Back Squat");
+  await expect(copies.getByRole("button", { name: "Discard device copy" })).toBeVisible();
+  await expectOutboxCount(next, 1);
 });
 
 test("keeps dark landscape, correction, restore, and exact superset context coherent", async ({

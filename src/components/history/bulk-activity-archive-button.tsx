@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Archive } from "lucide-react";
 import { toast } from "sonner";
@@ -25,81 +25,109 @@ export function BulkActivityArchiveButton({
   preview: BulkActivityArchivePreview;
 }) {
   const router = useRouter();
-  const [open, setOpen] = useState(false);
+  const [review, setReview] = useState<BulkActivityArchivePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
-  if (preview.activities === 0) return null;
+  const submitting = useRef(false);
+  if (preview.activities === 0 && !review) return null;
+  // A background refresh must never replace the scope of an open confirmation.
+  const displayed = review ?? preview;
+  const changed = displayed.fingerprint !== preview.fingerprint ||
+    displayed.activities !== preview.activities;
   const scope =
-    `${preview.activities} manual activit${preview.activities === 1 ? "y" : "ies"}` +
-    (preview.earliest && preview.latest
-      ? ` · ${preview.earliest} to ${preview.latest}`
-      : "");
+    `${displayed.activities} manual activit${displayed.activities === 1 ? "y" : "ies"}` +
+    (displayed.earliest && displayed.latest
+      ? ` · ${displayed.earliest} to ${displayed.latest}`
+      : " · Some local dates are unavailable");
+
+  function confirmArchive() {
+    if (!review || changed || submitting.current) return;
+    submitting.current = true;
+    setError(null);
+    startTransition(async () => {
+      try {
+        const result = await resetActivityHistory({
+          activities: review.activities,
+          fingerprint: review.fingerprint,
+        });
+        if (!result.ok) {
+          setError(result.reason);
+          router.refresh();
+          return;
+        }
+        setReview(null);
+        router.refresh();
+        toast.success("Manual activities archived", {
+          description: "You can restore them together from Archive.",
+          action: {
+            label: "Undo",
+            onClick: async () => {
+              try {
+                const restored = await restoreArchiveOperation(result.operationId);
+                if (restored.ok) {
+                  toast.success("Activities restored");
+                  router.refresh();
+                } else {
+                  toast.error(restored.reason);
+                }
+              } catch {
+                toast.error("Couldn’t confirm the restore. Check History and Archive.");
+              }
+            },
+          },
+        });
+      } catch {
+        setError("Couldn’t confirm the archive. Check History and Archive before trying again.");
+        router.refresh();
+      } finally {
+        submitting.current = false;
+      }
+    });
+  }
 
   return (
     <Dialog
-      open={open}
+      open={review !== null}
       onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        if (!nextOpen) setError(null);
+        if (submitting.current) return;
+        setReview(nextOpen ? preview : null);
+        setError(null);
       }}
     >
       <DialogTrigger
         render={<Button size="sm" variant="outline" className="text-destructive" />}
       >
-        <Archive className="size-4" /> Archive all activities
+        <Archive className="size-4" /> Archive all manual activities
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent showCloseButton={!pending}>
         <DialogHeader>
           <DialogTitle>Archive every manual activity?</DialogTitle>
           <DialogDescription>
-            A verified safety snapshot is created first. All manual activities
-            then leave History, Coach, and ordinary exports in one recoverable
-            operation — their records, dates, and details stay in Archive, and
-            one Undo restores them all.
+            This includes activities outside your current filters. We’ll verify a
+            safety copy first. Manual activities will leave History, Coach, and
+            standard exports. You can restore them together from Archive.
+            Workouts and imported activities stay where they are.
           </DialogDescription>
         </DialogHeader>
         <div className="rounded-xl bg-muted/60 p-3 text-sm">
-          <p className="font-medium">Exact scope</p>
+          <p className="font-medium">Activities to archive</p>
           <p className="mt-1 text-muted-foreground">{scope}</p>
         </div>
-        {error && <p className="text-sm text-destructive">{error}</p>}
+        {(changed || error) && (
+          <p role="alert" className="text-sm text-destructive">
+            {error ?? "The activities changed. Close this window and review History again."}
+          </p>
+        )}
         <DialogFooter>
-          <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
+          <DialogClose render={<Button variant="outline" />} disabled={pending}>Cancel</DialogClose>
           <Button
             variant="destructive"
-            disabled={pending}
-            onClick={() =>
-              startTransition(async () => {
-                const result = await resetActivityHistory(preview.activities);
-                if (!result.ok) {
-                  setError(result.reason);
-                  return;
-                }
-                setOpen(false);
-                router.refresh();
-                toast.success("Manual activities archived", {
-                  description: "Every record stays recoverable in Archive.",
-                  action: {
-                    label: "Undo",
-                    onClick: async () => {
-                      const restored = await restoreArchiveOperation(
-                        result.operationId
-                      );
-                      if (restored.ok) {
-                        toast.success("Activities restored");
-                        router.refresh();
-                      } else {
-                        toast.error(restored.reason);
-                      }
-                    },
-                  },
-                });
-              })
-            }
+            disabled={pending || changed}
+            onClick={confirmArchive}
           >
             {pending
               ? "Archiving…"
-              : `Archive ${preview.activities} activit${preview.activities === 1 ? "y" : "ies"}`}
+              : `Archive ${displayed.activities} activit${displayed.activities === 1 ? "y" : "ies"}`}
           </Button>
         </DialogFooter>
       </DialogContent>

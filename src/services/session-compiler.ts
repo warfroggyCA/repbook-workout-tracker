@@ -8,6 +8,7 @@ import { sessionCompilerProposals } from "@/db/schema";
 import { compileSession, SESSION_COMPILER_ALGORITHM_VERSION, type SessionCompilerInput } from "@/lib/session-compiler";
 import { isSessionCompilerEnabled } from "@/lib/session-compiler-feature";
 import { isValidIanaTimezone } from "@/lib/workout-calendar";
+import { workoutCalendarAgreesSql } from "@/services/workout-calendar-guard";
 import { getActiveProgramVersion, getTemplatesWithSlots } from "@/services/program";
 import { getCurrentProgramDocument } from "@/services/program-documents";
 import { hashProgramDocument } from "@/services/program-document-hash";
@@ -226,7 +227,7 @@ export async function getOwnedSessionCompilerProposal(db: Db, userId: string, pr
 
 export type AcceptCompilerResult =
   | { outcome: "accepted" | "already_accepted"; sessionId: string }
-  | { outcome: "stale" | "active_workout_exists" | "not_ready" };
+  | { outcome: "stale" | "active_workout_exists" | "not_ready" | "calendar_unavailable" };
 
 export type SessionCompilerAcceptDependencies = {
   checkpoint?: (name: "before-accept-statement") => void | Promise<void>;
@@ -350,7 +351,7 @@ export async function acceptSessionCompilerProposal(
         AND ws.compilation_acceptance_key = ${acceptanceKey}
       LIMIT 1
     ), owned_proposal AS MATERIALIZED (
-      SELECT proposal.*
+      SELECT proposal.*, ${workoutCalendarAgreesSql(acceptedAt.toISOString(), timezone)} AS calendar_agrees
       FROM session_compiler_proposals proposal
       JOIN programs program ON program.id = proposal.program_id
       JOIN program_versions version ON version.id = proposal.program_version_id
@@ -410,6 +411,7 @@ export async function acceptSessionCompilerProposal(
       JOIN workout_templates template ON template.id = proposal.workout_template_id
       WHERE NOT EXISTS (SELECT 1 FROM replay)
         AND NOT EXISTS (SELECT 1 FROM active_other)
+        AND proposal.calendar_agrees
       ON CONFLICT (user_id, compilation_acceptance_key)
         WHERE compilation_acceptance_key IS NOT NULL
       DO NOTHING
@@ -784,6 +786,10 @@ export async function acceptSessionCompilerProposal(
     SELECT id, 'accepted'::text AS outcome FROM accepted
     UNION ALL
     SELECT id, 'active_workout_exists'::text AS outcome FROM active_other
+    UNION ALL
+    SELECT NULL::uuid, 'calendar_unavailable'::text FROM owned_proposal
+    WHERE NOT calendar_agrees AND NOT EXISTS (SELECT 1 FROM replay)
+      AND NOT EXISTS (SELECT 1 FROM active_other)
     LIMIT 1
   `));
   const row = result[0];
@@ -796,6 +802,7 @@ export async function acceptSessionCompilerProposal(
       ));
     return { outcome: "stale" };
   }
+  if (row.outcome === "calendar_unavailable") return { outcome: "calendar_unavailable" };
   if (row.outcome === "active_workout_exists") return { outcome: "active_workout_exists" };
   return { outcome: row.outcome === "accepted" ? "accepted" : "already_accepted", sessionId: String(row.id) };
 }

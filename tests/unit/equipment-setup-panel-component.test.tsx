@@ -187,9 +187,9 @@ describe("EquipmentSetupPanel", () => {
     expect(html).toContain("Using <span");
     expect(html).toContain("Dual cable tower · Rope");
     expect(html).toContain("Physical setup");
-    expect(html).toContain("Load entry meaning");
-    expect(html).toContain("Load shown for each stack");
-    expect(html).toContain("Combined load across all stacks");
+    expect(html).toContain("Weight entry");
+    expect(html).toContain("Weight on each stack");
+    expect(html).toContain("All stacks combined");
     expect(html).toContain("effective load remains unknown");
   });
 
@@ -234,6 +234,37 @@ describe("EquipmentSetupPanel", () => {
     expect(html).toContain("Physical setup");
     expect(html).toContain("Home suspension trainer");
     expect(html).toContain("Change setup");
+  });
+
+  it("offers reconfirmation for a corrected machine even when it is still the only option", () => {
+    const html = renderToStaticMarkup(
+      <EquipmentSetupPanel
+        sessionExerciseId="slot"
+        exerciseName="Cable row"
+        ownerId="owner"
+        sessionId="workout"
+        setup={{
+          sourceExerciseId: "cable-row", sourceTargetLoad: 50, sourceTargetLoadUnit: "lb",
+          exact: true, decisionState: "ready", status: "available", selectionRequired: false,
+          currentSnapshotId: "prior", currentEquipmentLabel: "Cable station", currentAttachmentLabel: null,
+          currentGuidance: null, currentGuidanceByLoadEntryMeaning: {},
+          currentSelectionAvailable: false, cableSetupChanged: true,
+          loadEntryMeaning: null, loadEntryMeaningChoices: [],
+          options: [{
+            key: "station:none", equipmentItemId: "station", equipmentLabel: "Cable station",
+            attachmentItemId: null, attachmentLabel: null, guidance: "New pin 55 lb",
+            cableRevision: "a".repeat(64),
+          }],
+        }}
+        loadEntryMeaning="legacy_unknown"
+        onLoadEntryMeaningChange={() => undefined}
+      />,
+    );
+    expect(html).toContain("The cable setup changed");
+    expect(html).toContain("Physical setup");
+    expect(html).toContain("Change setup");
+    expect(html).not.toContain("New pin 55 lb");
+    expect(html).not.toContain("Confirming the only available setup");
   });
 
   it("keeps a failed setup retry touch-sized and names the exercise context", () => {
@@ -336,6 +367,6 @@ describe("EquipmentSetupPanel", () => {
     expect(html).toContain("Using Olympic barbell");
     expect(html).toContain("45 lb bar · load 45 lb per side.");
     expect(html).not.toContain("Physical setup");
-    expect(html).not.toContain("Load entry meaning");
+    expect(html).not.toContain("Weight entry");
   });
 });

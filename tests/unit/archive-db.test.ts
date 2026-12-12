@@ -763,6 +763,7 @@ describe("archive database lifecycle", () => {
 
     const preview = await getImportBatchArchivePreview(db, userId, batch.id);
     expect(preview).toEqual({
+      membershipDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       importBatches: 1,
       importFiles: 1,
       workouts: 1,
@@ -799,8 +800,9 @@ describe("archive database lifecycle", () => {
     ).toBeNull();
 
     const archived = await archiveImportBatchRecord(db, userId, batch.id, preview!);
-    expect(archived).toMatchObject({ ok: true, counts: preview });
     if (!archived.ok) throw new Error(archived.reason);
+    expect(archived.counts).not.toHaveProperty("membershipDigest");
+    expect({ ...archived.counts, membershipDigest: preview!.membershipDigest }).toEqual(preview);
 
     const importMemberTypes = (
       await db.query.archiveOperationRecords.findMany({
@@ -956,13 +958,15 @@ describe("archive database lifecycle", () => {
       throw new Error("Nested archive setup failed.");
     }
 
-    expect(await getImportBatchArchivePreview(db, userId, batch.id)).toMatchObject({
+    const batchPreview = await getImportBatchArchivePreview(db, userId, batch.id);
+    if (!batchPreview) throw new Error("Missing batch preview.");
+    expect(batchPreview).toMatchObject({
       workouts: 0,
       previouslyArchivedWorkouts: 1,
       sets: 0,
       recommendations: 0,
     });
-    const batchArchive = await archiveImportBatchRecord(db, userId, batch.id);
+    const batchArchive = await archiveImportBatchRecord(db, userId, batch.id, batchPreview);
     if (!batchArchive.ok) throw new Error(batchArchive.reason);
     expect(batchArchive.counts).toMatchObject({
       importBatches: 1,

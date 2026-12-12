@@ -345,11 +345,15 @@ async function verifyDecisiveToday({
       if (!primary) return null;
       const primaryRect = primary.getBoundingClientRect();
       return {
+        previewTop: element.querySelector('[data-testid="planned-exercise-preview"]')?.getBoundingClientRect().top,
         primaryBottom: primaryRect.bottom,
         primaryClipped: primary.scrollWidth > primary.clientWidth + 1,
       };
     });
     expect(responsiveDecision).not.toBeNull();
+    expect(responsiveDecision?.previewTop).toBeGreaterThanOrEqual(
+      responsiveDecision!.primaryBottom,
+    );
     expect(responsiveDecision?.primaryBottom).toBeLessThanOrEqual(
       viewport.height
     );
@@ -426,6 +430,7 @@ async function verifyDecisiveToday({
   );
   await expect(page.getByTestId("alternate-program-days")).toHaveCount(0);
   await expect(page.getByText("Adapt today", { exact: true })).toHaveCount(0);
+  await expect(activeDecision.getByTestId("resume-up-next")).toBeVisible();
 
   for (const viewport of responsiveViewports) {
     await page.setViewportSize(viewport);
@@ -440,6 +445,7 @@ async function verifyDecisiveToday({
       .toBe(true);
     const responsiveActiveDecision = await activeDecision.evaluate((element) => {
       const primary = element.querySelector('[data-slot="button"]');
+      const next = element.querySelector('[data-testid="resume-up-next"]');
       const status = element.querySelector(
         '[aria-label^="Program decision status"], [data-testid="athlete-insight-today"]'
       );
@@ -448,6 +454,7 @@ async function verifyDecisiveToday({
       const primaryRect = primary.getBoundingClientRect();
       const statusRect = status?.getBoundingClientRect() ?? null;
       return {
+        upNextTop: next?.getBoundingClientRect().top,
         primaryBottom: primaryRect.bottom,
         statusBottom: statusRect?.bottom ?? null,
         navigationTop:
@@ -458,6 +465,9 @@ async function verifyDecisiveToday({
       };
     });
     expect(responsiveActiveDecision).not.toBeNull();
+    expect(responsiveActiveDecision?.upNextTop).toBeGreaterThanOrEqual(
+      responsiveActiveDecision!.primaryBottom,
+    );
     expect(responsiveActiveDecision?.primaryBottom).toBeLessThanOrEqual(
       viewport.height
     );
@@ -642,10 +652,10 @@ async function verifyReviewAndDecisions({
     .poll(() =>
       page.evaluate(() => ({
         preference: document.documentElement.dataset.fontSize,
-        rootSize: getComputedStyle(document.documentElement).fontSize,
+        rootSize: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
       }))
     )
-    .toEqual({ preference: "extra-large", rootSize: "23.2px" });
+    .toEqual({ preference: "extra-large", rootSize: expect.closeTo(23.2, 2) });
 
   await page.goto("/today");
   const todayInsight = page.getByTestId("athlete-insight-today");
@@ -816,10 +826,18 @@ async function verifyReviewAndDecisions({
   ).toBeVisible();
   await openNativeDetails(decisionHistoryDetails);
 
-  const latestOutcomeLink = outcomesRegion.getByRole("link").first();
+  const latestOutcomeLink = benchOutcome.getByRole("link").first();
   await waitForReactHandler(latestOutcomeLink);
+  const outcomeId = await benchOutcome.getAttribute("id");
+  expect(outcomeId).toMatch(/^recommendation-[0-9a-f-]{36}$/);
+  const latestHref = await latestOutcomeLink.getAttribute("href");
+  expect(latestHref).toMatch(/^\/history\/[0-9a-f-]{36}\?/);
+  const detailUrl = new URL(latestHref!, page.url());
+  expect(detailUrl.searchParams.get("returnTo")).toBe("review");
+  expect(detailUrl.searchParams.get("range")).toBe("12w");
+  expect("recommendation-" + detailUrl.searchParams.get("recommendationId")).toBe(outcomeId);
   await latestOutcomeLink.click();
-  await expect(page).toHaveURL(/\/history\/[0-9a-f-]+$/);
+  await expect(page).toHaveURL(detailUrl.href);
   await expect(
     page.getByRole("heading", {
       name: "Workout Coach conversation",
@@ -831,7 +849,11 @@ async function verifyReviewAndDecisions({
       exact: true,
     })
   ).toBeVisible();
-  await page.goto("/coach");
+  const backToReview = page.getByRole("button", { name: "Back to review", exact: true });
+  await expect(backToReview).toHaveAttribute("href", "/coach#" + outcomeId);
+  await backToReview.click();
+  await expect(page).toHaveURL("/coach#" + outcomeId);
+  await expect(benchOutcome).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Coach", exact: true })
   ).toBeVisible();
@@ -1173,10 +1195,10 @@ test("shows honest empty Review and decisions states", async ({ page }) => {
     .poll(() =>
       page.evaluate(() => ({
         preference: document.documentElement.dataset.fontSize,
-        rootSize: getComputedStyle(document.documentElement).fontSize,
+        rootSize: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
       }))
     )
-    .toEqual({ preference: "extra-large", rootSize: "23.2px" });
+    .toEqual({ preference: "extra-large", rootSize: expect.closeTo(23.2, 2) });
   await page.goto("/coach");
   await expect(
     page.getByRole("heading", { name: "Coach", exact: true })
@@ -1220,6 +1242,12 @@ test("shows honest empty Review and decisions states", async ({ page }) => {
   await page.goto("/coach");
   await expect(page.getByRole("heading", { name: "Your training summary" })).toBeInViewport();
   await expect(page.getByRole("button", { name: "Create summary", exact: true })).toBeDisabled();
+  await page.getByRole("link", { name: "Go to Today", exact: true }).click();
+  await expect(page).toHaveURL(/\/today$/);
+  await page.goto("/settings");
+  await page.getByRole("link", { name: "Privacy and recovery" }).click();
+  await expect(page.getByRole("heading", { name: "Data management" })).toBeInViewport();
+  await expect(page.getByRole("link", { name: "Recovery and snapshots" })).toBeVisible();
 });
 
 test(
@@ -1365,7 +1393,9 @@ test("answers all five History questions without mixing independent activity int
   await expect(capacityLens).toContainText(
     "Not enough matching strength workouts to show a trend.",
   );
-  await expect(capacityLens).toContainText("2,280 lb vs 0 lb");
+  await expect(capacityLens).toContainText("2,280 lb vs Not available");
+  await expect(capacityLens).toContainText("Both periods need a recorded weight total");
+  await expect(capacityLens).not.toContainText("2,280 lb vs 0 lb");
   await expect(capacityLens).toContainText("Completed working sets");
   await expect(capacityLens).toContainText("Average duration · latest half");
   await expect(
@@ -1598,7 +1628,7 @@ test("answers all five History questions without mixing independent activity int
     browserErrors.length === 2 &&
     browserErrors[0] === "Load failed" &&
     browserErrors[1] ===
-      "/127.0.0.1:3100/__nextjs_original-stack-frames due to access control checks."
+      "/127.0.0.1:3101/__nextjs_original-stack-frames due to access control checks."
       ? []
       : browserErrors;
   expect(unexpectedBrowserErrors).toEqual([]);
@@ -2489,11 +2519,11 @@ test("keeps unreadable device copies private until they are explicitly discarded
   await waitForReactHandler(signOut);
   await signOut.click();
   await expect(
-    page.getByRole("heading", { name: "Unsaved work is on this device" })
+    page.getByRole("heading", { name: "Before you sign out" })
   ).toBeVisible();
   await expect(
     page.getByRole("button", {
-      name: "Discard this account’s copies and sign out",
+      name: "Discard listed copies and sign out",
     })
   ).toHaveCount(0);
   await expect(
@@ -2806,11 +2836,15 @@ test("clears AI history through Settings and restores Coach history from Archive
   await waitForReactHandler(clearHistory);
   await clearHistory.click();
   await expect(clearHistoryHeading).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText("imported analyses and Review proposals");
+  await expect(page.getByRole("dialog")).toContainText("You can restore messages, answers and reviews");
   await expect(page.getByText(/[1-9]\d* Coach records?/)).toBeVisible();
   await page
     .getByRole("button", { name: "Create safety copy and clear", exact: true })
     .click();
   await expect(page.getByText("AI and Coach history cleared")).toBeVisible();
+  await expect(clearHistoryHeading).not.toBeVisible();
+  await expect(clearHistory).toBeDisabled();
 
   await page.goto("/archive?type=ai");
   await expect(page.getByText("Archived AI and Coach history")).toBeVisible();
@@ -2818,6 +2852,7 @@ test("clears AI history through Settings and restores Coach history from Archive
   await waitForReactHandler(restore);
   await restore.click();
   await expect(page.getByText("Record restored")).toBeVisible();
+  await expect(page.getByText("Archived AI and Coach history")).toHaveCount(0);
   await page.goto("/coach");
   await openNativeDetails(
     page
@@ -2826,6 +2861,30 @@ test("clears AI history through Settings and restores Coach history from Archive
   );
   await page.getByText("Previous questions and answers", { exact: true }).click();
   await expect(page.getByText(question, { exact: true })).toBeVisible();
+});
+
+test("keeps snapshot edits after an interrupted request and offers a safe return from an unavailable preview", async ({ page }) => {
+  await signIn(page);
+  await page.goto("/recovery");
+  const name = page.getByRole("textbox", { name: "Snapshot name", exact: true });
+  const create = page.getByRole("button", { name: "Create snapshot now", exact: true });
+  await waitForReactHandler(create);
+  await name.fill("Unconfirmed safety copy");
+  await page.route("**/recovery", async (route) => {
+    if (route.request().method() === "POST") return route.abort("failed");
+    await route.continue();
+  });
+  await create.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Check Recovery before trying again" })).toBeVisible();
+  await expect(name).toHaveValue("Unconfirmed safety copy");
+  await expect(create).toBeEnabled();
+  await page.unroute("**/recovery");
+
+  await page.goto("/recovery/00000000-0000-4000-8000-123456789abc/restore");
+  await expect(page.getByText("Preview unavailable", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Verified snapshot was not found|SELECT .*data_snapshots/)).toHaveCount(0);
+  await page.getByRole("link", { name: "Back to Recovery" }).click();
+  await expect(page.getByRole("heading", { name: "Recovery", exact: true })).toBeVisible();
 });
 
 test("downloads one canonical full backup with intact workout relationships", async ({
@@ -2841,10 +2900,22 @@ test("downloads one canonical full backup with intact workout relationships", as
   await signIn(page);
   await page.goto("/export");
   await page.waitForLoadState("networkidle");
+  let requests = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/export/json") requests++;
+  });
+  const trigger = page.getByRole("button", { name: "Download full backup", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Download this backup?" });
+  await trigger.click();
+  await expect(prompt).toContainText("current and archived records");
+  await expect(prompt).toContainText("Anyone with the file can read");
+  await prompt.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(prompt).toBeHidden();
+  expect(requests).toBe(0);
+
+  await trigger.click();
   const downloadPromise = page.waitForEvent("download");
-  await page
-    .getByRole("button", { name: "Download full backup", exact: true })
-    .click();
+  await prompt.getByRole("button", { name: "Download unencrypted JSON", exact: true }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(
     /^workout-tracker-backup-\d{4}-\d{2}-\d{2}\.json$/
@@ -2857,6 +2928,8 @@ test("downloads one canonical full backup with intact workout relationships", as
     recordCounts: Record<string, number>;
     canonical: { tables: Record<string, Array<Record<string, unknown>>> };
   };
+  expect(requests).toBe(1);
+  await expect(prompt).toBeHidden();
   expect(backup.format).toBe("workout-tracker-canonical-backup");
   expect(backup.schemaVersion).toBe("38");
   expect(backup.canonical.tables.users).toHaveLength(1);
@@ -2894,8 +2967,17 @@ test("reviews and imports a complete Hevy CSV workout into History", async ({
   });
   page.on("pageerror", (error) => browserErrors.push(error.message));
 
+  async function openImports() {
+    await page.getByRole("link", { name: "Program", exact: true }).click();
+    const menu = page.getByRole("button", { name: "More Program actions" });
+    await waitForHydratedReactHandler(menu);
+    await menu.click();
+    await page.getByRole("menuitem", { name: "Import routine", exact: true }).click();
+    await expect(page).toHaveURL(/\/program\/import$/);
+  }
+
   await signIn(page);
-  await page.goto("/program/import");
+  await openImports();
   const reviewFile = page.getByRole("button", {
     name: "Review file",
     exact: true,
@@ -2985,6 +3067,66 @@ test("reviews and imports a complete Hevy CSV workout into History", async ({
   await expect(page.getByText(/135 lb × 8/)).toBeVisible();
   await expect(page.getByText(/145 lb × 6/)).toBeVisible();
   await expect(page.getByText("Browser-imported session", { exact: true })).toBeVisible();
+
+  // The list only contains summaries. A failed preview must never enable
+  // archiving. Retrying the read and cancelling must leave History intact.
+  await openImports();
+  const archiveButton = (tab: typeof page) => tab
+    .getByRole("group", { name: "hevy-e2e.csv", exact: true }).first()
+    .getByRole("button", { name: "Archive import", exact: true });
+  const archiveTrigger = archiveButton(page);
+  await expect(archiveTrigger).toBeVisible();
+  const previewRequests: string[] = [];
+  await page.route("**/program/import", async (route) => {
+    const action = route.request().headers()["next-action"];
+    if (!action) return route.continue();
+    previewRequests.push(action);
+    if (previewRequests.length === 1) {
+      return route.fulfill({ status: 200, contentType: "text/plain", body: "Unavailable" });
+    }
+    return route.continue();
+  });
+  await archiveTrigger.click();
+  const archiveDialog = page.getByRole("dialog", { name: "Archive hevy-e2e.csv?" });
+  await expect(archiveDialog.getByRole("alert")).toContainText("could not load the preview");
+  const confirmArchive = archiveDialog.getByRole("button", { name: "Create snapshot and archive" });
+  await expect(confirmArchive).toHaveCount(0);
+  await archiveDialog.getByRole("button", { name: "Retry preview" }).click();
+  await expect(confirmArchive).toBeEnabled();
+  await expect(archiveDialog).toContainText("2 sets");
+  await archiveDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(archiveDialog).toBeHidden();
+  await archiveTrigger.click();
+  await expect(confirmArchive).toBeEnabled();
+  await archiveDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(archiveDialog).toBeHidden();
+  expect(previewRequests).toHaveLength(3);
+  expect(new Set(previewRequests).size).toBe(1);
+  await expect(archiveTrigger).toBeVisible();
+
+  // Exercise the verified backup, the locked write and recovery on the same
+  // synthetic import. Verify the result independently in a fresh tab.
+  await archiveTrigger.click();
+  await expect(confirmArchive).toBeEnabled();
+  await confirmArchive.click();
+  const receipt = page.locator("[data-sonner-toast]").filter({ hasText: "Import batch archived" });
+  await expect(receipt).toBeVisible();
+  await expect(archiveTrigger).toHaveCount(0);
+  await receipt.getByRole("button", { name: "Undo" }).click();
+  await expect(page.getByText("Import batch restored", { exact: true })).toBeVisible();
+  await expect(archiveTrigger).toBeVisible();
+  const restored = await page.context().newPage();
+  try {
+    await restored.goto("/program/import");
+    const restoredButton = archiveButton(restored);
+    await expect(restoredButton).toBeVisible();
+    await waitForHydratedReactHandler(restoredButton);
+    await restoredButton.click();
+    const preview = restored.getByRole("dialog", { name: "Archive hevy-e2e.csv?" });
+    await expect(preview).toContainText("2 sets");
+  } finally {
+    await restored.close();
+  }
   expect(browserErrors).toEqual([]);
 });
 
@@ -3386,7 +3528,7 @@ test("keeps a stale-tab rejection visible until the user resolves it", async ({
 test("keeps unsynced sets with their owner across sign-out and account changes", async ({
   page,
   context,
-}) => {
+}, info) => {
   await signInAndStartWorkout(page);
   const nextSet = page.getByTestId("current-exercise-card");
   await nextSet.getByLabel("Total load").fill("95");
@@ -3433,7 +3575,7 @@ test("keeps unsynced sets with their owner across sign-out and account changes",
   await signOut.click();
   await expect(
     page.getByRole("heading", {
-      name: "Unsaved work is on this device",
+      name: "Before you sign out",
       exact: true,
     })
   ).toBeVisible();
@@ -3443,7 +3585,18 @@ test("keeps unsynced sets with their owner across sign-out and account changes",
   await page.getByRole("button", { name: "Stay signed in", exact: true }).click();
   await expect(page).toHaveURL(/\/settings$/);
 
+  // Finish requests are separate from the disposable queue entries.
+  const sessionId = crypto.randomUUID();
+  const finishKey = `workout-tracker:finish-recovery:v2:${originalOwnerId}:${sessionId}`;
+  const finishNote = "Synthetic private Finish details";
+  const raw = JSON.stringify({
+    version: 2, sessionId, note: finishNote, durationDecision: { basis: "interruption_unknown" },
+  });
+  await page.evaluate(({ finishKey, raw }) => localStorage.setItem(finishKey, raw), { finishKey, raw });
+  const dialog = page.getByRole("dialog", { name: "Before you sign out", exact: true });
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(dialog).toContainText("Finish details stay on this device.");
+  await expect(dialog).not.toContainText(finishNote);
   await page
     .getByRole("button", { name: "Sign out and keep copies", exact: true })
     .click();
@@ -3486,7 +3639,7 @@ test("keeps unsynced sets with their owner across sign-out and account changes",
   await expect(page).toHaveURL(/\/sign-in$/);
   await expect(
     page.getByRole("heading", {
-      name: "Unsaved work is on this device",
+      name: "Before you sign out",
       exact: true,
     })
   ).toHaveCount(0);
@@ -3540,10 +3693,30 @@ test("keeps unsynced sets with their owner across sign-out and account changes",
   await page.goto("/settings");
   signOut = page.getByRole("button", { name: "Sign out", exact: true });
   await waitForReactHandler(signOut);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.evaluate(() => { document.documentElement.dataset.fontSize = "extra-large"; });
+  await expect.poll(() => page.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth + 1,
+  )).toBe(true);
+  await signOut.scrollIntoViewIfNeeded();
+  await expect.poll(() => signOut.evaluate(button => {
+    const box = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  })).toBe(true);
+  await page.screenshot({ path: info.outputPath("reachable-sign-out.png"), animations: "disabled" });
   await signOut.click();
+  await expect(dialog).toContainText("Finish details stay on this device.");
+  await expect.poll(() => dialog.evaluate(el => el.scrollTop)).toBe(0);
+  await expect(dialog).toContainText("Only the listed copies can be discarded.");
+  await expect(dialog).not.toContainText(finishNote);
+  await expectMinimumWorkoutTouchTargets(dialog);
+  await expect.poll(() => dialog.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return element.scrollWidth <= element.clientWidth + 1 && rect.top >= 0 && rect.bottom <= innerHeight;
+  })).toBe(true);
   await page
     .getByRole("button", {
-      name: "Discard this account’s copies and sign out",
+      name: "Discard listed copies and sign out",
       exact: true,
     })
     .click();
@@ -3572,6 +3745,78 @@ test("keeps unsynced sets with their owner across sign-out and account changes",
       })
     )
     .toBe(0);
+  expect(await page.evaluate((key) => localStorage.getItem(key), finishKey)).toBe(raw);
+
+  // A Finish copy alone still warrants a warning, with no discard option.
+  await signIn(page);
+  await page.goto("/settings");
+  await waitForReactHandler(signOut);
+  await signOut.click();
+  await expect(dialog).toContainText("Resume the workout from Today or check the saved workout in History.");
+  await expect(dialog).not.toContainText(finishNote);
+  await expect(dialog.getByRole("list")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Discard/ })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Sign out and keep copies", exact: true }).click();
+  await expect(page).toHaveURL(/\/sign-in$/);
+  expect(await page.evaluate((key) => localStorage.getItem(key), finishKey)).toBe(raw);
+});
+
+test("keyboard review locates each of two failed sets on the same exercise", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  await signInAndStartWorkout(page);
+  const card = page.getByTestId("current-exercise-card");
+  const log = page.getByTestId("active-log-set");
+  await context.setOffline(true);
+  for (const load of ["95", "100"]) {
+    await card.getByLabel("Total load").fill(load);
+    await card.getByRole("textbox", { name: "Reps", exact: true }).fill("8");
+    await log.click();
+    await dismissRestCockpit(page);
+    await expect(log).toBeEnabled();
+  }
+  const keys = await page.evaluate(() => {
+    const key = "workout-tracker:workout-set-outbox:v1";
+    const queue = JSON.parse(localStorage.getItem(key) ?? "{}") as {
+      entries: Array<{ clientKey: string; status: string; attemptCount: number;
+        lastAttemptAtISO: string; nextAttemptAtISO: string | null; lastError: string }>;
+    };
+    for (const entry of queue.entries) {
+      entry.status = "needs_attention";
+      entry.attemptCount = 1;
+      entry.lastAttemptAtISO = new Date().toISOString();
+      entry.nextAttemptAtISO = null;
+      entry.lastError = "Check this retained copy.";
+    }
+    localStorage.setItem(key, JSON.stringify(queue));
+    window.dispatchEvent(new Event("workout-set-outbox-change"));
+    return queue.entries.map((entry) => entry.clientKey);
+  });
+  expect(keys).toHaveLength(2);
+  const recovery = page.getByTestId("workout-recovery-status");
+  await expect(recovery.getByRole("button")).toHaveCount(2);
+  for (const index of [1, 0]) {
+    const review = recovery.getByRole("button", { name: new RegExp("Set " + (index + 1) + " failed") });
+    await review.focus();
+    await page.keyboard.press("Enter");
+    const target = page.locator("#retained-set-" + keys[index]);
+    await expect(target).toBeFocused();
+    await expect(target).toBeInViewport();
+    await expect.poll(() => target.evaluate((row) => {
+      const top = document.querySelector('[data-testid="active-workout-sticky-summary"]')
+        ?.getBoundingClientRect().bottom ?? 0;
+      const bottom = document.querySelector('[aria-label="Device save status"]')
+        ?.getBoundingClientRect().top ?? window.innerHeight;
+      const bounds = row.getBoundingClientRect();
+      return bounds.top >= top - 1 &&
+        (bounds.height > bottom - top - 20 || bounds.bottom <= bottom + 1);
+    })).toBe(true);
+  }
+  await context.setOffline(false);
+  await page.getByRole("complementary", { name: "Workout status" })
+    .getByRole("button", { name: /^(?:Review and finish workout|Finish workout)$/ }).click();
+  await confirmActiveWorkoutDiscard(page);
+  await expect(page).toHaveURL(/\/today$/);
+  workoutMayBeActive = false;
 });
 
 test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", async ({
@@ -3606,6 +3851,15 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
   await waitForHydratedReactChangeHandler(reps);
   await reps.fill("10");
   await expect(reps).toHaveValue("10");
+  // Malformed browser history and stale links must never replace a draft.
+  await page.evaluate(() => {
+    for (const fragment of ["#%E0%A4%A", "#set-entry-unknown-stale", ""]) {
+      window.history.replaceState(window.history.state, "", window.location.pathname + fragment);
+      window.dispatchEvent(new Event("hashchange"));
+    }
+  });
+  await expect(totalLoad).toHaveValue("80");
+  await expect(reps).toHaveValue("10");
   await currentSet.getByRole("radio", { name: /^Hard — RPE 8;/ }).check();
   await context.setOffline(true);
   await logSet.click();
@@ -3621,6 +3875,8 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
       }),
     )
     .toBe(1);
+  const recoveryStatus = page.getByTestId("workout-recovery-status");
+  await expect(recoveryStatus).toContainText("Reconnect to save");
   const retained = await page.evaluate(() => {
     const key = "workout-tracker:workout-set-outbox:v1";
     const envelope = JSON.parse(localStorage.getItem(key) ?? "null") as {
@@ -3656,6 +3912,10 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
     };
   });
 
+  const deviceCopy = page.locator(`#retained-set-${retained.clientKey}`);
+  await recoveryStatus.getByRole("button", { name: /Review .*Set 1 failed to save/ }).click();
+  await expect(deviceCopy).toBeFocused();
+  await expect(deviceCopy).toBeInViewport();
   await context.setOffline(false);
   const finishTrigger = page
     .getByRole("complementary", { name: "Workout status" })
@@ -3732,6 +3992,7 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
     .getByRole("button", { name: "Review device copy" })
     .click();
   await expect(finishRecovery).toHaveCount(0);
+  await expect(deviceCopy).toBeFocused();
   await expect(page).toHaveURL(
     new RegExp(`#exercise-${retained.sessionExerciseId}$`),
   );
@@ -3790,7 +4051,7 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
     }),
   ).toHaveAttribute(
     "href",
-    `/session/${retained.sessionId}#exercise-${retained.sessionExerciseId}`,
+    `/session/${retained.sessionId}#retained-set-${retained.clientKey}`,
   );
   await page.screenshot({
     path: testInfo.outputPath("failed-set-recovery-settings-145.png"),
@@ -3810,6 +4071,8 @@ test("opens failed-set recovery from Settings at 145 percent on iPhone WebKit", 
   await expect(
     page.locator(`#exercise-${retained.sessionExerciseId}`),
   ).toBeInViewport();
+  await expect(deviceCopy).toBeFocused();
+  await expect(deviceCopy).toBeInViewport();
   await page.goto("/settings");
   await page.reload();
   await expect(warning).toContainText("Sets need attention");
@@ -4149,5 +4412,14 @@ test("keeps first-time setup inside the same Repbook shell direction", async ({
     )
     .toBe(true);
   await expect(page.getByRole("heading", { name: "Profile" })).toBeVisible();
+  await expect(page.getByRole("slider", { name: "Session length" })).toBeVisible();
+  await expect(page.getByRole("slider", { name: "Workouts per week" })).toBeVisible();
+  const step = page.getByRole("navigation", { name: "Setup progress" })
+    .getByRole("link", { name: "Profile", exact: true });
+  await expect(step).toHaveAttribute("aria-current", "step");
+  expect((await step.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  const novice = page.getByRole("button", { name: "Novice", exact: true });
+  await novice.click();
+  await expect(novice).toHaveAttribute("aria-pressed", "true");
   expect(browserErrors).toEqual([]);
 });

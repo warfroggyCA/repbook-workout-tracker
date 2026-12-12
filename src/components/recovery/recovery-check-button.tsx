@@ -11,11 +11,15 @@ export function RecoveryCheckButton() {
 
   return (
     <Button
+      size="touch"
       variant="outline"
       disabled={pending}
       onClick={() =>
         startTransition(async () => {
-          const result = await runRecoveryChecks();
+          const result = await runRecoveryChecks().catch(() => ({
+            ok: false as const,
+            reason: "Refresh Recovery to check for results.",
+          }));
           if (!result.ok) {
             toast.error("Recovery checks did not finish", {
               description: result.reason,

@@ -17,7 +17,6 @@ import {
   discardHevyHistoryImport,
 } from "@/app/actions/hevy-import";
 import type { HistoryImportSummary } from "@/db/schema";
-import type { ImportBatchArchivePreview } from "@/services/archive";
 import type { LibraryExerciseOption } from "@/services/routine-import";
 import type {
   HevyExerciseReview,
@@ -45,7 +44,6 @@ type BatchOption = {
   filename: string;
   confirmedAtISO: string;
   summary: HistoryImportSummary;
-  archivePreview: ImportBatchArchivePreview | null;
 };
 
 type CustomDraft = {
@@ -779,34 +777,19 @@ function ImportedBatches({ batches }: { batches: BatchOption[] }) {
       <p className="text-sm font-medium">Imported Hevy batches</p>
       <div className="mt-2 flex flex-col gap-2">
         {batches.map((batch) => (
-          <div key={batch.id} className="flex flex-col gap-2 rounded-md bg-muted/30 p-2 sm:flex-row sm:items-center">
+          <div key={batch.id} role="group" aria-label={batch.filename} className="flex flex-col gap-2 rounded-md bg-muted/30 p-2 sm:flex-row sm:items-center">
             <div className="min-w-0 flex-1 text-xs">
               <p className="truncate font-medium">{batch.filename}</p>
               <p className="text-muted-foreground">{batch.summary.workouts} workouts · {batch.summary.sets} sets · imported {new Date(batch.confirmedAtISO).toLocaleDateString()}</p>
-              {batch.archivePreview && (
-                <p className="mt-1 leading-relaxed text-muted-foreground">
-                  Archive scope: {batch.archivePreview.workouts} active workouts · {batch.archivePreview.sessionExerciseGroups} exercise groups · {batch.archivePreview.exerciseOccurrences} exercises · {batch.archivePreview.sessionOccurrences} planned sets and warm-ups · {batch.archivePreview.sessionOccurrenceMutations} save confirmations · {batch.archivePreview.sets} active sets · {batch.archivePreview.reviewDecisions} reviewed source names · {batch.archivePreview.reviewedMappings} saved exercise matches · {batch.archivePreview.customExercises} saved custom exercises
-                  {batch.archivePreview.previouslyArchivedWorkouts > 0
-                    ? ` · ${batch.archivePreview.previouslyArchivedWorkouts} workouts already archived separately`
-                    : ""}
-                </p>
-              )}
             </div>
-            {batch.archivePreview && (
-              <ImportBatchArchiveButton
-                batchId={batch.id}
-                filename={batch.filename}
-                preview={batch.archivePreview}
-              />
-            )}
+            <ImportBatchArchiveButton batchId={batch.id} filename={batch.filename} />
           </div>
         ))}
       </div>
       {batches.length > 0 && (
         <p className="mt-2 text-xs text-muted-foreground">
-          Every batch archive first creates and verifies a new encrypted off-database
-          safety snapshot. The displayed scope is checked again inside the archive
-          operation; if it changed, nothing is archived.
+          Open Archive import to review the records first. Repbook checks the counts
+          again and verifies an encrypted backup before archiving.
         </p>
       )}
     </div>

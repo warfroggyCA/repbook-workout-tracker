@@ -318,6 +318,7 @@ describe("Live Coach driver row validation", () => {
   it("does not hide a malformed nested SQL row", async () => {
     const fakeDb = {
       execute: vi.fn().mockResolvedValue([{ user_row: [] }]),
+      transaction: (run: (tx: Db) => Promise<unknown>) => run(fakeDb),
     } as unknown as Db;
 
     await expect(

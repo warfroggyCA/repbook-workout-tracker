@@ -3,6 +3,8 @@ import { eq } from "drizzle-orm";
 import {
   aiParsingEvents,
   aiUsageEvents,
+  archiveOperationRecords,
+  auditLogs,
   coachingInsights,
   dataSnapshots,
   exercises,
@@ -18,6 +20,12 @@ import {
   completeAIUsage,
   runControlledStructuredGeneration,
 } from "@/services/ai-control";
+import {
+  createLiveCoachRetry,
+  listLiveCoachMessages,
+  markLiveCoachResponseFailed,
+  startLiveCoachTurn,
+} from "@/services/live-coaching";
 import { runPrivacyRetention } from "@/services/privacy-retention";
 import { activateProgramAtomically } from "@/services/program-activation";
 import { captureUserSnapshot } from "@/services/snapshot-capture";
@@ -527,6 +535,143 @@ describe("AI cost, concurrency, and privacy controls", () => {
     ).toBeDefined();
   });
 
+  it("rejects another owner and same-count changes to either cleanup collection", async () => {
+    const { db } = database;
+    const owner = await createUser("reviewed");
+    const other = await createUser("unrelated");
+    const [answer] = await db.insert(coachingInsights).values([owner, other].map(userId => ({
+      userId, kind: "qa", contentMd: "Original answer", dataDigest: { question: "Question" },
+    }))).returning();
+    const [input] = await db.insert(aiParsingEvents).values([owner, other].map(userId => ({
+      userId, scope: "log" as const, task: "log_parse", rawInput: "First draft",
+    }))).returning();
+    const first = await getAIHistoryArchivePreview(db, owner);
+    expect((await archiveAIHistory(db, other, first)).ok).toBe(false);
+    await db.update(coachingInsights).set({ contentMd: "Corrected answer" })
+      .where(eq(coachingInsights.id, answer.id));
+    expect((await archiveAIHistory(db, owner, first)).ok).toBe(false);
+    const second = await getAIHistoryArchivePreview(db, owner);
+    await db.update(aiParsingEvents).set({ rawInput: "Second draft" })
+      .where(eq(aiParsingEvents.id, input.id));
+    expect((await archiveAIHistory(db, owner, second)).ok).toBe(false);
+    expect(await db.$count(archiveOperationRecords)).toBe(0);
+    expect(await db.$count(auditLogs)).toBe(0);
+    const current = await getAIHistoryArchivePreview(db, owner);
+    expect(current).toMatchObject({ coachingInsights: 1, parsingInputs: 1 });
+    expect((await archiveAIHistory(db, owner, current)).ok).toBe(true);
+    expect((await archiveAIHistory(db, owner, current)).ok).toBe(false);
+    expect(await getAIHistoryArchivePreview(db, other)).toMatchObject({
+      coachingInsights: 1, parsingInputs: 1,
+    });
+  });
+
+  it("does not unarchive another owner's Coach row linked to the same operation", async () => {
+    const { db } = database;
+    const userId = await createUser("restore-owner");
+    const other = await createUser("restore-other");
+    await db.insert(coachingInsights).values({
+      userId, kind: "qa", contentMd: "Owner answer", dataDigest: {},
+    });
+    const result = await archiveAIHistory(db, userId, await getAIHistoryArchivePreview(db, userId));
+    if (!result.ok || !result.operationId) throw new Error("Missing archive.");
+    await db.insert(coachingInsights).values({
+      userId: other, kind: "qa", contentMd: "Separate answer", dataDigest: {},
+      archivedAt: NOW, archiveOperationId: result.operationId,
+    });
+    expect((await restoreArchiveOperation(db, userId, result.operationId)).ok).toBe(true);
+    expect(await getAIHistoryArchivePreview(db, userId)).toMatchObject({ coachingInsights: 1 });
+    expect(await getAIHistoryArchivePreview(db, other)).toMatchObject({ coachingInsights: 0 });
+  });
+
+  it("audits irreversible input-only cleanup without creating an empty restore operation", async () => {
+    const { db } = database;
+    const userId = await createUser("inputs-only");
+    await db.insert(coachingInsights).values({
+      userId, kind: "future_kind", contentMd: "Different workflow", dataDigest: { version: 1 },
+    });
+    await db.insert(aiParsingEvents).values({
+      userId, scope: "setup", task: "equipment_parse", rawInput: "",
+      ambiguities: [{ note: "Stored clarification" }],
+    });
+    const preview = await getAIHistoryArchivePreview(db, userId);
+    expect(preview).toMatchObject({ coachingInsights: 0, parsingInputs: 1 });
+    expect(await archiveAIHistory(db, userId, preview)).toMatchObject({ ok: true, operationId: null });
+    expect(await getArchiveList(db, userId, ["ai_history"])).toHaveLength(0);
+    expect(await db.$count(archiveOperationRecords)).toBe(0);
+    expect(await db.select().from(auditLogs)).toMatchObject([{
+      action: "ai_history.clear_inputs", causeRef: { rawInputsRedacted: 1 },
+    }]);
+    expect(await db.select().from(aiParsingEvents)).toMatchObject([{
+      rawRedactedAt: expect.any(Date), ambiguities: [],
+    }]);
+    expect(await db.select().from(coachingInsights)).toMatchObject([{
+      archivedAt: null, dataDigest: { version: 1 },
+    }]);
+  });
+
+  it("rolls back the archive and raw-input clear if the audit is missing", async () => {
+    const { db, client } = database;
+    const userId = await createUser("interrupted");
+    await db.insert(coachingInsights).values({
+      userId, kind: "manual_review", contentMd: "Durable review", dataDigest: {},
+    });
+    await db.insert(aiParsingEvents).values({
+      userId, scope: "import", task: "routine_parse", rawInput: "Draft routine",
+    });
+    const before = await getAIHistoryArchivePreview(db, userId);
+    await client.exec(`
+      CREATE FUNCTION omit_cleanup_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RETURN NULL; END; $$;
+      CREATE TRIGGER omit_cleanup BEFORE INSERT ON audit_logs
+        FOR EACH ROW WHEN (NEW.action = 'ai_history.archive')
+        EXECUTE FUNCTION omit_cleanup_audit();
+    `);
+    await expect(archiveAIHistory(db, userId, before)).rejects.toThrow("could not be verified");
+    expect(await getAIHistoryArchivePreview(db, userId)).toEqual(before);
+    expect(await getArchiveList(db, userId, ["ai_history"])).toHaveLength(0);
+    expect(await db.$count(archiveOperationRecords)).toBe(0);
+    expect(await db.select().from(aiParsingEvents)).toMatchObject([{
+      rawInput: "Draft routine", rawRedactedAt: null,
+    }]);
+  });
+
+  it("protects an active reply, refuses archived retries and resumes the same question after Undo", async () => {
+    const { db } = database;
+    const userId = await createUser("live");
+    const [{ id: sessionId }] = await db.insert(workoutSessions).values({
+      userId, status: "in_progress", startedAt: NOW, timezone: "UTC", localDate: "2026-07-13",
+    }).returning();
+    const input = {
+      sessionId, clientKey: crypto.randomUUID(), content: "How was that set?",
+      messageKind: "question" as const, inputMode: "text" as const,
+    };
+    const turn = await startLiveCoachTurn(db, userId, input);
+    const responseId = turn.pendingResponse!.id;
+    const pending = await getAIHistoryArchivePreview(db, userId);
+    await db.update(coachingInsights).set({
+      responseStatus: "generating", generationLeaseId: crypto.randomUUID(),
+      generationStartedAt: new Date(), generationLeaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(eq(coachingInsights.id, responseId));
+    const busy = await getAIHistoryArchivePreview(db, userId);
+    expect(busy.liveCoachBusy).toBe(true);
+    expect((await archiveAIHistory(db, userId, pending)).ok).toBe(false);
+    expect((await archiveAIHistory(db, userId, { ...busy, liveCoachBusy: false })).ok).toBe(false);
+    await db.update(coachingInsights).set({
+      responseStatus: "pending", generationLeaseId: null, generationLeaseExpiresAt: null,
+    }).where(eq(coachingInsights.id, responseId));
+    await markLiveCoachResponseFailed(db, userId, responseId, "Interrupted.");
+    const result = await archiveAIHistory(db, userId, await getAIHistoryArchivePreview(db, userId));
+    if (!result.ok || !result.operationId) throw new Error("Coach archive failed.");
+    await expect(startLiveCoachTurn(db, userId, input)).rejects.toThrow("could not be matched");
+    await expect(createLiveCoachRetry(db, userId, turn.userMessage.id)).rejects.toThrow("unavailable");
+    expect(await listLiveCoachMessages(db, userId, sessionId)).toHaveLength(0);
+    expect((await restoreArchiveOperation(db, userId, result.operationId)).ok).toBe(true);
+    expect(await listLiveCoachMessages(db, userId, sessionId)).toHaveLength(2);
+    const retried = await createLiveCoachRetry(db, userId, turn.userMessage.id);
+    expect(retried).toMatchObject({ responseStatus: "pending", replyToId: turn.userMessage.id });
+    expect((await startLiveCoachTurn(db, userId, input)).pendingResponse?.id).toBe(retried.id);
+  });
+
   it("lets the user archive, restore, and permanently delete the exact AI history scope", async () => {
     const userId = await createUser("ai-archive");
     await database.db.insert(coachingInsights).values([
@@ -559,10 +704,15 @@ describe("AI cost, concurrency, and privacy controls", () => {
       .returning();
 
     const preview = await getAIHistoryArchivePreview(database.db, userId);
-    expect(preview).toEqual({ coachingInsights: 2, parsingInputs: 1 });
+    expect(preview).toEqual({
+      coachingInsights: 2, parsingInputs: 1,
+      membershipDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      liveCoachBusy: false,
+    });
     const archived = await archiveAIHistory(database.db, userId, preview);
     expect(archived.ok).toBe(true);
     if (!archived.ok) throw new Error(archived.reason);
+    if (!archived.operationId) throw new Error("Missing Coach archive.");
     expect(
       await getArchiveList(database.db, userId, ["ai_history"]),
     ).toHaveLength(1);
@@ -597,6 +747,7 @@ describe("AI cost, concurrency, and privacy controls", () => {
     );
     expect(archiveAgain.ok).toBe(true);
     if (!archiveAgain.ok) throw new Error(archiveAgain.reason);
+    if (!archiveAgain.operationId) throw new Error("Missing Coach archive.");
     const deletePreview = await getPermanentDeletePreview(
       database.db,
       userId,

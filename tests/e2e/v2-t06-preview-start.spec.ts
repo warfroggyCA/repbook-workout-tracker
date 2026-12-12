@@ -143,6 +143,15 @@ test("keeps preview read-only and Start replay-safe with truthful active collisi
   page,
 }) => {
   const browserErrors: string[] = [];
+  const equipmentFailures: number[] = [];
+  // Include both tabs. A guidance read for an already discarded workout is
+  // stale even if the browser does not report the HTTP error in the console.
+  context.on("response", (response) => {
+    if (response.status() >= 400 &&
+        new URL(response.url()).pathname === "/api/session/equipment") {
+      equipmentFailures.push(response.status());
+    }
+  });
   const nextRscPrefetches = observeNextRscPrefetches(page, browserName);
   page.on("console", (message) => {
     if (message.type() === "error") browserErrors.push(message.text());
@@ -267,6 +276,13 @@ test("keeps preview read-only and Start replay-safe with truthful active collisi
   const second = await context.newPage();
   await signIn(second);
   const planned = page.getByRole("button", { name: "Train as planned", exact: true });
+  // A fresh sign-in closes the previous document, even for the same owner.
+  // Race the two starts only after both pages share the new sign-in.
+  await expect(page.getByRole("heading", {
+    name: "Your sign-in changed in another tab", exact: true,
+  })).toBeVisible();
+  await expect(planned).toHaveCount(0);
+  await page.goto("/today");
   await waitForHydratedServerAction(planned);
   const alternate = await openAlternatePreview(second, /Day C — Bench/);
   const requested = new Map<Page, string>([
@@ -297,6 +313,7 @@ test("keeps preview read-only and Start replay-safe with truthful active collisi
   await second.close();
   await discardActive(page);
   await nextRscPrefetches.settle();
+  expect(equipmentFailures).toEqual([]);
   const loadFailureCount = browserErrors.filter(
     (message) => message === "Load failed",
   ).length;

@@ -1,5 +1,11 @@
+import { watchDeviceSession } from "@/lib/device-session";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
+import {
+  enqueueOccurrenceMutationOutboxEntry,
+  markOccurrenceMutationNeedsAttention,
+  readOccurrenceMutationOutbox,
+} from "@/lib/occurrence-mutation-outbox";
 import { renderToStaticMarkup } from "react-dom/server";
 import { UnrecognizedActionError } from "next/dist/client/components/unrecognized-action-error";
 import {
@@ -119,6 +125,7 @@ const savedOccurrenceId = "60000000-0000-4000-8000-000000000001";
 
 describe("workout set outbox sync classification", () => {
   let storage: MemoryStorage;
+  let stopSession: () => void;
   let statusEvents: WorkoutSetOutboxClientEvent[];
 
   beforeEach(() => {
@@ -130,10 +137,7 @@ describe("workout set outbox sync classification", () => {
         (event as CustomEvent<WorkoutSetOutboxClientEvent>).detail,
       );
     });
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: events.dispatchEvent.bind(events),
-    });
+    vi.stubGlobal("window", Object.assign(events, { localStorage: storage }));
     vi.stubGlobal("navigator", {
       onLine: true,
       locks: {
@@ -156,13 +160,44 @@ describe("workout set outbox sync classification", () => {
     );
     actionMocks.logSet.mockReset();
     enqueueWorkoutSetOutboxEntry(storage, entry());
+    vi.stubGlobal("document", new EventTarget());
+    stopSession = watchDeviceSession(10, vi.fn());
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    stopSession();
+    vi.unstubAllGlobals();
+  });
+
+  it("delivers another workout while a prior skip blocks only its own workout", async () => {
+    const first = entry();
+    const skipKey = crypto.randomUUID();
+    expect(enqueueOccurrenceMutationOutboxEntry(storage, {
+      ownerId: first.ownerId, sessionId: first.sessionId, clientKey: skipKey,
+      occurrenceId: crypto.randomUUID(), expectedRevision: 1, label: "Synthetic skip",
+      operation: "skip", reason: "user_skipped", note: null,
+      createdAtISO: "2026-07-18T11:59:00.000Z",
+    }).ok).toBe(true);
+    expect(markOccurrenceMutationNeedsAttention(storage, skipKey, "Review skip").ok).toBe(true);
+    const second = {
+      ...first, clientKey: crypto.randomUUID(), sessionId: crypto.randomUUID(),
+      sessionExerciseId: crypto.randomUUID(), createdAtISO: "2026-07-18T12:01:00.000Z",
+    };
+    expect(enqueueWorkoutSetOutboxEntry(storage, second).ok).toBe(true);
+    actionMocks.logSet.mockResolvedValueOnce({
+      outcome: "saved", setId: savedSetId, occurrenceId: savedOccurrenceId, occurrenceRevision: 1,
+    });
+    await syncNextEntry(first.ownerId);
+    expect(actionMocks.logSet).toHaveBeenCalledOnce();
+    expect(actionMocks.logSet.mock.calls[0][0].clientKey).toBe(second.clientKey);
+    expect(readWorkoutSetOutbox(storage).entries.map(e => e.clientKey)).toEqual([first.clientKey]);
+    expect(readOccurrenceMutationOutbox(storage).entries[0].status).toBe("needs_attention");
+  });
 
   it("keeps recovery reachable in its own safe slot without fixing the trigger itself", () => {
     const snapshot = readWorkoutSetOutbox(storage);
     const html = renderToStaticMarkup(createElement(WorkoutSetOutboxTray, {
+      ownerId: entry().ownerId,
       entries: snapshot.entries,
       quarantined: [],
       storageError: null,
@@ -198,6 +233,7 @@ describe("workout set outbox sync classification", () => {
     });
     expect(storage.getItem("workout-tracker:workout-set-outbox:v1")).toBe(rawBefore);
     const html = renderToStaticMarkup(createElement(WorkoutSetOutboxTray, {
+      ownerId: entry().ownerId,
       entries: snapshot.entries,
       quarantined: [],
       storageError: null,
@@ -267,6 +303,7 @@ describe("workout set outbox sync classification", () => {
 
     const snapshot = readWorkoutSetOutbox(storage);
     const html = renderToStaticMarkup(createElement(WorkoutSetOutboxTray, {
+      ownerId: entry().ownerId,
       entries: snapshot.entries,
       quarantined: [],
       storageError: null,
@@ -276,7 +313,10 @@ describe("workout set outbox sync classification", () => {
     expect(html).not.toContain(">Retrying<");
   });
 
-  it("retains a stale-build set and stops retrying until the app reloads", async () => {
+  it.each([0, WORKOUT_SET_OUTBOX_MAX_AUTO_ATTEMPTS - 1])("replays a stale-build set after reload without spending a retry after %i failures", async (failures) => {
+    for (let i = 0; i < failures; i++) {
+      markWorkoutSetTransientFailure(storage, entry().clientKey, "Offline", new Date(0));
+    }
     actionMocks.logSet.mockRejectedValueOnce(
       new UnrecognizedActionError("old action"),
     );
@@ -285,7 +325,8 @@ describe("workout set outbox sync classification", () => {
     expect(readWorkoutSetOutbox(storage).entries[0]).toMatchObject({
       clientKey: entry().clientKey,
       status: "queued",
-      attemptCount: 1,
+      attemptCount: failures,
+      nextAttemptAtISO: null,
       lastError:
         "Repbook was updated. This set is safe on this device and will retry after you reload.",
     });
@@ -293,6 +334,13 @@ describe("workout set outbox sync classification", () => {
 
     await syncNextEntry(entry().ownerId);
     expect(actionMocks.logSet).toHaveBeenCalledOnce();
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
+    actionMocks.logSet.mockResolvedValueOnce({
+      outcome: "saved", setId: savedSetId, occurrenceId: savedOccurrenceId, occurrenceRevision: 1,
+    });
+    await syncNextEntry(entry().ownerId);
+    expect(actionMocks.logSet.mock.calls[1]).toEqual(actionMocks.logSet.mock.calls[0]);
+    expect(readWorkoutSetOutbox(storage).entries).toEqual([]);
   });
 
   it("releases a never-settling save and replays its exact identity only in a new document", async () => {
@@ -323,10 +371,7 @@ describe("workout set outbox sync classification", () => {
     expect(actionMocks.logSet).toHaveBeenCalledOnce();
 
     const nextEvents = new EventTarget();
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: nextEvents.dispatchEvent.bind(nextEvents),
-    });
+    vi.stubGlobal("window", Object.assign(nextEvents, { localStorage: storage }));
     actionMocks.logSet.mockResolvedValueOnce({
       outcome: "saved",
       setId: savedSetId,
@@ -637,10 +682,7 @@ describe("workout set outbox sync classification", () => {
         (event as CustomEvent<WorkoutSetOutboxClientEvent>).detail,
       );
     });
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      dispatchEvent: reloadedEvents.dispatchEvent.bind(reloadedEvents),
-    });
+    vi.stubGlobal("window", Object.assign(reloadedEvents, { localStorage: storage }));
     vi.stubGlobal("navigator", {
       onLine: true,
       locks: {

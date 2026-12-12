@@ -65,6 +65,7 @@ export function HistoryWorkspace({
   calendarDate,
   exerciseId,
   evidenceTier,
+  evidencePage,
   ownerToday,
   unit,
   testSessionCount,
@@ -72,7 +73,7 @@ export function HistoryWorkspace({
   activityArchivePreview,
 }: {
   patterns?: HistoryPattern[];
-  report: HistoryReport;
+  report: HistoryReport | null;
   activityReport: ActivityReport | null;
   calendarRecords: HistoryCalendarRecord[] | null;
   range: HistoryRangeKey;
@@ -82,6 +83,7 @@ export function HistoryWorkspace({
   calendarDate: string | null;
   exerciseId: string | null;
   evidenceTier: HistoryExerciseEvidenceTier;
+  evidencePage?: HistoryContext["evidencePage"];
   ownerToday: string;
   unit: string;
   testSessionCount: number;
@@ -99,18 +101,23 @@ export function HistoryWorkspace({
     calendarDate,
     exerciseId,
     evidenceTier,
+    evidencePage,
   };
   return (
     <main
       data-ui-core-surface="history"
       className="athlete-workflow mx-auto flex max-w-6xl flex-col gap-5 p-4 sm:p-6 lg:p-8"
     >
-      <header className="flex min-w-0 flex-col gap-5">
+      <header className="@container flex min-w-0 flex-col gap-5">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <h1 className="ui-page-title">History</h1>
           <div className="flex flex-wrap gap-2 sm:justify-end">
-            <Button render={<Link href="/activity/new" />} nativeButton={false}>
-              <Footprints className="size-4" aria-hidden="true" />
+            <Button
+              render={<Link href="/activity/new" />}
+              nativeButton={false}
+              className="min-h-11"
+            >
+              <Footprints className="hidden size-4 @min-[15rem]:block" aria-hidden="true" />
               Record activity
             </Button>
             <HistoryMoreMenu
@@ -132,7 +139,7 @@ export function HistoryWorkspace({
         <nav
           aria-label="History views"
           data-ui-surface="inset"
-          className="ui-surface grid grid-cols-3 gap-1 p-1"
+          className="ui-surface @container grid grid-cols-3 gap-1 p-1"
         >
           {viewOptions.map((option) => {
             const Icon = option.icon;
@@ -152,14 +159,14 @@ export function HistoryWorkspace({
                 prefetch={false}
                 aria-current={selected ? "page" : undefined}
                 className={cn(
-                  "flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-center text-xs font-medium transition-shadow sm:text-sm",
+                  "flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl py-2 text-center text-xs font-medium transition-shadow @min-[18rem]:px-1 sm:text-sm",
                   selected
                     ? "bg-primary text-primary-foreground shadow-sm"
                     : "text-muted-foreground hover:bg-muted hover:text-foreground",
                 )}
               >
-                <Icon className="size-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{option.label}</span>
+                <Icon className="hidden size-4 shrink-0 @min-[18rem]:block" aria-hidden="true" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{option.label}</span>
               </Link>
             );
           })}
@@ -180,7 +187,6 @@ export function HistoryWorkspace({
 
       {view === "calendar" && calendarRecords && (
         <HistoryCalendarWorkspace
-          report={report}
           records={calendarRecords}
           context={{ ...context, calendarView }}
           calendarDate={calendarDate}
@@ -193,7 +199,7 @@ export function HistoryWorkspace({
         <HistoryPatterns patterns={patterns} context={context} />
       )}
 
-      {view === "insights" && activityReport && (
+      {view === "insights" && report && activityReport && (
         <HistoryInsightsWorkspace
           report={report}
           activityReport={activityReport}
@@ -204,7 +210,7 @@ export function HistoryWorkspace({
         />
       )}
 
-      {view === "exercises" && (
+      {view === "exercises" && report && (
         <HistoryExercisesWorkspace
           report={report}
           context={context}

@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { observeEquipmentReads } from "../helpers/equipment-read-cancellations";
 import {
   installNextDevelopmentRefreshControl,
   waitForEquipmentSelectionsToSettle,
@@ -79,6 +80,7 @@ test("keeps new Stage 3 controls usable at the saved iPhone calibration", async 
 }) => {
   const browserErrors: string[] = [];
   const requestFailures: string[] = [];
+  const equipmentReads = observeEquipmentReads(page);
   const httpErrors: string[] = [];
   page.on("pageerror", (error) => browserErrors.push(error.message));
   page.on("console", (message) => {
@@ -90,6 +92,7 @@ test("keeps new Stage 3 controls usable at the saved iPhone calibration", async 
     }
   });
   page.on("requestfailed", (request) => {
+    if (equipmentReads.deferEarlyAbort(request)) return;
     requestFailures.push(
       `${request.method()} ${request.url()} — ${request.failure()?.errorText ?? "failed"}`,
     );
@@ -179,6 +182,7 @@ test("keeps new Stage 3 controls usable at the saved iPhone calibration", async 
   await start.click();
   await expect(page).toHaveURL(/\/session\/[0-9a-f-]+$/);
   await waitForEquipmentSelectionsToSettle(page);
+  await equipmentReads.confirmSettledStart();
   const sessionUrl = page.url();
 
   const statusBar = page.getByRole("complementary", { name: "Workout status" });
@@ -466,6 +470,7 @@ test("keeps new Stage 3 controls usable at the saved iPhone calibration", async 
   }
 
   expect(browserErrors.filter((message) => message !== "NEXT_REDIRECT")).toEqual([]);
+  expect(await equipmentReads.unreplacedAborts()).toBe(0);
   expect(
     requestFailures.filter((failure) => !isExpectedFrameworkCancellation(failure)),
   ).toEqual([]);

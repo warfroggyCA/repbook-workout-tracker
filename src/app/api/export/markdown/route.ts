@@ -1,5 +1,6 @@
 import { withTrainingReviewInstructions } from "@/lib/llm-training-report";
 import { getDb } from "@/db";
+import { withConsistentRead } from "@/db/transaction";
 import { parseMarkdownExportRequest } from "@/lib/export-request";
 import { sensitiveResponse } from "@/lib/http-security";
 import { getRouteUser } from "@/lib/route-auth";
@@ -17,7 +18,8 @@ export async function GET(request: Request) {
     return sensitiveResponse("Invalid export request", { status: 400 });
   }
   const { weeks, download } = parsed;
-  const since = sinceDate(weeks)!;
+  const now = new Date();
+  const since = sinceDate(weeks, now)!;
 
   const db = await getDb();
   const controlled = await runExpensiveOperation(
@@ -25,12 +27,17 @@ export async function GET(request: Request) {
     user.id,
     "export",
     async () => {
-      const digest = await buildTrainingDigest(db, user.id, since);
+      const digest = await withConsistentRead(db, (tx) =>
+        buildTrainingDigest(tx, user.id, since, now)
+      );
       const brief = withTrainingReviewInstructions(renderCoachingBrief(digest));
       await recordExport(db, user.id, "markdown", { weeks });
       return { brief, reportDate: digest.range.untilLocalDate };
     }
-  );
+  ).catch(() => null);
+  if (!controlled) {
+    return sensitiveResponse("The training brief could not be prepared. Try again.", { status: 503 });
+  }
   if (!controlled.ok) {
     return sensitiveResponse(controlled.reason, {
       status: 429,

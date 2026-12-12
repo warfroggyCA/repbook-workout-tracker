@@ -10,6 +10,8 @@ import {
   archiveCompletedSetRecord,
   archiveImportBatchRecord,
   archiveWorkoutRecord,
+  getImportBatchArchivePreview,
+  getWorkoutArchivePreview,
   restoreArchiveOperation,
 } from "@/services/archive";
 import {
@@ -300,6 +302,7 @@ describe("Archive-only permanent deletion", () => {
       sessionId,
       sessionExerciseId,
       setId,
+      painId,
       groupId,
       occurrenceId,
       mutationId,
@@ -337,42 +340,192 @@ describe("Archive-only permanent deletion", () => {
     );
     expect(grant.ok).toBe(true);
     if (!grant.ok) throw new Error(grant.reason);
-    expect(
-      await getValidPermanentDeleteGrant(db, userId, first.operationId, grant.token)
-    ).toBeUndefined();
-    expect(
-      await authenticatePermanentDeleteGrant(
-        db,
-        userId,
-        grant.token,
-        "github",
-        new Date(requestedAt.getTime() - 1000)
+    const checkedAt = new Date(requestedAt.getTime() + 1_000);
+    const session = { lastProviderSignInAt: checkedAt.getTime(), lastAuthProvider: "github" };
+    const currentGrant = (operationId: string, signIn = session) => getValidPermanentDeleteGrant(
+      db, userId, operationId, grant.token, signIn, new Date(checkedAt.getTime() + 2_000)
+    );
+    const authenticate = (operationId: string, when: Date) => authenticatePermanentDeleteGrant(
+      db, userId, operationId, grant.token, "github", when, checkedAt
+    );
+    expect(await currentGrant(first.operationId)).toBeUndefined();
+    expect(await authenticate(first.operationId, new Date(requestedAt.getTime() - 1_000)))
+      .toMatchObject({ ok: false });
+    expect(await authenticate(first.operationId, new Date(checkedAt.getTime() + 1_000)))
+      .toMatchObject({ ok: false });
+    // A different callback in another tab cannot approve this operation.
+    expect(await authenticate(second.operationId, checkedAt)).toMatchObject({ ok: false });
+    expect(await currentGrant(first.operationId)).toBeUndefined();
+    expect(await authenticate(first.operationId, checkedAt))
+      .toMatchObject({ ok: true, operationId: first.operationId });
+    expect(await currentGrant(first.operationId)).toBeDefined();
+    expect(await currentGrant(second.operationId)).toBeUndefined();
+    expect(await currentGrant(first.operationId, { ...session, lastAuthProvider: "dev-login" }))
+      .toBeUndefined();
+    expect(await currentGrant(first.operationId, { ...session, lastProviderSignInAt: checkedAt.getTime() + 1 }))
+      .toBeUndefined();
+    expect(await authenticate(first.operationId, checkedAt)).toMatchObject({ ok: false });
+  });
+
+  it("protects unrelated Coach and Review records when prose mentions a member ID", async () => {
+    const { activityId, operationId } = await archivedActivity();
+    const now = new Date();
+    const grant = await createPermanentDeleteGrant(db, userId, operationId, "dev-login", now, now);
+    if (!grant.ok) throw new Error(grant.reason);
+    await db.insert(schema.coachingInsights).values({
+      userId, kind: "qa", contentMd: "Saved answer",
+      dataDigest: { question: `How does ${activityId} compare?` },
+    });
+    const [recommendation] = await db.insert(schema.recommendations).values({
+      userId, source: "rule", status: "rejected",
+      payload: { kind: "hold", templateExerciseId: crypto.randomUUID(), reason: "test" },
+      reason: "Independent recommendation",
+      evidence: { signals: { quotedIdentifier: activityId }, sessionIds: [activityId] },
+      decidedAt: new Date(),
+    }).returning();
+    await db.insert(schema.userDecisions).values({
+      recommendationId: recommendation.id, decision: "reject",
+    });
+    const preview = await getPermanentDeletePreview(db, userId, operationId);
+    expect(preview?.deleteCounts).toMatchObject({
+      healthActivities: 1, coachingInsights: 0, recommendations: 0, userDecisions: 0,
+    });
+    expect(preview?.blockers).toContainEqual(expect.objectContaining({ key: "unconfirmed_archive_links" }));
+    expect(await createPermanentDeleteGrant(db, userId, operationId, "dev-login", now, now))
+      .toMatchObject({ ok: false });
+    expect(await permanentlyDeleteArchiveOperation(
+      db, userId, operationId, grant.token, PERMANENT_DELETE_CONFIRMATION,
+      await verifiedSafetySnapshot(operationId),
+    )).toMatchObject({ ok: false, reason: "Linked Archive records changed. Review the updated preview first." });
+    expect(await db.select().from(schema.coachingInsights)).toHaveLength(1);
+    expect(await db.select().from(schema.recommendations)).toHaveLength(1);
+    expect(await db.select().from(schema.userDecisions)).toHaveLength(1);
+    expect(await db.select().from(schema.healthActivities)).toHaveLength(1);
+    expect(await db.select().from(schema.permanentDeleteGrants)).toMatchObject([{ consumedAt: null }]);
+  });
+
+  it("rejects equal-count Coach swaps and old count-only grants before deleting verified links", async () => {
+    const { sessionId, setId, painId, operationId } = await archivedWorkout();
+    const [other] = await db.insert(schema.users).values({ email: "another-owner@example.com" }).returning();
+    const [linked, replacement, otherInsight] = await db.insert(schema.coachingInsights).values([
+      { userId, kind: "qa", contentMd: "Linked", dataDigest: { sessionId } },
+      { userId, kind: "qa", contentMd: "Independent", dataDigest: {} },
+      { userId: other.id, kind: "qa", contentMd: "Other owner", dataDigest: { sessionId } },
+    ]).returning();
+    for (const ids of [{ sessionIds: [sessionId] }, { setIds: [setId] }, { painLogIds: [painId] }]) {
+      await db.insert(schema.recommendations).values({
+        userId, status: "rejected", source: "rule",
+        payload: { kind: "hold", templateExerciseId: crypto.randomUUID(), reason: "test" },
+        reason: "Exact typed link", evidence: { signals: {}, ...ids }, decidedAt: new Date(),
+      });
+    }
+    const now = new Date();
+    const issue = async () => {
+      const result = await createPermanentDeleteGrant(db, userId, operationId, "dev-login", now, now);
+      if (!result.ok) throw new Error(result.reason);
+      return result;
+    };
+    const first = await issue();
+    expect(first.preview.deleteCounts).toMatchObject({ recommendations: 4, coachingInsights: 2 });
+    await db.update(schema.coachingInsights).set({ dataDigest: {} }).where(eq(schema.coachingInsights.id, linked.id));
+    await db.update(schema.coachingInsights).set({ dataDigest: { sessionId } }).where(eq(schema.coachingInsights.id, replacement.id));
+    const updated = await getPermanentDeletePreview(db, userId, operationId);
+    expect(updated?.deleteCounts).toEqual(first.preview.deleteCounts);
+    expect(updated?.blockers).toEqual([]);
+    const snapshotId = await verifiedSafetySnapshot(operationId);
+    const remove = (token: string) => permanentlyDeleteArchiveOperation(
+      db, userId, operationId, token, PERMANENT_DELETE_CONFIRMATION, snapshotId,
+    );
+    expect(await getValidPermanentDeleteGrant(db, userId, operationId, first.token, {
+      lastAuthProvider: "dev-login", lastProviderSignInAt: now.getTime(),
+    })).toBeUndefined();
+    expect(await remove(first.token)).toMatchObject({ ok: false });
+    const legacy = await issue();
+    await client.query("UPDATE permanent_delete_grants SET preview = preview - 'scopeDigest' WHERE operation_id = $1", [operationId]);
+    expect(await remove(legacy.token)).toMatchObject({ ok: false });
+    expect(await db.select().from(schema.permanentDeleteGrants)).toMatchObject([
+      { consumedAt: null }, { consumedAt: null },
+    ]);
+    const current = await issue();
+    expect(await remove(current.token)).toMatchObject({ ok: true });
+    expect(await db.select().from(schema.recommendations)).toHaveLength(0);
+    const remaining = await db.select().from(schema.coachingInsights);
+    expect(remaining.map((row) => row.id).sort()).toEqual([linked.id, otherInsight.id].sort());
+  });
+
+  it("refuses both an uncounted Coach cascade and malformed legacy derived members", async () => {
+    const { sessionId, progressionJobId, operationId } = await archivedWorkout();
+    const [silent] = await db.insert(schema.coachingInsights).values({
+      userId, kind: "qa", sessionId, contentMd: "Silent cascade", dataDigest: {},
+    }).returning();
+    const check = async () => {
+      const preview = await getPermanentDeletePreview(db, userId, operationId);
+      expect(preview?.blockers).toContainEqual(expect.objectContaining({ key: "unconfirmed_archive_links" }));
+    };
+    await check();
+    await db.update(schema.coachingInsights).set({ sessionId: null }).where(eq(schema.coachingInsights.id, silent.id));
+    // Job provenance remains authoritative without duplicate evidence arrays.
+    await db.update(schema.recommendations).set({ evidence: { signals: {} } })
+      .where(eq(schema.recommendations.progressionJobId, progressionJobId));
+    expect((await getPermanentDeletePreview(db, userId, operationId))?.blockers).toEqual([]);
+    // Reproduce old archives independently of the current Archive writer.
+    // JSONB '?' used to admit both a scalar UUID and an object key.
+    await client.query(`
+      WITH legacy AS (
+        INSERT INTO recommendations (
+          user_id, status, source, payload, reason, evidence, archived_at, archive_operation_id
+        ) SELECT $1, 'rejected', 'rule', '{}', 'Malformed link',
+                 jsonb_build_object('sessionIds', value), now(), $3
+          FROM (VALUES (to_jsonb($2::text)), (jsonb_build_object($2::text, true))) AS malformed(value)
+        RETURNING id
       )
-    ).toMatchObject({ ok: false });
-    expect(
-      await authenticatePermanentDeleteGrant(
-        db,
-        userId,
-        grant.token,
-        "github",
-        new Date(requestedAt.getTime() + 1000)
-      )
-    ).toMatchObject({ ok: true, operationId: first.operationId });
-    expect(
-      await getValidPermanentDeleteGrant(db, userId, first.operationId, grant.token)
-    ).toBeDefined();
-    expect(
-      await getValidPermanentDeleteGrant(db, userId, second.operationId, grant.token)
-    ).toBeUndefined();
-    expect(
-      await authenticatePermanentDeleteGrant(
-        db,
-        userId,
-        grant.token,
-        "github",
-        new Date(requestedAt.getTime() + 2000)
-      )
-    ).toMatchObject({ ok: false });
+      INSERT INTO archive_operation_records (
+        user_id, operation_id, entity_type, entity_id, relationship_role, parent_entity_type, parent_entity_id
+      ) SELECT $1, $3, 'recommendation', id::text, 'derived', 'workout_session', $2 FROM legacy
+    `, [userId, sessionId, operationId]);
+    await check();
+    expect((await getPermanentDeletePreview(db, userId, operationId))?.deleteCounts.recommendations).toBe(1);
+  });
+
+  it("only archives recommendations linked by a real session array or a progression job", async () => {
+    const [{ id }] = await db.insert(schema.workoutSessions).values({
+      userId, templateName: "Array links", status: "completed",
+      startedAt: new Date("2026-07-02T12:00:00Z"), finishedAt: new Date("2026-07-02T13:00:00Z"),
+      timezone: "America/Toronto", localDate: "2026-07-02", source: "manual",
+    }).returning();
+    await client.query(`
+      INSERT INTO recommendations (user_id, status, source, payload, reason, evidence)
+      SELECT $1, 'rejected', 'rule', '{}', label, jsonb_build_object('sessionIds', value)
+      FROM (VALUES
+        ('scalar', to_jsonb($2::text)), ('object', jsonb_build_object($2::text, true)),
+        ('array', jsonb_build_array($2::text))
+      ) AS cases(label, value)
+    `, [userId, id]);
+    expect(await getWorkoutArchivePreview(db, userId, id)).toMatchObject({ recommendations: 1 });
+    const operation = await archiveWorkoutRecord(db, userId, id);
+    if (!operation.ok) throw new Error(operation.reason);
+    const rows = await db.select().from(schema.recommendations);
+    expect(rows.filter((r) => r.archiveOperationId).map((r) => r.reason)).toEqual(["array"]);
+    expect((await getPermanentDeletePreview(db, userId, operation.operationId))?.blockers)
+      .toContainEqual(expect.objectContaining({ key: "unconfirmed_archive_links" }));
+  });
+
+  it("checks the actual workout owner even when the Archive member names the right account", async () => {
+    const { operationId } = await archivedActivity();
+    const [other] = await db.insert(schema.users).values({ email: "different-owner@example.com" }).returning();
+    const [session] = await db.insert(schema.workoutSessions).values({
+      userId: other.id, templateName: "Independent workout", status: "completed",
+      startedAt: new Date("2026-07-01T12:00:00Z"), finishedAt: new Date("2026-07-01T13:00:00Z"),
+      timezone: "America/Toronto", localDate: "2026-07-01",
+    }).returning();
+    const [note] = await db.insert(schema.sessionNotes).values({ sessionId: session.id, text: "Keep" }).returning();
+    await db.insert(schema.archiveOperationRecords).values({
+      userId, operationId, entityType: "session_note", entityId: note.id, relationshipRole: "linked",
+    });
+    expect((await getPermanentDeletePreview(db, userId, operationId))?.blockers)
+      .toContainEqual(expect.objectContaining({ key: "unconfirmed_archive_links" }));
+    expect(await createPermanentDeleteGrant(db, userId, operationId, "dev-login", new Date()))
+      .toMatchObject({ ok: false });
   });
 
   it("permanently deletes an activity and its versions while preserving audit evidence", async () => {
@@ -401,6 +554,12 @@ describe("Archive-only permanent deletion", () => {
       recordVersions: 1,
     });
     const snapshotId = await verifiedSafetySnapshot(operationId);
+    const other = await archivedActivity();
+    const wrongCopy = await verifiedSafetySnapshot(other.operationId);
+    expect(await permanentlyDeleteArchiveOperation(
+      db, userId, operationId, grant.token, PERMANENT_DELETE_CONFIRMATION, wrongCopy,
+    )).toMatchObject({ ok: false, reason: expect.stringContaining("safety copy") });
+    expect(await db.select().from(schema.permanentDeleteGrants)).toMatchObject([{ consumedAt: null }]);
     const deleted = await permanentlyDeleteArchiveOperation(
       db,
       userId,
@@ -516,7 +675,10 @@ describe("Archive-only permanent deletion", () => {
       snapshotId,
       "workout_sessions"
     );
-    expect(failed).toMatchObject({ ok: false });
+    expect(failed).toMatchObject({
+      ok: false, reason: expect.stringContaining("couldn’t confirm the deletion"),
+    });
+    expect(JSON.stringify(failed)).not.toContain("Injected");
     expect(
       await db.query.workoutSessions.findFirst({
         where: eq(schema.workoutSessions.id, sessionId),
@@ -819,7 +981,9 @@ describe("Archive-only permanent deletion", () => {
       weightUnit: "lb",
       reps: 8,
     });
-    const archived = await archiveImportBatchRecord(db, userId, batchId);
+    const batchPreview = await getImportBatchArchivePreview(db, userId, batchId);
+    if (!batchPreview) throw new Error("Missing batch preview.");
+    const archived = await archiveImportBatchRecord(db, userId, batchId, batchPreview);
     if (!archived.ok) throw new Error(archived.reason);
     const preview = await getPermanentDeletePreview(
       db,

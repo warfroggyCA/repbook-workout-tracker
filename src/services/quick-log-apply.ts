@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
 import { aiParsingEvents, exercises } from "@/db/schema";
+import { WORKOUT_CALENDAR_UNAVAILABLE, workoutCalendarAgreesSql } from "@/services/workout-calendar-guard";
 import {
   RPE_HINT_VALUES,
   storedLogParseSchema,
@@ -30,6 +31,7 @@ export type ApplyQuickLogData = {
 export type QuickLogCheckpoint = (boundary: string) => void | Promise<void>;
 
 export type QuickLogApplyDependencies = {
+  now?: () => Date;
   checkpoint?: QuickLogCheckpoint;
   /** Test-only database failure injection. Any non-null value aborts the statement. */
   failureAt?: string;
@@ -57,6 +59,14 @@ type PreparedQuickLogEntry = {
 
 async function findParsingEvent(db: Db, userId: string, parsingEventId: string) {
   return db.query.aiParsingEvents.findFirst({
+    // Keep the database clock and its full precision. The claim below checks
+    // this timezone again before it can create a standalone workout.
+    extras: {
+      profileTimezone: sql<string | null>`(
+        SELECT timezone FROM user_profiles WHERE user_id = ${userId}::uuid
+      )`.as("profile_timezone"),
+      requestedAt: sql<string>`to_jsonb(now()) #>> '{}'`.as("requested_at"),
+    },
     where: and(
       eq(aiParsingEvents.id, parsingEventId),
       eq(aiParsingEvents.userId, userId),
@@ -238,6 +248,8 @@ export async function applyQuickLogToDatabase(
   });
 
   await checkpoint("quick-log-ready");
+  const instant = dependencies.now?.().toISOString() ?? event.requestedAt;
+  const calendarAgrees = workoutCalendarAgreesSql(instant, event.profileTimezone);
   const query = sql`
     WITH prepared AS MATERIALIZED (
       SELECT value
@@ -259,13 +271,17 @@ export async function applyQuickLogToDatabase(
       SELECT
         coalesce((SELECT id FROM active_session), ${candidateSessionId}::uuid) AS session_id,
         EXISTS (SELECT 1 FROM active_session) AS appending,
-        profile.timezone
+        profile.timezone,
+        EXISTS (SELECT 1 FROM active_session) OR (
+          profile.timezone = ${event.profileTimezone}::text AND ${calendarAgrees}
+        ) AS calendar_agrees
       FROM profile
     ), eligible AS MATERIALIZED (
       SELECT event.id
       FROM ai_parsing_events event
       CROSS JOIN target
       WHERE event.id = ${input.parsingEventId}::uuid
+        AND target.calendar_agrees
         AND event.user_id = ${userId}::uuid
         AND event.scope = 'log'
         AND event.confirmed = false
@@ -324,10 +340,10 @@ export async function applyQuickLogToDatabase(
         'Quick log',
         'completed',
         'tracker',
-        now(),
-        now(),
+        ${instant}::timestamptz,
+        ${instant}::timestamptz,
         claimed.timezone,
-        timezone(claimed.timezone, now())::date,
+        timezone(claimed.timezone, ${instant}::timestamptz)::date,
         ${SESSION_COMPLETION_SEMANTICS_VERSION}::integer,
         'completed_without_prescription',
         NULL::text
@@ -335,7 +351,8 @@ export async function applyQuickLogToDatabase(
       WHERE NOT claimed.appending
       RETURNING id
     ), ready_session AS MATERIALIZED (
-      SELECT claimed.session_id
+      SELECT claimed.session_id,
+        CASE WHEN claimed.appending THEN now() ELSE ${instant}::timestamptz END AS logged_at
       FROM claimed
       WHERE claimed.appending OR EXISTS (SELECT 1 FROM created_session)
     ), base_order AS MATERIALIZED (
@@ -371,7 +388,7 @@ export async function applyQuickLogToDatabase(
       INSERT INTO completed_sets (
         id, session_exercise_id, set_no, weight, weight_unit, reps, rpe,
         metric_type, performed_semantics_version, performed_load_type,
-        performed_load_semantics
+        performed_load_semantics, logged_at
       )
       SELECT
         (set_item.value->>'id')::uuid,
@@ -384,7 +401,8 @@ export async function applyQuickLogToDatabase(
         (item.value->>'metricType')::metric_type,
         1,
         definition.load_type,
-        definition.load_semantics
+        definition.load_semantics,
+        (SELECT logged_at FROM ready_session)
       FROM prepared item
       JOIN inserted_exercises
         ON inserted_exercises.id = (item.value->>'sessionExerciseId')::uuid
@@ -432,7 +450,7 @@ export async function applyQuickLogToDatabase(
         exercise.skip_reason::text,
         ${OCCURRENCE_RESOLUTION_SEMANTICS_VERSION}::integer,
         exercise.skip_reason::text,
-        now(),
+        (SELECT logged_at FROM ready_session),
         (item.value->>'index')::integer,
         0
       FROM inserted_exercises exercise
@@ -526,9 +544,9 @@ export async function applyQuickLogToDatabase(
       CROSS JOIN write_counts counts
       RETURNING id
     )
-    SELECT claimed.session_id
-    FROM claimed
-    WHERE EXISTS (SELECT 1 FROM recorded_audit)
+    SELECT target.calendar_agrees, claimed.session_id
+    FROM target
+    LEFT JOIN claimed ON EXISTS (SELECT 1 FROM recorded_audit)
   `;
 
   const row = resultRows(await db.execute(query))[0];
@@ -543,6 +561,7 @@ export async function applyQuickLogToDatabase(
   if (latest?.confirmed && latest.resultSessionId) {
     return { ok: true, sessionId: latest.resultSessionId };
   }
+  if (row?.calendar_agrees === false) return { ok: false, reason: WORKOUT_CALENDAR_UNAVAILABLE };
   return {
     ok: false,
     reason:

@@ -1,9 +1,11 @@
 "use client";
 
 import { deliverNextWorkoutCommand } from "@/lib/workout-command-queue";
+import { matchesDeviceSave } from "@/lib/device-save-recovery";
 import { createContextualNoteAction } from "@/app/actions/contextual-notes";
 import {
   getContextualNoteOutboxSnapshot,
+  deferContextualNoteForUpdate,
   markContextualNoteOutboxNeedsAttention,
   markContextualNoteOutboxSyncing,
   markContextualNoteOutboxTransientFailure,
@@ -22,7 +24,8 @@ import {
 } from "@/lib/deployment-recovery";
 
 type ContextualNoteSaveAction = (
-  input: ContextualNoteOutboxEntry["payload"]
+  input: ContextualNoteOutboxEntry["payload"],
+  expectedOwnerId: string,
 ) => Promise<unknown>;
 
 type ParsedSaveResult =
@@ -62,7 +65,7 @@ export async function syncContextualNoteEntry(
   original: ContextualNoteOutboxEntry,
   save: ContextualNoteSaveAction = createContextualNoteAction
 ) {
-  if (deploymentRecoveryRequired()) return;
+  if (original.ownerId !== ownerId || deploymentRecoveryRequired()) return;
   // Without Web Locks, a second tab could race this read-modify-write drain and
   // delete or overwrite a different queued note. Keep the device copy intact.
   if (typeof navigator === "undefined" || !navigator.locks) return;
@@ -70,12 +73,11 @@ export async function syncContextualNoteEntry(
   if (activeSyncs.has(activeKey)) return;
   activeSyncs.add(activeKey);
   try {
-    await deliverNextWorkoutCommand(ownerId, command => command.kind === "note" && command.entry.clientKey === original.clientKey, async () => {
+    await deliverNextWorkoutCommand(ownerId, command => command.kind === "note" && command.entry.clientKey === original.clientKey, async (_, canDispatch) => {
       const entry = await withContextualNoteOutboxLock(() => {
+        if (!canDispatch() || !matchesDeviceSave({ kind: "note", entry: original })) return;
         let entry = getContextualNoteOutboxSnapshot(ownerId).entries.find(
-          (candidate) =>
-            candidate.clientKey === original.clientKey &&
-            candidate.payloadHash === original.payloadHash
+          (candidate) => candidate.clientKey === original.clientKey,
         );
         if (!entry || entry.status === "needs_attention") return;
 
@@ -113,17 +115,32 @@ export async function syncContextualNoteEntry(
         if (!syncing.ok || !syncing.entry) return;
         return syncing.entry;
       });
-      if (!entry) return;
+      if (!entry || !canDispatch()) return;
       const mutate = (mutation: Parameters<typeof mutateUnlocked>[1]) =>
-        withContextualNoteOutboxLock(() => mutateUnlocked(ownerId, mutation));
+        withContextualNoteOutboxLock(() =>
+          matchesDeviceSave({ kind: "note", entry })
+            ? mutateUnlocked(ownerId, mutation)
+            : { ok: false as const, reason: "The saved note changed. Review it before continuing." },
+        );
 
       let rawResult: unknown;
       try {
-        rawResult = await withDocumentActionDeadline(save(entry.payload));
+        rawResult = await withDocumentActionDeadline(save(entry.payload, entry.ownerId));
       } catch (error) {
         const timedOut = isDocumentActionTimeout(error);
         if (timedOut) reportDocumentActionTimeout();
-        const deploymentMismatch = timedOut || reportDeploymentMismatch(error);
+        if (!timedOut && reportDeploymentMismatch(error)) {
+          await mutate((storage) =>
+            deferContextualNoteForUpdate(
+              storage,
+              ownerId,
+              entry.clientKey,
+              entry.payloadHash,
+              "Repbook was updated. This note is safe on this device and will retry after you reload.",
+            )
+          );
+          return;
+        }
         await mutate((storage) =>
           markContextualNoteOutboxTransientFailure(
             storage,
@@ -132,8 +149,6 @@ export async function syncContextualNoteEntry(
             entry!.payloadHash,
             timedOut
               ? "Repbook did not confirm this note in time. It is safe on this device. Reload and retry safely."
-              : deploymentMismatch
-              ? "Repbook was updated. This note is safe on this device and will retry after you reload."
               : "The connection was interrupted. This note remains queued on this device."
           )
         );

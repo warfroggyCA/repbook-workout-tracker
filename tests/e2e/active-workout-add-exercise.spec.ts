@@ -147,6 +147,28 @@ test("adds a reviewed workout-only exercise without editing the Program", async 
   await review.getByLabel("Initial sets").fill("2");
   await expect(review.getByLabel("Initial sets")).toHaveValue("2");
 
+  if (browserName === "chromium") {
+    const retained = () => page.evaluate(() => {
+      const key = Object.keys(localStorage).find((name) => name.startsWith("workout-tracker:add-exercise:v1:"));
+      return key && localStorage.getItem(key);
+    });
+    const initial = await retained();
+    expect(Boolean(initial)).toBe(true);
+    const sessionUrl = page.url().split("#")[0];
+    await page.route(sessionUrl, (route) =>
+      route.request().method() === "POST" && route.request().headers()["next-action"]
+        ? route.abort("internetdisconnected") : route.continue());
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const retryReview = page.getByRole("button", { name: "Retry loading review" });
+    await expect(retryReview).toBeEnabled();
+    expect(await retained() === initial).toBe(true);
+    await page.unroute(sessionUrl);
+    await retryReview.click();
+    await expect(review.getByLabel("Initial sets")).toHaveValue("2");
+    await review.getByRole("button", { name: "Keep for later" }).click();
+    await page.getByRole("button", { name: "Resume exercise review" }).click();
+    await expect(review.getByLabel("Initial sets")).toHaveValue("2");
+  }
   await page.reload({ waitUntil: "domcontentloaded" });
   review = page.getByRole("dialog", { name: "Add exercise to this workout" });
   await expect(review).toContainText(
@@ -184,6 +206,11 @@ test("adds a reviewed workout-only exercise without editing the Program", async 
     "Added during this workout. It has no Program slot or progression target, and your Program remains unchanged.",
   );
   await expect(addedCard).toContainText("Set 1");
+  const performedReps = addedCard.getByLabel("Reps", { exact: true });
+  await expect(performedReps).toHaveValue("");
+  await addedCard.getByRole("button", { name: "Log set", exact: true }).click();
+  await expect(page.getByText("Enter the reps you completed.")).toBeVisible();
+  await performedReps.fill("11");
   await context.setOffline(true);
   await addedCard.getByRole("button", { name: "Log set", exact: true }).click();
   await expect(preparation).toHaveCount(0);
@@ -229,6 +256,7 @@ test("adds a reviewed workout-only exercise without editing the Program", async 
   await expect(page.getByTestId("session-preparation-panel")).toHaveCount(0);
   await expect(restoredAddedCard).toContainText("Workout only");
   await expect(restoredAddedCard).toContainText("1/2 done · Workout only");
+  await expect(restoredAddedCard).toContainText("11 reps");
   const swipeSurface = restoredAddedCard.getByTestId(
     "exercise-swipe-surface",
   );

@@ -133,7 +133,11 @@ test("records duration and distance as explicit performed measurements without i
     .toHaveCount(0);
   await expect(walking.getByRole("textbox", { name: "Weight", exact: true }))
     .toHaveCount(0);
-  await walking.getByLabel("Distance in kilometres").fill("1.2");
+  const distance = walking.getByLabel("Distance in kilometres");
+  await distance.pressSequentially("1.2");
+  await expect(distance).toHaveValue("1.2");
+  await walking.getByLabel("Duration in seconds").fill("6e2");
+  await expect(walking.getByRole("button", { name: "Log set", exact: true })).toBeDisabled();
   await walking.getByLabel("Duration in seconds").fill("600");
   await walking.getByRole("button", { name: "Log set", exact: true }).click();
   await expect(walking).toContainText("1/1 done · Workout only");

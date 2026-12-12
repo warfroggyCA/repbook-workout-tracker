@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { Db } from "@/db";
+import { readIndependentQueries } from "@/db/transaction";
 import {
   adaptationEvents,
   coachingInsights,
@@ -61,8 +62,8 @@ async function buildLlmTrainingSourceOnce(
   await afterStartingEvidenceRead?.();
 
   const [sessions, activities, pain, fatigue, recs, notes, liveMessages] =
-    await Promise.all([
-      db.query.workoutSessions.findMany({
+    await readIndependentQueries(db, [
+      () => db.query.workoutSessions.findMany({
         where: and(
           eq(workoutSessions.userId, userId),
           isNull(workoutSessions.archivedAt),
@@ -98,7 +99,7 @@ async function buildLlmTrainingSourceOnce(
           },
         },
       }),
-      db.query.healthActivities.findMany({
+      () => db.query.healthActivities.findMany({
         where: and(
           eq(healthActivities.userId, userId),
           isNull(healthActivities.archivedAt),
@@ -106,7 +107,7 @@ async function buildLlmTrainingSourceOnce(
         ),
         orderBy: healthActivities.startedAt,
       }),
-      db
+      () => db
         .select({
           id: painLogs.id,
           sessionId: painLogs.sessionId,
@@ -129,7 +130,7 @@ async function buildLlmTrainingSourceOnce(
           ),
         )
         .orderBy(painLogs.createdAt),
-      db
+      () => db
         .select({
           id: fatigueLogs.id,
           sessionId: fatigueLogs.sessionId,
@@ -151,7 +152,7 @@ async function buildLlmTrainingSourceOnce(
           ),
         )
         .orderBy(fatigueLogs.createdAt),
-      db.query.recommendations.findMany({
+      () => db.query.recommendations.findMany({
         where: and(
           eq(recommendations.userId, userId),
           isNull(recommendations.archivedAt),
@@ -160,7 +161,7 @@ async function buildLlmTrainingSourceOnce(
         orderBy: recommendations.createdAt,
         with: { exercise: true },
       }),
-      db.query.contextualNotes.findMany({
+      () => db.query.contextualNotes.findMany({
         where: and(
           eq(contextualNotes.userId, userId),
           eq(contextualNotes.coachVisible, true),
@@ -169,7 +170,7 @@ async function buildLlmTrainingSourceOnce(
         ),
         orderBy: contextualNotes.recordedAt,
       }),
-      db
+      () => db
         .select({
           id: coachingInsights.id,
           kind: coachingInsights.kind,
@@ -206,26 +207,26 @@ async function buildLlmTrainingSourceOnce(
   const sessionIds = sessions.map((session) => session.id);
   const recommendationIds = recs.map((recommendation) => recommendation.id);
   const [equipmentSnapshots, exerciseGroups, decisions, adaptations] =
-    await Promise.all([
-      sessionIds.length
+    await readIndependentQueries(db, [
+      () => sessionIds.length
         ? db.query.sessionEquipmentSnapshots.findMany({
             where: inArray(sessionEquipmentSnapshots.sessionId, sessionIds),
             orderBy: sessionEquipmentSnapshots.createdAt,
           })
         : Promise.resolve([]),
-      sessionIds.length
+      () => sessionIds.length
         ? db.query.sessionExerciseGroups.findMany({
             where: inArray(sessionExerciseGroups.sessionId, sessionIds),
             orderBy: sessionExerciseGroups.orderIdx,
           })
         : Promise.resolve([]),
-      recommendationIds.length
+      () => recommendationIds.length
         ? db.query.userDecisions.findMany({
             where: inArray(userDecisions.recommendationId, recommendationIds),
             orderBy: userDecisions.decidedAt,
           })
         : Promise.resolve([]),
-      recommendationIds.length
+      () => recommendationIds.length
         ? db.query.adaptationEvents.findMany({
             where: and(
               eq(adaptationEvents.userId, userId),

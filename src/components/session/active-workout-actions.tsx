@@ -3,6 +3,14 @@
 import { useState, useSyncExternalStore, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  deploymentRecoveryRequired,
+  isDocumentActionTimeout,
+  reportDeploymentMismatch,
+  reportDocumentActionTimeout,
+  withDocumentActionDeadline,
+} from "@/lib/deployment-recovery";
 import { abandonSession } from "@/app/actions/sessions";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,6 +28,7 @@ import {
   getWorkoutSetOutboxSnapshot,
   subscribeToWorkoutSetOutbox,
   withOutboxLock,
+  withWorkoutCommandDeliveryLock,
 } from "@/lib/workout-set-outbox";
 import {
   getOccurrenceMutationOutboxServerSnapshot,
@@ -28,6 +37,8 @@ import {
   withOccurrenceMutationOutboxLock,
 } from "@/lib/occurrence-mutation-outbox";
 import { sessionScopedDeviceCopies } from "@/lib/session-runner";
+import { captureDeviceSession } from "@/lib/device-session";
+import { finishRecoveryKeys } from "@/lib/workout-finish-recovery";
 import {
   activeWorkoutDiscardDialogOpenState,
   discardSessionCopiesAndAbandon,
@@ -39,12 +50,14 @@ export function ActiveWorkoutDiscard({
   sessionName,
   triggerLabel = "Discard this workout",
   onBeforeDiscard,
+  onDiscardingChange,
 }: {
   ownerId: string;
   sessionId: string;
   sessionName: string;
   triggerLabel?: string;
   onBeforeDiscard?: () => void | Promise<void>;
+  onDiscardingChange?: (discarding: boolean) => void;
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -66,6 +79,9 @@ export function ActiveWorkoutDiscard({
     setCopies: outbox.entries,
     occurrenceCopies: occurrenceOutbox.entries,
   });
+  const [reviewed, setReviewed] = useState<(
+    typeof scopedCopies & { finishCopies: (string | null)[] }
+  ) | null>(null);
   const retainedEntries = scopedCopies.setCopies;
   const retainedSets = retainedEntries.length;
   const quarantinedCopies = outbox.quarantined.length;
@@ -89,20 +105,47 @@ export function ActiveWorkoutDiscard({
   // deliberate, confirmed removal of device-only copies — nothing is dropped
   // silently, and the server marks any pending occurrences as abandoned rather
   // than performed.
+  function confirmDiscard() {
+    if (pending || !reviewed) return;
+    // Pause guidance before the transition can end the workout. A confirmed
+    // discard stays paused through navigation, even if local cleanup failed.
+    onDiscardingChange?.(true);
+    startTransition(discardCopiesAndAbandon);
+  }
+
   async function discardCopiesAndAbandon() {
+    if (!reviewed) return;
+    const stillCurrent = captureDeviceSession();
     setDiscardError(null);
     let result: Awaited<ReturnType<typeof discardSessionCopiesAndAbandon>>;
     try {
-      result = await withOutboxLock(() =>
+      const discard = () => withOutboxLock(() =>
         withOccurrenceMutationOutboxLock(() =>
           discardSessionCopiesAndAbandon({
             storage: window.localStorage,
             ownerId,
             sessionId,
-            abandon: () => abandonSession(sessionId),
+            reviewed,
+            stillCurrent,
+            abandon: async () => {
+              if (deploymentRecoveryRequired()) return { ok: false };
+              try {
+                return await withDocumentActionDeadline(abandonSession(sessionId));
+              } catch (error) {
+                if (isDocumentActionTimeout(error)) reportDocumentActionTimeout();
+                else reportDeploymentMismatch(error);
+                return { ok: false };
+              }
+            },
           }),
         ),
       );
+      result = reviewed.setCopies.length || reviewed.occurrenceCopies.length
+        ? (await withWorkoutCommandDeliveryLock(ownerId, discard)) ?? {
+            ok: false,
+            reason: "This browser cannot safely coordinate device saves across tabs.",
+          }
+        : await discard();
     } catch {
       result = {
         ok: false,
@@ -110,9 +153,16 @@ export function ActiveWorkoutDiscard({
           "Repbook could not safely open the device copies. Nothing was discarded.",
       };
     }
+    if (!stillCurrent()) return;
     if (!result.ok) {
-      setDiscardError(result.reason);
-      return;
+      if (!result.ended) {
+        onDiscardingChange?.(false);
+        setDiscardError(result.reason);
+        return;
+      }
+      // The server closed the workout. Do not offer to resume or silently
+      // discard a changed device copy after a partial cleanup.
+      toast.error(result.reason, { duration: Infinity, closeButton: true });
     }
     try {
       await onBeforeDiscard?.();
@@ -120,6 +170,7 @@ export function ActiveWorkoutDiscard({
       // Navigation follows the authoritative server result; a stale local
       // rest timer must not keep the user inside a workout that has ended.
     }
+    if (!stillCurrent()) return;
     router.replace("/today");
     router.refresh();
   }
@@ -128,6 +179,18 @@ export function ActiveWorkoutDiscard({
     <Dialog
       open={open}
       onOpenChange={(requestedOpen) => {
+        if (!pending) {
+          setDiscardError(null);
+          try {
+            setReviewed(requestedOpen ? {
+              ...scopedCopies,
+              finishCopies: finishRecoveryKeys(ownerId, sessionId).map((key) => window.localStorage.getItem(key)),
+            } : null);
+          } catch {
+            setReviewed(null);
+            setDiscardError("Repbook couldn’t check your finish details. Close this dialog and try again.");
+          }
+        }
         setOpen((currentOpen) =>
           activeWorkoutDiscardDialogOpenState({
             currentOpen,
@@ -155,9 +218,15 @@ export function ActiveWorkoutDiscard({
         <DialogHeader>
           <DialogTitle>Discard {sessionName}?</DialogTitle>
           <DialogDescription>
-            This ends the workout. Saved sets stay in History, but you cannot resume it. Any sets or changes for this workout still waiting to save will be permanently deleted.
+            This ends the workout. Saved sets stay in History, but you cannot resume it. Any unsaved sets or workout changes identified for this workout will be permanently deleted from this device.
           </DialogDescription>
         </DialogHeader>
+        {reviewed?.finishCopies.some((copy) => copy != null) && (
+          <p role="alert" className="ui-state p-3 text-sm" data-ui-state="attention">
+            This device has finish details for this workout. Resume to check them first.
+            Discarding ends the workout without saving those details. The copy stays on this device.
+          </p>
+        )}
         {scopedDeviceCopiesRemain && (
           <p
             role="alert"
@@ -212,12 +281,8 @@ export function ActiveWorkoutDiscard({
               type="button"
               variant="destructive"
               className="h-auto min-h-11 whitespace-normal py-2 text-balance"
-              disabled={pending}
-              onClick={() => {
-                startTransition(async () => {
-                  await discardCopiesAndAbandon();
-                });
-              }}
+              disabled={pending || !reviewed}
+              onClick={confirmDiscard}
             >
               {pending ? "Discarding…" : "Discard current device copies & abandon"}
             </Button>
@@ -226,13 +291,8 @@ export function ActiveWorkoutDiscard({
               type="button"
               variant="destructive"
               className="h-auto min-h-11 whitespace-normal py-2 text-balance"
-              disabled={pending}
-              onClick={() => {
-                startTransition(async () => {
-                  setDiscardError(null);
-                  await discardCopiesAndAbandon();
-                });
-              }}
+              disabled={pending || !reviewed}
+              onClick={confirmDiscard}
             >
               {pending ? "Discarding…" : "Confirm discard"}
             </Button>

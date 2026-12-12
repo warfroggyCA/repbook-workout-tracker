@@ -1,11 +1,13 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
+  checkImportPublication,
   confirmImport,
   discardImport,
   parseRoutineText,
+  type ConfirmImportInput,
   type RoutineParseResponse,
 } from "@/app/actions/import";
 import {
@@ -16,6 +18,21 @@ import { ExercisePicker } from "@/components/exercises/exercise-picker";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import {
+  resolveRoutinePublication,
+  RoutineParseRequests,
+  type ParseMethod,
+} from "./routine-import-requests";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { exerciseDiscoveryItemFromLibrary } from "@/lib/exercise-discovery";
@@ -39,6 +56,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+
+const ROUTINE_EXAMPLE =
+  "Program: Three-day plan\nDay 1 — Push\nWarm-up: Easy bike | load=5 minutes\nBench press 3x8 @ 135 lb, rest 2 min\nRamp-up: Empty bar | reps=10\nExercise notes: Stop before grinding";
 
 type ParseOk = Extract<RoutineParseResponse, { ok: true }>;
 type LoadingMode = "none" | "measured" | "percentage" | "written";
@@ -314,7 +334,11 @@ export function RoutineImport({
 }) {
   const router = useRouter();
   const [input, setInput] = useState(initialInput);
-  const [clientImportId, setClientImportId] = useState(() => crypto.randomUUID());
+  const requests = useRef(new RoutineParseRequests());
+  const busy = useRef(false);
+  const [editedDuringParse, setEditedDuringParse] = useState(false);
+  const [aiReview, setAiReview] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<ConfirmImportInput | null>(null);
   const [parsed, setParsed] = useState<ParseOk | null>(initialParse);
   const [programName, setProgramName] = useState(() =>
     initialParse
@@ -352,37 +376,44 @@ export function RoutineImport({
   function handleInputChange(value: string) {
     setInput(value);
     onInputChange?.(value);
-    setClientImportId(crypto.randomUUID());
+    requests.current.reset();
+    if (busy.current) setEditedDuringParse(true);
+    setAiReview(null);
     setError(null);
   }
 
-  function handleParse() {
+  const tooLong = input.length > 20_000;
+  const canParse = !pending && !tooLong && !!input.trim();
+
+  function handleParse(method: ParseMethod) {
+    if (busy.current || !canParse) return;
+    if (method === "ai" && (!aiAvailable || aiReview !== input)) return;
+    busy.current = true;
+    setEditedDuringParse(false);
+    setAiReview(null);
     setError(null);
     startTransition(async () => {
       try {
-        const result = await parseRoutineText({ text: input, clientImportId });
+        const result = await requests.current.request(input, method, parseRoutineText);
+        if (!result) return;
         if (!result.ok) {
           setError(result.reason);
-          if (!result.reason.includes("still being parsed")) {
-            setClientImportId(crypto.randomUUID());
-          }
           return;
         }
         setParsed(result);
         setProgramName(result.envelope.data.programName ?? "Imported routine");
         setDays(initialDays(result));
         setEquipmentFitReviewed(false);
-      } catch {
-        setError(
-          "Repbook could not finish the request. Your current Program was not changed; retry this same paste.",
-        );
+      } finally {
+        busy.current = false;
       }
     });
   }
 
   function handleDiscard() {
     const id = parsed?.importEventId;
-    if (!id) return;
+    if (!id || busy.current || pending || unconfirmed) return;
+    busy.current = true;
     setError(null);
     startTransition(async () => {
       try {
@@ -397,9 +428,11 @@ export function RoutineImport({
         onInputChange?.("");
         setProgramName("");
         setEquipmentFitReviewed(false);
-        setClientImportId(crypto.randomUUID());
+        requests.current.reset();
       } catch {
         setError("This review could not be discarded. Retry before leaving it behind.");
+      } finally {
+        busy.current = false;
       }
     });
   }
@@ -595,21 +628,19 @@ export function RoutineImport({
   if (!parsed) {
     return (
       <div className="rounded-xl border p-3 sm:p-4">
-        {onUpdateCurrent && <div className="mb-4 space-y-2 border-b pb-4"><p className="font-medium">Changing your current Program?</p><p className="text-sm text-muted-foreground">Describe changes in your own words. Repbook uses your saved Program and preserves everything else.</p><Button type="button" variant="outline" onClick={() => onUpdateCurrent(input)}>Update current Program from text</Button></div>}
+        {onUpdateCurrent && <div className="mb-4 space-y-2 border-b pb-4"><p className="font-medium">Changing your current Program?</p><p className="text-sm text-muted-foreground">Describe changes in your own words. Repbook uses your saved Program and preserves everything else.</p><Button type="button" variant="outline" size="touch" disabled={pending} onClick={() => onUpdateCurrent(input)}>Update current Program from text</Button></div>}
         <label htmlFor="routine-paste" className="mb-2 flex items-center gap-2 text-sm font-medium">
           <ClipboardPaste className="size-4" aria-hidden="true" />
           Paste your Program
         </label>
         <Textarea
           id="routine-paste"
-          placeholder={
-            "Program: Three-day plan\nDay 1 — Push\nWarm-up: Easy bike | load=5 minutes\nBench press 3x8 @ 135 lb, rest 2 min\nRamp-up: Empty bar | reps=10\nExercise notes: Stop before grinding"
-          }
+          placeholder={ROUTINE_EXAMPLE}
           value={input}
           onChange={(event) => handleInputChange(event.target.value)}
           rows={10}
-          maxLength={20_000}
-          aria-describedby="routine-paste-help routine-paste-count"
+          aria-invalid={tooLong}
+          aria-describedby="routine-paste-help routine-paste-count routine-paste-privacy"
         />
         <p id="routine-paste-help" className="mt-2 text-xs leading-5 text-muted-foreground">
           General preparation and lift ramp-ups become separate checkable steps.
@@ -618,10 +649,34 @@ export function RoutineImport({
         </p>
         <p id="routine-paste-count" className="mt-1 text-xs text-muted-foreground">
           {input.length.toLocaleString()} / 20,000 characters
+          {tooLong && (
+            <span role="alert" className="mt-2 block text-sm text-destructive">
+              Shorten your text to 20,000 characters before continuing. The full paste is still here.
+            </span>
+          )}
         </p>
+        <details className="mt-2 text-sm">
+          <summary className="min-h-11 cursor-pointer py-3 font-medium">
+            Example format for importing without AI
+          </summary>
+          <pre className="whitespace-pre-wrap rounded-lg bg-muted p-3 text-xs leading-5">{ROUTINE_EXAMPLE}</pre>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">
+            Repeat the day heading for each workout. Put each exercise on a new line.
+            You can match exercises and correct details in the review.
+          </p>
+        </details>
+        <p id="routine-paste-privacy" className="mt-2 text-sm leading-5">
+          Parse for review sends your text to Repbook without using AI.
+          Repbook saves the paste and draft for review. Cleanup of unfinished imports starts after 24 hours.
+        </p>
+        {editedDuringParse && (
+          <p role="status" className="mt-2 text-sm text-muted-foreground">
+            Your edits have not been sent. Repbook may still save the earlier paste for review.
+          </p>
+        )}
         {!aiAvailable && (
-          <p className="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
-            The example format works without AI. Other formats need AI import.
+          <p className="mt-2 text-sm text-muted-foreground">
+            AI import is unavailable. You can still use the example format.
           </p>
         )}
         {error && (
@@ -629,13 +684,54 @@ export function RoutineImport({
             {error}
           </p>
         )}
-        <Button
-          className="mt-3 min-h-11 w-full sm:w-auto"
-          disabled={pending || !input.trim()}
-          onClick={handleParse}
-        >
-          {pending ? "Parsing…" : "Parse for review"}
-        </Button>
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <Button
+            type="button"
+            size="touch"
+            disabled={!canParse}
+            onClick={() => handleParse("manual")}
+          >
+            {pending ? "Parsing…" : "Parse for review"}
+          </Button>
+          {aiAvailable && (
+            <Dialog open={aiReview !== null} onOpenChange={(open) => setAiReview(open ? input : null)}>
+              <DialogTrigger
+                disabled={!canParse}
+                render={<Button type="button" size="touch" variant="outline" />}
+              >
+                Review AI option
+              </DialogTrigger>
+              <DialogContent className="max-h-[90dvh] min-w-0 overflow-y-auto sm:max-w-lg">
+                <DialogHeader className="pr-6">
+                  <DialogTitle>Send this routine to AI?</DialogTitle>
+                  <DialogDescription>
+                    For other formats, Repbook may send the full paste below, including notes,
+                    to an external AI provider. To match exercises it may also send exercise
+                    names and possible matches from your library, including their names and IDs.
+                  </DialogDescription>
+                </DialogHeader>
+                <pre tabIndex={0} aria-label="Text to import" className="max-h-[25dvh] min-w-0 overflow-auto whitespace-pre-wrap rounded-lg bg-muted p-3 text-xs leading-5 [overflow-wrap:anywhere]">{aiReview}</pre>
+                <p>
+                  This can use AI credits. Remove private details first. You will review
+                  the result before anything changes in your Program.
+                </p>
+                <DialogFooter>
+                  <DialogClose render={<Button type="button" size="touch" variant="outline" />}>
+                    Cancel
+                  </DialogClose>
+                  <Button
+                    type="button"
+                    size="touch"
+                    disabled={!canParse || aiReview !== input}
+                    onClick={() => handleParse("ai")}
+                  >
+                    Send to AI
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          )}
+        </div>
       </div>
     );
   }
@@ -654,61 +750,73 @@ export function RoutineImport({
     dayIssues.length === 0 &&
     equipmentFitReviewed;
 
-  function handleConfirm() {
-    if (!parsed || !canConfirm) return;
+  function submitReview(review: ConfirmImportInput, action: "publish" | "check") {
+    if (busy.current || pending) return;
+    busy.current = true;
     setError(null);
     startTransition(async () => {
       try {
-        const result = await confirmImport({
-        schemaVersion: "program-input-review/1",
-        destination,
-        importEventId: parsed.importEventId,
-        stageDigest: parsed.stageDigest,
-        baseProgramVersionId: parsed.baseProgramVersionId,
-        equipmentFitReviewed: true,
-        programName: programName.trim(),
-        days: days
-          .map((day) => ({
-            lineageId: day.lineageId,
-            name: day.name.trim(),
-            warmupItems: day.warmupItems
-              .filter((item) => item.included)
-              .map(stripWarmupReviewState),
-            intent: day.intent,
-            exercises: day.rows
-              .filter((row) => !row.discarded)
-              .map((row) => ({
-                lineageId: row.lineageId,
-                exerciseId: row.exerciseId!,
-                sets: row.sets!,
-                repMin: row.repMin!,
-                repMax: row.repMax!,
-                load: row.load,
-                loadUnit: row.loadUnit,
-                restSec: row.restSec!,
-                supersetKey: row.supersetKey?.trim() || null,
-                notes: optionalText(row.notes ?? ""),
-                intent: row.intent,
-              })),
-          }))
-          .filter((day) => day.exercises.length > 0),
-        });
+        const result = await resolveRoutinePublication(
+          review, action, confirmImport, checkImportPublication,
+        );
         if (!result.ok) {
+          setUnconfirmed(result.uncertain ? review : null);
           setError(result.reason);
           return;
         }
         router.push("/program");
         router.refresh();
-      } catch {
-        setError(
-          "Repbook could not publish this reviewed Program. Nothing changed; retry this same review.",
-        );
+      } finally {
+        busy.current = false;
       }
     });
   }
 
+  function handleConfirm() {
+    if (!parsed || !canConfirm || unconfirmed) return;
+    submitReview({
+      schemaVersion: "program-input-review/1",
+      destination,
+      importEventId: parsed.importEventId,
+      stageDigest: parsed.stageDigest,
+      baseProgramVersionId: parsed.baseProgramVersionId,
+      equipmentFitReviewed: true,
+      programName: programName.trim(),
+      days: days
+        .map((day) => ({
+          lineageId: day.lineageId,
+          name: day.name.trim(),
+          warmupItems: day.warmupItems
+            .filter((item) => item.included)
+            .map(stripWarmupReviewState),
+          intent: day.intent,
+          exercises: day.rows
+            .filter((row) => !row.discarded)
+            .map((row) => ({
+              lineageId: row.lineageId,
+              exerciseId: row.exerciseId!,
+              sets: row.sets!,
+              repMin: row.repMin!,
+              repMax: row.repMax!,
+              load: row.load,
+              loadUnit: row.loadUnit,
+              restSec: row.restSec!,
+              supersetKey: row.supersetKey?.trim() || null,
+              notes: optionalText(row.notes ?? ""),
+              intent: row.intent,
+            })),
+        }))
+        .filter((day) => day.exercises.length > 0),
+    }, "publish");
+  }
+
   return (
     <div className="flex flex-col gap-4">
+      <fieldset
+        disabled={pending || !!unconfirmed}
+        className="flex min-w-0 flex-col gap-4"
+        aria-labelledby="routine-review-heading"
+      >
       <section className="rounded-xl border border-primary/40 p-3 sm:p-4" aria-labelledby="routine-review-heading">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -1068,13 +1176,27 @@ export function RoutineImport({
           Not placed in the Program: {envelope.unparsed.join(" · ")}
         </p>
       )}
+      </fieldset>
       {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
 
       <div className="sticky bottom-[calc(4rem+env(safe-area-inset-bottom))] z-30 -mx-1 flex flex-col gap-2 border-t bg-background/95 p-3 backdrop-blur sm:static sm:mx-0 sm:flex-row sm:border-0 sm:bg-transparent sm:p-0">
-        <Button className="min-h-11 flex-1 whitespace-normal" disabled={!canConfirm} onClick={handleConfirm}>
-          {pending ? "Publishing…" : !programName.trim() ? "Name the Program to continue" : !equipmentFitReviewed ? "Confirm exact equipment fit to continue" : rowIssueCount > 0 || dayIssues.length > 0 ? "Finish the review to continue" : "Publish reviewed Program"}
-        </Button>
-        <Button variant="outline" className="min-h-11" disabled={pending} onClick={handleDiscard}>Discard staged review</Button>
+        {unconfirmed ? (
+          <>
+            <Button size="touch" disabled={pending} onClick={() => submitReview(unconfirmed, "check")}>
+              {pending ? "Waiting for confirmation…" : "Check publication"}
+            </Button>
+            <Button size="touch" variant="outline" disabled={pending} onClick={() => submitReview(unconfirmed, "publish")}>
+              Retry same review
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button className="min-h-11 flex-1 whitespace-normal" disabled={!canConfirm} onClick={handleConfirm}>
+              {pending ? "Publishing…" : !programName.trim() ? "Name the Program to continue" : !equipmentFitReviewed ? "Confirm exact equipment fit to continue" : rowIssueCount > 0 || dayIssues.length > 0 ? "Finish the review to continue" : "Publish reviewed Program"}
+            </Button>
+            <Button variant="outline" className="min-h-11" disabled={pending} onClick={handleDiscard}>Discard staged review</Button>
+          </>
+        )}
       </div>
     </div>
   );

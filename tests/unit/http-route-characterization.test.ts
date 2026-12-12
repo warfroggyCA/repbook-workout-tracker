@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
       profile: { coachingPrefs: {} },
     })),
   getDb: vi.fn(async () => ({})),
+  readTransaction: vi.fn<(read: (tx: unknown) => Promise<unknown>) => Promise<unknown>>(),
   readEvidenceOwner: vi.fn<() => Promise<{ analysisEvidenceRevision: string } | undefined>>(async () => ({ analysisEvidenceRevision: "7" })),
   buildSetsCsv: vi.fn(async () => "date,exercise\n"),
   buildPainFatigueCsv: vi.fn(async () => "date,pain\n"),
@@ -181,7 +182,11 @@ describe("HTTP production perimeter", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.readEvidenceOwner.mockReset().mockResolvedValue({ analysisEvidenceRevision: "7" });
-    mocks.getDb.mockResolvedValue({ query: { users: { findFirst: mocks.readEvidenceOwner } } });
+    mocks.readTransaction.mockImplementation((read) => read({
+      execute: vi.fn(),
+      query: { users: { findFirst: mocks.readEvidenceOwner } },
+    }));
+    mocks.getDb.mockResolvedValue({ transaction: mocks.readTransaction });
     mocks.getRouteUser.mockResolvedValue({
       id: "user-1",
       profile: { coachingPrefs: {} },
@@ -214,7 +219,7 @@ describe("HTTP production perimeter", () => {
     );
     expect(response.status).toBe(200);
     expect(mocks.buildPainFatigueCsv).toHaveBeenCalledOnce();
-    expect(mocks.sinceDate).toHaveBeenCalledWith(8);
+    expect(mocks.sinceDate).toHaveBeenCalledWith(8, expect.any(Date));
     expect(response.headers.get("content-disposition")).toMatch(
       /^attachment; filename="pain-and-fatigue-\d{4}-\d{2}-\d{2}\.csv"$/
     );
@@ -228,6 +233,10 @@ describe("HTTP production perimeter", () => {
     expect(await response.text()).toBe("# Summarized AI brief");
     expect(mocks.buildLlmTrainingSource).not.toHaveBeenCalled();
     expect(mocks.getActiveProgramPresentation).toHaveBeenCalledWith(expect.anything(), "user-1");
+    expect(mocks.readTransaction).toHaveBeenCalledOnce();
+    const digestArgs: unknown[] = mocks.buildTrainingDigest.mock.calls[0];
+    const programArgs: unknown[] = mocks.getActiveProgramPresentation.mock.calls[0];
+    expect(programArgs[0]).toBe(digestArgs[0]);
     expect(mocks.recordExport).toHaveBeenCalledWith(expect.anything(), "user-1", "markdown", { range: "all", purpose: "summarized_ai_training_brief" });
   });
 
@@ -247,6 +256,10 @@ describe("HTTP production perimeter", () => {
     expect(response.status).toBe(200);
     expect(mocks.buildTrainingDigest).toHaveBeenCalledTimes(2);
     expect(mocks.getActiveProgramPresentation).toHaveBeenCalledTimes(2);
+    expect(mocks.readTransaction).toHaveBeenCalledTimes(2);
+    const attempts: unknown[][] = mocks.buildTrainingDigest.mock.calls;
+    expect(attempts[1][0]).not.toBe(attempts[0][0]);
+    expect(attempts[1][3]).toBe(attempts[0][3]);
     expect(mocks.renderAiTrainingBrief).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ reporting: { evidenceRevision: "8" } }), null,
     );
@@ -296,6 +309,10 @@ describe("HTTP production perimeter", () => {
       Date,
     ];
     expect(sourceCall[2]).toBe(digestCall[3]);
+    expect(sourceCall[0]).toBe(digestCall[0]);
+    expect(mocks.readTransaction).toHaveBeenCalledOnce();
+    const receipt: unknown[] = mocks.recordExport.mock.calls[0];
+    expect(receipt[0]).not.toBe(sourceCall[0]);
     expect(mocks.recordExport).toHaveBeenCalledWith(
       expect.anything(),
       "user-1",
@@ -354,6 +371,43 @@ describe("HTTP production perimeter", () => {
     expect(mocks.buildSetsCsv).not.toHaveBeenCalled();
   });
 
+  it("uses one cutoff and a separate receipt for a period brief", async () => {
+    const response = await getMarkdownExport(
+      new Request("http://localhost/api/export/markdown?weeks=4")
+    );
+    expect(response.status).toBe(200);
+    expect(mocks.readTransaction).toHaveBeenCalledOnce();
+    const args: unknown[] = mocks.buildTrainingDigest.mock.calls[0];
+    const receipt: unknown[] = mocks.recordExport.mock.calls[0];
+    expect(args[0]).not.toBe(receipt[0]);
+    expect(mocks.sinceDate).toHaveBeenCalledWith(4, args[3]);
+  });
+
+  it("fails privately without receipts when evidence cannot be read", async () => {
+    mocks.readTransaction.mockRejectedValueOnce(new Error("internal transaction detail"));
+    mocks.buildSetsCsv.mockRejectedValueOnce(new Error("internal set detail"));
+    for (const response of [
+      await getMarkdownExport(new Request("http://localhost/api/export/markdown?weeks=4")),
+      await getCsvExport(new Request("http://localhost/api/export/csv?entity=sets")),
+    ]) {
+      expect(response.status).toBe(503);
+      assertSensitive(response);
+      expect(await response.text()).not.toContain("internal");
+    }
+    expect(mocks.recordExport).not.toHaveBeenCalled();
+  });
+
+  it("keeps failed full backups private and never sends a file on failure", async () => {
+    mocks.buildJsonBackup.mockRejectedValueOnce(new Error("internal details"));
+    const response = await getJsonExport();
+    expect(response.status).toBe(503);
+    assertSensitive(response);
+    expect(response.headers.has("content-disposition")).toBe(false);
+    expect(response.headers.has("x-repbook-backup-sha256")).toBe(false);
+    expect(await response.text()).not.toContain("internal details");
+    expect(mocks.recordExport).not.toHaveBeenCalled();
+  });
+
   it("marks every sensitive export and snapshot response private and non-sniffable", async () => {
     const responses = await Promise.all([
       getCsvExport(new Request("http://localhost/api/export/csv")),
@@ -369,6 +423,11 @@ describe("HTTP production perimeter", () => {
     for (const response of responses) {
       expect(response.status).toBe(200);
       assertSensitive(response);
+    }
+    const { createHash } = await import("node:crypto");
+    for (const response of [responses[1], responses[4]]) {
+      const hash = createHash("sha256").update(Buffer.from(await response.arrayBuffer())).digest("hex");
+      expect(response.headers.get("x-repbook-backup-sha256")).toBe(hash);
     }
     expect(responses[4].headers.get("content-disposition")).toBe(
       `attachment; filename="workout-tracker-snapshot-${snapshotId}.json"`

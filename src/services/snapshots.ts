@@ -3,6 +3,8 @@ import { and, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
 import { dataSnapshots, userProfiles } from "@/db/schema";
+import { DIRECT_USER_OWNED_CAPTURE_TABLES } from "@/services/recovery-manifest";
+import { assertSnapshotWorkoutCalendars } from "@/services/workout-calendar-guard";
 import {
   canonicalJson,
   decryptSnapshotBytes,
@@ -118,15 +120,12 @@ function normalizeNote(value: string | null | undefined) {
   return note;
 }
 
-function normalizedError(error: unknown) {
-  const message =
-    error instanceof Error && error.cause instanceof Error
-      ? error.cause.message
-      : error instanceof Error
-        ? error.message
-        : "Snapshot verification failed.";
-  return message.slice(0, 500);
-}
+const metadataHelp =
+  "Use a name between 1 and 120 characters and a note up to 1,000 characters.";
+const verificationHelp =
+  "This copy could not be saved and verified. Create a new snapshot.";
+const checkStatusHelp =
+  "We couldn’t confirm the snapshot status. Check Recovery before trying again.";
 
 function resolveSerializedSizeLimit(injectedLimit: number | undefined) {
   if (injectedLimit === undefined) {
@@ -163,10 +162,10 @@ export async function createDataSnapshot(
   try {
     name = normalizeName(input.name);
     note = normalizeNote(input.note);
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: metadataHelp,
       code: "snapshot_input_invalid",
     };
   }
@@ -182,10 +181,10 @@ export async function createDataSnapshot(
     serializedSizeLimitBytes = resolveSerializedSizeLimit(
       dependencies.testSerializedSizeLimitBytes
     );
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: "Snapshot setup is incomplete. Check the storage and encryption settings.",
       code: "snapshot_configuration_failed",
     };
   }
@@ -195,10 +194,10 @@ export async function createDataSnapshot(
   let payload: CanonicalSnapshotPayload;
   try {
     payload = await captureUserSnapshot(db, userId, now, appVersion);
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: "We couldn’t read the records for this snapshot. Try again.",
       code: "snapshot_capture_failed",
     };
   }
@@ -208,10 +207,10 @@ export async function createDataSnapshot(
   try {
     serialized = canonicalJson(payload);
     serializedSizeBytes = Buffer.byteLength(serialized, "utf8");
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: "We couldn’t prepare these records for a snapshot. Run recovery checks.",
       code: "snapshot_serialization_failed",
     };
   }
@@ -224,6 +223,24 @@ export async function createDataSnapshot(
     };
   }
 
+  if (input.reason === "pre_permanent_delete") {
+    // Restore also calls this module to make safety copies. Load its validator
+    // only here, before writing anything. Readback below verifies the checksum
+    // of this exact canonical JSON without a second capture or storage read.
+    try {
+      const { validateSnapshotPayload } = await import("@/services/snapshot-restore");
+      const checked: CanonicalSnapshotPayload = JSON.parse(serialized);
+      validateSnapshotPayload(checked, userId);
+      await assertSnapshotWorkoutCalendars(db, checked);
+    } catch {
+      return {
+        ok: false,
+        reason: "Check your records in Recovery before trying again.",
+        code: "snapshot_verification_failed",
+      };
+    }
+  }
+
   let plaintext: Buffer;
   let counts: Record<string, number>;
   let plaintextChecksum: string;
@@ -231,10 +248,10 @@ export async function createDataSnapshot(
     plaintext = Buffer.from(serialized, "utf8");
     counts = snapshotRecordCounts(payload);
     plaintextChecksum = sha256Hex(plaintext);
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: "We couldn’t prepare these records for a snapshot. Run recovery checks.",
       code: "snapshot_serialization_failed",
     };
   }
@@ -246,10 +263,10 @@ export async function createDataSnapshot(
       keyring.resolve(keyring.currentVersion),
       keyring.currentVersion
     );
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: "We couldn’t encrypt the snapshot. Check the encryption settings.",
       code: "snapshot_encryption_failed",
     };
   }
@@ -276,14 +293,15 @@ export async function createDataSnapshot(
       createdAt: now,
       updatedAt: now,
     });
-  } catch (error) {
+  } catch {
     return {
       ok: false,
-      reason: normalizedError(error),
+      reason: checkStatusHelp,
       code: "snapshot_metadata_failed",
     };
   }
 
+  let failureReason = verificationHelp;
   try {
     const stored = await store.put(objectPath, encrypted);
     if (stored.pathname !== objectPath || stored.size !== encrypted.length) {
@@ -292,14 +310,16 @@ export async function createDataSnapshot(
     const readBack = await store.get(objectPath);
     const ciphertextChecksum = sha256Hex(readBack);
     if (ciphertextChecksum !== sha256Hex(encrypted)) {
-      throw new Error("Stored snapshot checksum did not match the uploaded copy.");
+      failureReason = "Snapshot checksum mismatch. Create a new snapshot.";
+      throw new Error(failureReason);
     }
     const decrypted = decryptSnapshotBytes(readBack, (version) => keyring.resolve(version));
     if (decrypted.keyVersion !== keyring.currentVersion) {
       throw new Error("Stored snapshot key version did not match its metadata.");
     }
     if (sha256Hex(decrypted.plaintext) !== plaintextChecksum) {
-      throw new Error("Stored snapshot plaintext checksum did not match.");
+      failureReason = "Snapshot checksum mismatch. Create a new snapshot.";
+      throw new Error(failureReason);
     }
     const verifiedPayload = JSON.parse(
       Buffer.from(decrypted.plaintext).toString("utf8")
@@ -342,21 +362,29 @@ export async function createDataSnapshot(
       throw new Error("Snapshot verification status could not be saved.");
     }
     return { ok: true, snapshotId, verifiedAt };
-  } catch (error) {
-    const failureReason = normalizedError(error);
-    await db
-      .update(dataSnapshots)
-      .set({ status: "failed", failureReason, updatedAt: new Date() })
-      .where(
-        and(
-          eq(dataSnapshots.id, snapshotId),
-          eq(dataSnapshots.userId, userId),
-          eq(dataSnapshots.status, "creating")
+  } catch {
+    // A lost acknowledgement can mean the verification already committed.
+    // Never downgrade a verified copy or claim an unconfirmed failure.
+    let markedFailed = false;
+    try {
+      const updated = await db
+        .update(dataSnapshots)
+        .set({ status: "failed", failureReason, updatedAt: new Date() })
+        .where(
+          and(
+            eq(dataSnapshots.id, snapshotId),
+            eq(dataSnapshots.userId, userId),
+            eq(dataSnapshots.status, "creating")
+          )
         )
-      );
+        .returning({ id: dataSnapshots.id });
+      markedFailed = updated.length === 1;
+    } catch {
+      // Leave interrupted creations for the existing lifecycle check.
+    }
     return {
       ok: false,
-      reason: failureReason,
+      reason: markedFailed ? failureReason : checkStatusHelp,
       code: "snapshot_verification_failed",
     };
   }
@@ -369,6 +397,8 @@ export async function listDataSnapshots(
 ) {
   const query = search?.trim();
   return db.query.dataSnapshots.findMany({
+    // Older rows may contain provider errors. Keep them off the page.
+    columns: { failureReason: false, deletionFailureReason: false },
     where: and(
       eq(dataSnapshots.userId, userId),
       isNull(dataSnapshots.deletionStatus),
@@ -397,8 +427,8 @@ export async function updateDataSnapshotMetadata(
   try {
     name = normalizeName(input.name);
     note = normalizeNote(input.note);
-  } catch (error) {
-    return { ok: false as const, reason: normalizedError(error) };
+  } catch {
+    return { ok: false as const, reason: metadataHelp };
   }
   const query = sql`
     WITH updated AS (
@@ -432,6 +462,29 @@ export async function updateDataSnapshotMetadata(
     : { ok: false as const, reason: "Snapshot was not found." };
 }
 
+// The checksums bind the file to its metadata, not to the signed-in account.
+// Inspect the original rows without upgrading or reserializing older downloads.
+function matchesSnapshotOwner(payload: CanonicalSnapshotPayload, userId: string) {
+  const tables = payload?.tables;
+  const owners = tables?.users;
+  if (!Array.isArray(owners) || owners.length !== 1 ||
+      (owners[0] as { id?: unknown } | null)?.id !== userId) {
+    return false;
+  }
+
+  // Older versions omit later tables. Only shared exercises allow a null owner.
+  for (const table of [...DIRECT_USER_OWNED_CAPTURE_TABLES, "exercises"]) {
+    if (!Object.hasOwn(tables, table)) continue;
+    const rows = tables[table];
+    if (!Array.isArray(rows)) return false;
+    for (const row of rows) {
+      const owner = (row as { user_id?: unknown } | null)?.user_id;
+      if (owner !== userId && !(table === "exercises" && owner === null)) return false;
+    }
+  }
+  return true;
+}
+
 export async function readVerifiedDataSnapshot(
   db: Db,
   userId: string,
@@ -463,6 +516,9 @@ export async function readVerifiedDataSnapshot(
   const payload = JSON.parse(
     Buffer.from(decrypted.plaintext).toString("utf8")
   ) as CanonicalSnapshotPayload;
+  if (!matchesSnapshotOwner(payload, userId)) {
+    throw new Error("Snapshot owner does not match the signed-in user.");
+  }
   if (!countsMatch(snapshot.recordCounts, snapshotRecordCounts(payload))) {
     throw new Error("Snapshot record counts no longer match.");
   }
@@ -476,6 +532,22 @@ export function defaultSnapshotName(now = new Date(), timezone = "UTC") {
     timeZone: timezone,
   }).format(now)}`;
 }
+
+// Keep the stored reason stable. Only new automatic names use these labels.
+const safetyCopyLabels = new Map([
+  ["pre_restore", "Before restoring archived records"],
+  ["pre_ai_history_archive", "Before clearing AI history"],
+  ["pre_bulk_archive", "Before archiving records"],
+  ["pre_version_restore", "Before restoring a version"],
+  ["pre_program_import", "Before importing a Program"],
+  ["pre_program_activation", "Before activating a Program"],
+  ["pre_program_editor_activation", "Before publishing a Program"],
+  ["pre_recommendation_program_version", "Before applying a suggestion"],
+  ["pre_program_restore_draft", "Before restoring a Program draft"],
+  ["pre_import", "Before importing workouts"],
+  ["pre_import_archive", "Before archiving an import"],
+  ["pre_permanent_delete", "Before permanent deletion"],
+]);
 
 export async function createAutomaticSafetySnapshot(
   db: Db,
@@ -493,7 +565,7 @@ export async function createAutomaticSafetySnapshot(
     db,
     userId,
     {
-      name: `Safety snapshot · ${reason} · ${new Intl.DateTimeFormat("en-CA", {
+      name: `Safety snapshot · ${safetyCopyLabels.get(reason) ?? reason} · ${new Intl.DateTimeFormat("en-CA", {
         dateStyle: "medium",
         timeStyle: "short",
         timeZone: timezone,

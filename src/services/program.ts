@@ -2,6 +2,7 @@ import { reviewedExerciseMuscles, type ReviewedMuscleMapping } from "@/lib/exerc
 import { getFroggyFormDemo } from "@/services/froggy-form-demo";
 import type { FroggyFormDemo } from "@/lib/froggy-form-demo";
 import { and, eq, isNull, inArray } from "drizzle-orm";
+import { resolvedScheduleDays, scheduleLengthMatches } from "@/services/schedule-progress";
 import type { Db } from "@/db";
 import {
   programs,
@@ -47,6 +48,9 @@ export async function getActiveProgramVersionWithSchedule(
       schedule: {
         with: {
           currentVersion: {
+            extras: (version) => ({
+              resolvedDays: resolvedScheduleDays(version.id).as("resolved_days"),
+            }),
             with: {
               events: {
                 where: (event, { eq: equals }) =>
@@ -82,6 +86,7 @@ export async function getActiveProgramVersionWithSchedule(
           schedule: scheduleRow,
           version: scheduleVersion,
           nextEvent: scheduleVersion.events[0] ?? null,
+          canStartNextCycle: scheduleLengthMatches(scheduleVersion, scheduleVersion.resolvedDays),
         }
       : null;
   return { program, version, schedule };

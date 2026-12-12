@@ -1,10 +1,12 @@
 "use client";
 
+import { recoverDeviceSave } from "@/lib/device-save-recovery";
 import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -17,6 +19,7 @@ import {
   appendWorkoutSet,
   confirmExerciseUnskipped,
   completeSession,
+  refreshActiveWorkout,
   skipExercise,
 } from "@/app/actions/sessions";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -29,17 +32,21 @@ import {
   DrawerTitle,
 } from "@/components/ui/drawer";
 import { Textarea } from "@/components/ui/textarea";
-import { ArrowLeft, CheckCircle2, MessageSquareText } from "lucide-react";
+import { ArrowLeft, CheckCircle2, MessageSquareText, Timer } from "lucide-react";
 import {
   ExerciseCard,
   type ExerciseAdjustmentIntent,
   type SetOrderBlocker,
 } from "./exercise-card";
 import { ActiveWorkoutDiscard } from "./active-workout-actions";
+import { createWorkoutActionFragment } from "./workout-action-fragment";
 import {
   LiveCoachDrawer,
   type LiveCoachDraft,
 } from "./live-coach-drawer";
+import { pendingSetDraftLimits } from "./active-set-drafts";
+import { WorkoutRehearsal } from "./workout-rehearsal";
+import { workoutRehearsalEvidenceKey, type WorkoutRehearsalInput } from "@/lib/workout-rehearsal";
 import { WorkoutStatusBar } from "./workout-status-bar";
 import {
   ActiveWorkoutTimingReview,
@@ -54,6 +61,7 @@ import {
 import { OccurrenceSaveStatus } from "./occurrence-save-status";
 import { WorkoutMeasurementsDrawer } from "./workout-measurements-drawer";
 import { EquipmentSetupPanel } from "./equipment-setup-panel";
+import { useSessionEquipment } from "./use-session-equipment";
 import { SessionPreparationPanel } from "./session-preparation-panel";
 import { ExerciseQueue } from "./exercise-queue";
 import { WorkoutRecoveryStatus } from "./workout-recovery-status";
@@ -86,15 +94,12 @@ import {
 } from "@/lib/athlete-insights";
 import {
   enqueueWorkoutSet,
-  discardWorkoutSetDeviceCopy,
   getWorkoutRestIntentReceipt,
   recordWorkoutRestIntentReceipt,
   getWorkoutSetOutboxServerSnapshot,
   getWorkoutSetOutboxSnapshot,
   laterWorkoutSetRestIntentClientKeys,
-  publishWorkoutSetOutboxEvent,
   releaseWorkoutSetOrderBlockersForOccurrence,
-  retryWorkoutSet,
   subscribeToWorkoutSetOutbox,
   subscribeToWorkoutSetOutboxStatus,
   withOutboxLock,
@@ -102,7 +107,6 @@ import {
   WORKOUT_SET_OUTBOX_CHANGE_EVENT,
   type WorkoutSetOutboxClientEvent,
   type WorkoutSetOutboxEntry,
-  type WorkoutSetLoadEntryMeaning,
 } from "@/lib/workout-set-outbox";
 import {
   getEquipmentSelectionOutboxServerSnapshot,
@@ -116,9 +120,6 @@ import {
   enqueueOccurrenceMutation,
   getOccurrenceMutationOutboxServerSnapshot,
   getOccurrenceMutationOutboxSnapshot,
-  publishOccurrenceMutationOutboxEvent,
-  removeOccurrenceMutation,
-  retryOccurrenceMutation,
   subscribeToOccurrenceMutationOutbox,
   subscribeToOccurrenceMutationOutboxStatus,
   withOccurrenceMutationOutboxLock,
@@ -126,14 +127,19 @@ import {
   type OccurrenceMutationOperation,
 } from "@/lib/occurrence-mutation-outbox";
 import {
+  equipmentSetChanged,
   equipmentSyncPending,
+  resolveEquipmentLoadEntry,
+  type EquipmentLoadChoice,
   finishBlockedByRecordedWork,
   futureProgramRemovalOption,
   futureProgramReplacementOption,
   mergeSessionOutboxSets,
+  queuedSetEquipment,
   restoreAcknowledgedSet,
   mergeEquipmentSelectionOccurrenceStates,
   nextIncompleteExerciseId,
+  pendingEquipmentComparison,
   previousComparableIsTemporarilyUnavailable,
   reconcileServerOccurrences,
   restTimerSecondsAfterQueuedSet,
@@ -143,6 +149,7 @@ import {
   warmupOccurrenceWasOvertaken,
   workoutSaveQueueMessage,
   workoutSetOrderBlockerTargetId,
+  type EquipmentComparisonTarget,
   type WorkoutExitQueues,
 } from "@/lib/session-runner";
 import {
@@ -196,10 +203,7 @@ import {
   reportDocumentActionTimeout,
   withDocumentActionDeadline,
 } from "@/lib/deployment-recovery";
-import {
-  workingSetDisplayPosition,
-  workingSetOccurrenceOrderIsEligible,
-} from "@/lib/session-occurrences";
+import { workingSetDisplayPosition } from "@/lib/session-occurrences";
 import {
   patchActiveWorkoutMeasurement,
   readActiveWorkoutMeasurements,
@@ -220,7 +224,31 @@ import {
   INCOMPLETE_SESSION_REASON_LABELS,
   type IncompleteSessionReason,
 } from "@/lib/session-completion-semantics";
-import { projectActiveWorkoutViewModel } from "@/lib/active-workout-view-model";
+import { WorkoutFinishReason } from "@/components/session/workout-finish-reason";
+import { FinishCopyRemoval } from "@/components/session/finish-copy-removal";
+import { WORKOUT_FINISH_NOTE_LIMIT } from "@/lib/workout-finish-command";
+import { captureDeviceSession } from "@/lib/device-session";
+import {
+  finishRecoveryStorageKey,
+  legacyFinishRecoveryStorageKey,
+  readFinishRecovery,
+  readLegacyFinishRecovery,
+  writeFinishRecovery,
+  type FinishRecoveryCommand,
+} from "@/lib/workout-finish-recovery";
+import {
+  indexExerciseOccurrences,
+  nextExerciseActions,
+  projectActiveWorkoutViewModel,
+} from "@/lib/active-workout-view-model";
+import {
+  type CurrentSetBlocker,
+  formatRetainedContext,
+  formatRetainedMeasurement,
+  REVIEW_WORKOUT_SET_COPY,
+  workoutHashTarget,
+  workoutRecoveryDestination,
+} from "@/lib/workout-recovery";
 
 function incompleteSessionReasonIsValid(
   value: unknown,
@@ -329,139 +357,6 @@ function skipRecoveryStorageKey(ownerId: string, sessionId: string) {
 
 function appendSetRecoveryStorageKey(ownerId: string, sessionId: string) {
   return `workout-tracker:append-set-recovery:v1:${ownerId}:${sessionId}`;
-}
-
-function finishRecoveryStorageKey(ownerId: string, sessionId: string) {
-  return `workout-tracker:finish-recovery:v2:${ownerId}:${sessionId}`;
-}
-
-function legacyFinishRecoveryStorageKey(ownerId: string, sessionId: string) {
-  return `workout-tracker:finish-recovery:v1:${ownerId}:${sessionId}`;
-}
-
-type FinishRecoveryInput = {
-  sessionId: string;
-  note?: string;
-  fatigue?: number;
-  completionReason?: IncompleteSessionReason;
-  durationDecision:
-    | { basis: "wall_clock_no_stale_signal" }
-    | { basis: "interruption_unknown" }
-    | { basis: "owner_reported"; activeDurationSeconds: number };
-};
-
-type FinishRecoveryCommand = FinishRecoveryInput & { version: 2 };
-
-function finishDurationDecisionIsValid(
-  value: unknown,
-): value is FinishRecoveryCommand["durationDecision"] {
-  if (value == null || typeof value !== "object") return false;
-  const decision = value as Record<string, unknown>;
-  if (
-    decision.basis === "wall_clock_no_stale_signal" ||
-    decision.basis === "interruption_unknown"
-  ) {
-    return true;
-  }
-  return decision.basis === "owner_reported" &&
-    typeof decision.activeDurationSeconds === "number" &&
-    Number.isInteger(decision.activeDurationSeconds) &&
-    decision.activeDurationSeconds >= 0 &&
-    decision.activeDurationSeconds <= 604_800;
-}
-
-function readFinishRecovery(
-  storage: Storage,
-  key: string,
-  sessionId: string,
-): FinishRecoveryCommand | null {
-  try {
-    const raw = storage.getItem(key);
-    if (raw == null) return null;
-    const parsed = JSON.parse(raw) as Partial<FinishRecoveryCommand>;
-    if (
-      parsed.version !== 2 ||
-      parsed.sessionId !== sessionId ||
-      (parsed.note != null &&
-        (typeof parsed.note !== "string" || parsed.note.length > 2_000)) ||
-      (parsed.fatigue != null &&
-        (typeof parsed.fatigue !== "number" ||
-          !Number.isInteger(parsed.fatigue) ||
-          parsed.fatigue < 1 ||
-          parsed.fatigue > 5)) ||
-      (parsed.completionReason != null &&
-        !incompleteSessionReasonIsValid(parsed.completionReason)) ||
-      !finishDurationDecisionIsValid(parsed.durationDecision)
-    ) {
-      return null;
-    }
-    return {
-      version: 2,
-      sessionId: parsed.sessionId,
-      ...(parsed.note == null ? {} : { note: parsed.note }),
-      ...(parsed.fatigue == null ? {} : { fatigue: parsed.fatigue }),
-      ...(parsed.completionReason == null
-        ? {}
-        : { completionReason: parsed.completionReason }),
-      durationDecision: parsed.durationDecision,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readLegacyFinishRecovery(
-  storage: Storage,
-  key: string,
-  sessionId: string,
-): FinishRecoveryInput | null {
-  try {
-    const raw = storage.getItem(key);
-    if (raw == null) return null;
-    const parsed = JSON.parse(raw) as Partial<FinishRecoveryInput>;
-    if (
-      parsed.sessionId !== sessionId ||
-      (parsed.note != null &&
-        (typeof parsed.note !== "string" || parsed.note.length > 2_000)) ||
-      (parsed.fatigue != null &&
-        (typeof parsed.fatigue !== "number" ||
-          !Number.isInteger(parsed.fatigue) ||
-          parsed.fatigue < 1 ||
-          parsed.fatigue > 5)) ||
-      !finishDurationDecisionIsValid(parsed.durationDecision)
-    ) {
-      return null;
-    }
-    return {
-      sessionId: parsed.sessionId,
-      ...(parsed.note == null ? {} : { note: parsed.note }),
-      ...(parsed.fatigue == null ? {} : { fatigue: parsed.fatigue }),
-      durationDecision: parsed.durationDecision,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeFinishRecovery(
-  storage: Storage,
-  key: string,
-  command: FinishRecoveryCommand,
-) {
-  try {
-    storage.setItem(key, JSON.stringify(command));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function removeFinishRecovery(storage: Storage, key: string) {
-  try {
-    storage.removeItem(key);
-  } catch {
-    // The retained command remains visible as unresolved recovery state.
-  }
 }
 
 type AppendSetRecoveryMarker = {
@@ -662,7 +557,7 @@ function revealWorkoutTarget(
       '[data-testid="active-workout-primary"]',
     ) ?? target;
   const availableHeight = Math.max(0, visibleBottom - visibleTop);
-  const currentCard = target.closest<HTMLElement>(
+  const currentCard = target.id.startsWith("retained-set-") ? null : target.closest<HTMLElement>(
     '[data-testid="current-exercise-card"]',
   );
   const exerciseHeading = currentCard?.querySelector<HTMLElement>(
@@ -671,7 +566,7 @@ function revealWorkoutTarget(
   const decisionHeading = currentCard?.querySelector<HTMLElement>(
     '[data-active-workout-decision-heading="true"]',
   );
-  const visibleControls = [...target.querySelectorAll<HTMLElement>(
+  const visibleControls = [...revealTarget.querySelectorAll<HTMLElement>(
     "input:not([type='radio']), .active-set-stepper",
   )]
     .map((control) => control.getBoundingClientRect())
@@ -680,17 +575,13 @@ function revealWorkoutTarget(
   const primaryBounds = revealTarget.getBoundingClientRect();
   const wholePrimaryFits = exerciseHeadingBounds != null &&
     primaryBounds.bottom - exerciseHeadingBounds.top <= availableHeight;
-  const previousBounds = target.querySelector<HTMLElement>(
-    '[data-testid="previous-comparable-set"]',
-  )?.getBoundingClientRect();
-  const previousContextFits = exerciseHeadingBounds != null &&
-    previousBounds != null && previousBounds.height > 0 &&
-    previousBounds.bottom - exerciseHeadingBounds.top <= availableHeight;
+  // The comparison is above the fields. When the full card is too tall,
+  // include the last visible entry control before settling the scroll.
+  const controlsBottom = visibleControls.length > 0
+    ? Math.max(...visibleControls.map((bounds) => bounds.bottom))
+    : null;
   const contextBottom = decisionHeading?.getBoundingClientRect().bottom ??
-    (wholePrimaryFits ? primaryBounds.bottom : previousContextFits
-      ? previousBounds.bottom : visibleControls.length > 0
-      ? Math.max(...visibleControls.map((bounds) => bounds.bottom))
-      : null);
+    (wholePrimaryFits ? primaryBounds.bottom : controlsBottom);
   if (
     exerciseHeadingBounds != null &&
     contextBottom != null &&
@@ -707,6 +598,21 @@ function revealWorkoutTarget(
     if (Math.abs(contextOffset) > 1) {
       window.scrollBy({ left: 0, top: contextOffset, behavior });
     }
+    return;
+  }
+  if (
+    !decisionHeading &&
+    revealTarget.dataset.testid === "active-workout-primary" &&
+    controlsBottom != null &&
+    primaryBounds.height > availableHeight &&
+    controlsBottom - primaryBounds.top > availableHeight
+  ) {
+    // At larger text sizes the exercise heading can scroll out of view.
+    // Keep the inputs above the dock when they fit together.
+    const controlsTop = Math.min(...visibleControls.map((bounds) => bounds.top));
+    const desiredTop = Math.min(controlsTop, controlsBottom - availableHeight);
+    const offset = desiredTop - visibleTop;
+    if (Math.abs(offset) > 1) window.scrollBy({ left: 0, top: offset, behavior });
     return;
   }
   const focalTarget = primaryBounds.height > availableHeight
@@ -730,7 +636,18 @@ function revealWorkoutTarget(
   }
 }
 
+function pendingWarmupButton(target: HTMLElement) {
+  return target.querySelector<HTMLElement>(
+    "button[role='checkbox'][aria-checked='false']:not([disabled])",
+  );
+}
+
 function firstVisibleFocusable(target: HTMLElement) {
+  // Keep Enter from operating a stepper, submitting a draft or choosing a
+  // destructive action immediately after a handoff.
+  if (target.matches("[data-active-workout-focus-target]")) return target;
+  const heading = target.querySelector<HTMLElement>("h2[id^='session-exercise-heading-']");
+  if (heading) return heading;
   return [...target.querySelectorAll<HTMLElement>(
     "input:not([type='hidden']):not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])",
   )].find((candidate) => {
@@ -738,6 +655,20 @@ function firstVisibleFocusable(target: HTMLElement) {
     return bounds.width > 0 && bounds.height > 0 &&
       candidate.getAttribute("aria-hidden") !== "true";
   }) ?? null;
+}
+
+function isEditingWorkoutField() {
+  return document.activeElement instanceof HTMLElement &&
+    document.activeElement.matches("input, textarea, select, [contenteditable='true']");
+}
+
+function subscribeToConnectivity(listener: () => void) {
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
 }
 
 function actionIdentity(action: SessionGuidanceFocusAction | null) {
@@ -764,7 +695,48 @@ function getServerHydrationSnapshot() {
   return false;
 }
 
-export function SessionRunner(props: SessionRunnerProps) {
+export function SessionRunner(server: SessionRunnerProps) {
+  const online = useSyncExternalStore(subscribeToConnectivity, () => navigator.onLine, () => true);
+  const equipmentSelectionOutbox = useSyncExternalStore(
+    subscribeToEquipmentSelectionOutbox,
+    getEquipmentSelectionOutboxSnapshot,
+    getEquipmentSelectionOutboxServerSnapshot,
+  );
+  const sessionEquipmentEntries = useMemo(
+    () => equipmentSelectionOutbox.entries.filter(
+      (entry) => entry.ownerId === server.ownerId && entry.sessionId === server.sessionId,
+    ),
+    [equipmentSelectionOutbox.entries, server.ownerId, server.sessionId],
+  );
+  const automaticSetupPending = sessionEquipmentEntries.some((entry) =>
+    entry.provenance === "auto_unique" && entry.status === "queued" && entry.attemptCount === 0,
+  );
+  const [discarding, setDiscarding] = useState(false);
+  const [equipmentAcknowledgements, setEquipmentAcknowledgements] = useState<
+    Record<string, EquipmentComparisonTarget>
+  >({});
+  const {
+    guidance: equipmentRead,
+    occurrences: equipmentOccurrencesForLedger,
+    equipmentOccurrences,
+    targets: comparisonRefreshTargets,
+    failed: equipmentReadFailed,
+    retry: retryEquipmentRead,
+  } = useSessionEquipment(
+    server,
+    equipmentAcknowledgements,
+    online && !discarding,
+    automaticSetupPending,
+  );
+  const props = equipmentRead ? {
+    ...server,
+    occurrences: equipmentOccurrencesForLedger,
+    equipmentSetups: equipmentRead.equipmentSetups,
+    previousCombinedByExercise: equipmentRead.previousCombinedByExercise,
+    plateConfigs: equipmentRead.plateConfigs,
+    incrementals: equipmentRead.incrementals,
+    rehearsalSource: equipmentRead.rehearsalSource,
+  } : server;
   const restAlertPreference = useSyncExternalStore(
     subscribeToRestAlertPreference,
     () => readRestAlertPreference(window.localStorage),
@@ -859,6 +831,10 @@ export function SessionRunner(props: SessionRunnerProps) {
   const [finishRecoveryCommand, setFinishRecoveryCommand] = useState<
     FinishRecoveryCommand | null
   >(null);
+  const finishRaw = useRef<string | null>(null);
+  const legacyFinishRaw = useRef<string | null>(null);
+  const [unreadableFinish, setUnreadableFinish] = useState<{ raw: string | null; key?: string } | null>(null);
+  const [serverNeedsTimingReview, setServerNeedsTimingReview] = useState(false);
   const [finishRecoveryHydrated, setFinishRecoveryHydrated] = useState(false);
   const previousCurrentActionIdRef = useRef<string | null>(null);
   const previousCurrentActionKindRef = useRef<
@@ -866,11 +842,16 @@ export function SessionRunner(props: SessionRunnerProps) {
   >(null);
   const previousCurrentActionSessionExerciseIdRef = useRef<string | null>(null);
   const exerciseDisclosureGenerationRef = useRef(0);
+  const [actionFragment] = useState(createWorkoutActionFragment);
   const lastConsumedWorkoutHashRef = useRef<string | null>(null);
   const staleWorkoutActionHashRef = useRef(false);
   const [explicitSetRecoveryOccurrenceId, setExplicitSetRecoveryOccurrenceId] =
     useState<string | null>(null);
   const [timer, setTimer] = useState<DurableRestTimer | null>(null);
+  const rehearsalTrigger = useRef<HTMLButtonElement>(null);
+  const [rehearsal, setRehearsal] = useState<{ key: string; draftLimits: string[] } | null>(null);
+  const rehearsalOpen = rehearsal != null;
+  const [restTimerInvalid, setRestTimerInvalid] = useState(false);
   const [restTimerHydrated, setRestTimerHydrated] = useState(false);
   const [restNow, setRestNow] = useState(() => Date.now());
   const previousRestRemainingRef = useRef<number | null>(null);
@@ -879,10 +860,10 @@ export function SessionRunner(props: SessionRunnerProps) {
     new Set(props.occurrences.map((occurrence) => occurrence.id)),
   );
   const requestedOrderConflictRefreshesRef = useRef<Set<string>>(new Set());
-  const lastRenderedRecoverySignatureRef = useRef("");
   const [finishOpen, setFinishOpen] = useState(
     props.initialTimingReviewOpen ?? false,
   );
+  const [unmatchedSetCopy, setUnmatchedSetCopy] = useState<string | null>(null);
   const [finishNote, setFinishNote] = useState("");
   const [fatigue, setFatigue] = useState<number | null>(null);
   const [completionReason, setCompletionReason] =
@@ -903,47 +884,52 @@ export function SessionRunner(props: SessionRunnerProps) {
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
-      const retained = readFinishRecovery(
-        window.localStorage,
-        finishRecoveryKey,
-        props.sessionId,
-      );
-      setFinishRecoveryCommand(retained);
-      setFinishRecoveryHydrated(true);
-      if (retained != null) {
-        setFinishNote(retained.note ?? "");
-        setFatigue(retained.fatigue ?? null);
-        setCompletionReason(retained.completionReason ?? null);
-        setDurationChoice(retained.durationDecision.basis);
-        setOwnerReportedMinutes(
-          retained.durationDecision.basis === "owner_reported"
+      try {
+        const saved = readFinishRecovery(window.localStorage, finishRecoveryKey, props.sessionId);
+        finishRaw.current = saved.raw;
+        if (saved.state === "unreadable") {
+          setUnreadableFinish({ raw: saved.raw });
+          setFinishOpen(true);
+          return;
+        }
+        const retained = saved.state === "empty" ? null : saved.command;
+        setFinishRecoveryCommand(saved.state === "retry" ? saved.command : null);
+        setServerNeedsTimingReview(saved.state === "review");
+        if (retained) {
+          setFinishNote(retained.note ?? "");
+          setFatigue(retained.fatigue ?? null);
+          setCompletionReason(retained.completionReason ?? null);
+          setDurationChoice(saved.state === "review" ? null : retained.durationDecision.basis);
+          setOwnerReportedMinutes(retained.durationDecision.basis === "owner_reported"
             ? String(retained.durationDecision.activeDurationSeconds / 60)
-            : "",
-        );
-        setFinishOpen(true);
-        setFinishError(
-          "Your finish details are kept. Tap Save workout to try again.",
-        );
-        return;
-      }
-      const legacy = readLegacyFinishRecovery(
-        window.localStorage,
-        legacyFinishRecoveryKey,
-        props.sessionId,
-      );
-      if (legacy != null) {
-        setFinishNote(legacy.note ?? "");
-        setFatigue(legacy.fatigue ?? null);
-        setDurationChoice(legacy.durationDecision.basis);
-        setOwnerReportedMinutes(
-          legacy.durationDecision.basis === "owner_reported"
+            : "");
+          setFinishOpen(true);
+          return;
+        }
+        const raw = window.localStorage.getItem(legacyFinishRecoveryKey);
+        const legacy = readLegacyFinishRecovery(raw, props.sessionId);
+        if (raw != null && !legacy) {
+          setUnreadableFinish({ raw, key: legacyFinishRecoveryKey });
+          setFinishOpen(true);
+          return;
+        }
+        if (legacy) {
+          legacyFinishRaw.current = raw;
+          setFinishNote(legacy.note ?? "");
+          setFatigue(legacy.fatigue ?? null);
+          setDurationChoice(legacy.durationDecision.basis);
+          setOwnerReportedMinutes(legacy.durationDecision.basis === "owner_reported"
             ? String(legacy.durationDecision.activeDurationSeconds / 60)
-            : "",
-        );
-        setFinishOpen(true);
-        setFinishError(
-          "Repbook recovered finish details saved by an older app version. Review them and choose an explicit reason for any remaining planned work before retrying.",
-        );
+            : "");
+          setFinishOpen(true);
+          setFinishError(
+            "Your finish details were kept by an older version. Review them and choose a reason for any remaining work.",
+          );
+        }
+      } catch {
+        setUnreadableFinish({ raw: null });
+      } finally {
+        setFinishRecoveryHydrated(true);
       }
     });
     return () => window.cancelAnimationFrame(frame);
@@ -991,17 +977,20 @@ export function SessionRunner(props: SessionRunnerProps) {
   useEffect(() => {
     const onPageHide = () => {
       pageUnloadingRef.current = true;
+      actionFragment.cancel();
     };
     const onPageShow = () => {
       pageUnloadingRef.current = false;
     };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("popstate", actionFragment.cancel);
     return () => {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("popstate", actionFragment.cancel);
     };
-  }, []);
+  }, [actionFragment]);
 
   const clearSkipRecovery = useCallback((sessionExerciseId: string) => {
     skipUnconfirmedRef.current.delete(sessionExerciseId);
@@ -1109,11 +1098,11 @@ export function SessionRunner(props: SessionRunnerProps) {
       ].join(":");
       if (!skipReconciliationRef.current.has(reconciliationKey)) {
         skipReconciliationRef.current.add(reconciliationKey);
-        void skipExercise({
+        void withDocumentActionDeadline(skipExercise({
           sessionExerciseId: storedMarker.exerciseId,
           reason: storedMarker.reason,
           expectedHistoryRevision: storedMarker.expectedHistoryRevision,
-        }).then((result) => {
+        })).then((result) => {
           if (
             pageUnloadingRef.current || !runnerActiveRef.current
           ) {
@@ -1125,7 +1114,6 @@ export function SessionRunner(props: SessionRunnerProps) {
               storedMarker.reason,
               `${result.message} Review the ${skipRecoveryReasonLabel(storedMarker.reason)} skip, then try again or return to the current set.`,
             );
-            if (result.code === "skip_stale") router.refresh();
             return;
           }
           patchExercise(storedMarker.exerciseId, {
@@ -1146,8 +1134,9 @@ export function SessionRunner(props: SessionRunnerProps) {
           ));
           setSkipConfirmationExerciseId(null);
           setHistoryRevision(result.historyRevision);
-          router.refresh();
-        }).catch(() => {
+        }).catch((error) => {
+          if (isDocumentActionTimeout(error)) reportDocumentActionTimeout();
+          else reportDeploymentMismatch(error);
           if (
             pageUnloadingRef.current || !runnerActiveRef.current
           ) {
@@ -1165,7 +1154,6 @@ export function SessionRunner(props: SessionRunnerProps) {
   }, [
     exercises,
     failSkipRecovery,
-    router,
     skipRecoveryExerciseId,
     skipRecoveryKey,
     skipRecoveryRunnerInstanceId,
@@ -1196,70 +1184,7 @@ export function SessionRunner(props: SessionRunnerProps) {
     });
     return () => window.cancelAnimationFrame(frame);
   }, [props.exercises, skipRecoveryExerciseId]);
-  const [equipmentLoadMeanings, setEquipmentLoadMeanings] = useState<Record<string, WorkoutSetLoadEntryMeaning>>(() =>
-    Object.fromEntries(
-      Object.entries(props.equipmentSetups).map(([exerciseId, setup]) => [
-        exerciseId,
-        setup.loadEntryMeaning ?? "legacy_unknown",
-      ]),
-    ) as Record<string, WorkoutSetLoadEntryMeaning>,
-  );
-  const [comparisonRefreshTargets, setComparisonRefreshTargets] = useState<
-    Record<string, string>
-  >({});
-  const equipmentSnapshotIdsRef = useRef<Record<string, string | null>>(
-    Object.fromEntries(
-      Object.entries(props.equipmentSetups).map(([exerciseId, setup]) => [
-        exerciseId,
-        setup.currentSnapshotId,
-      ]),
-    ),
-  );
-  const equipmentSetupIdentity = Object.entries(props.equipmentSetups)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([exerciseId, setup]) =>
-      `${exerciseId}:${setup.currentSnapshotId ?? "none"}:${setup.loadEntryMeaning ?? "none"}:${setup.loadEntryMeaningChoices.join(",")}`,
-    )
-    .join("|");
-  useEffect(() => {
-    setEquipmentLoadMeanings((current) => {
-      const next: Record<string, WorkoutSetLoadEntryMeaning> = {};
-      for (const [exerciseId, setup] of Object.entries(props.equipmentSetups)) {
-        const fallback = setup.loadEntryMeaning ?? "legacy_unknown";
-        const prior = current[exerciseId];
-        const sameSnapshot =
-          equipmentSnapshotIdsRef.current[exerciseId] === setup.currentSnapshotId;
-        const stillValid = setup.loadEntryMeaningChoices.length > 0
-          ? setup.loadEntryMeaningChoices.includes(
-              prior as "per_stack" | "combined_stacks",
-            )
-          : prior === fallback;
-        next[exerciseId] = sameSnapshot && stillValid ? prior : fallback;
-      }
-      return next;
-    });
-    equipmentSnapshotIdsRef.current = Object.fromEntries(
-      Object.entries(props.equipmentSetups).map(([exerciseId, setup]) => [
-        exerciseId,
-        setup.currentSnapshotId,
-      ]),
-    );
-    setComparisonRefreshTargets((current) => {
-      const next = { ...current };
-      let changed = false;
-      for (const [exerciseId, expectedSnapshot] of Object.entries(current)) {
-        const serverSnapshot =
-          props.equipmentSetups[exerciseId]?.currentSnapshotId ?? "none";
-        if (serverSnapshot === expectedSnapshot) {
-          delete next[exerciseId];
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-    // The stable identity intentionally represents the setup fields consumed above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [equipmentSetupIdentity]);
+  const [equipmentChoices, setEquipmentChoices] = useState<Record<string, EquipmentLoadChoice>>({});
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioCueBlockedRef = useRef(false);
   const [restSoundState, setRestSoundState] = useState<RestCueChannelOutcome>(
@@ -1306,15 +1231,16 @@ export function SessionRunner(props: SessionRunnerProps) {
       .join("|"),
     [failedSetEntries],
   );
+  const hasLinkedFailure = useEffectEvent(() => {
+    const linkedCopy = workoutHashTarget(window.location.hash);
+    return failedSetEntries.some((entry) => linkedCopy === `retained-set-${entry.clientKey}`);
+  });
+  // An identical queue notification must not cancel the pending focus frame.
+  // Only a change to the failed commands or attempts starts a new reveal.
   useEffect(() => {
-    const recoveryChanged =
-      failedSetRecoverySignature !== "" &&
-      failedSetRecoverySignature !== lastRenderedRecoverySignatureRef.current;
-    if (recoveryChanged) {
-      markWorkoutInteraction(WORKOUT_INTERACTION_MARKS.setRecoveryRendered);
-    }
-    lastRenderedRecoverySignatureRef.current = failedSetRecoverySignature;
-    if (!recoveryChanged) return;
+    if (!failedSetRecoverySignature) return;
+    markWorkoutInteraction(WORKOUT_INTERACTION_MARKS.setRecoveryRendered);
+    if (hasLinkedFailure()) return;
     let firstFrame = 0;
     let secondFrame = 0;
     firstFrame = window.requestAnimationFrame(() => {
@@ -1322,7 +1248,7 @@ export function SessionRunner(props: SessionRunnerProps) {
         const target = document.querySelector<HTMLElement>(
           '[data-testid="workout-recovery-status"]',
         );
-        if (!target) return;
+        if (!target || isEditingWorkoutField() || document.querySelector('[role="dialog"]')) return;
         revealWorkoutTarget(target, "auto");
         target.focus({ preventScroll: true });
       });
@@ -1353,11 +1279,6 @@ export function SessionRunner(props: SessionRunnerProps) {
       });
     }
   }, [props.occurrences, sessionEntries]);
-  const equipmentSelectionOutbox = useSyncExternalStore(
-    subscribeToEquipmentSelectionOutbox,
-    getEquipmentSelectionOutboxSnapshot,
-    getEquipmentSelectionOutboxServerSnapshot,
-  );
   const equipmentOutboxHydrated = useSyncExternalStore(
     subscribeToClientHydration,
     getClientHydrationSnapshot,
@@ -1407,52 +1328,89 @@ export function SessionRunner(props: SessionRunnerProps) {
     sessionOccurrenceEntries,
   ]);
 
-  useEffect(() => {
-    const conflicts = failedSetEntries.filter(
-      (entry) =>
-        entry.orderBlocker != null ||
-        entry.lastError?.toLowerCase().includes("earlier set") === true ||
-        entry.lastError?.toLowerCase().includes("set order") === true ||
-        entry.lastError?.toLowerCase().includes("workout order") === true,
-    );
-    if (conflicts.length === 0) return;
-    let needsRefresh = false;
-    for (const entry of conflicts) {
-      if (requestedOrderConflictRefreshesRef.current.has(entry.clientKey)) {
-        continue;
+  const workoutRefreshPending = useRef(false);
+  const workoutRefreshQueued = useRef(false);
+  const [workoutRefreshFailed, setWorkoutRefreshFailed] = useState(false);
+  const checkWorkout = useCallback(async function check() {
+    const current = captureDeviceSession();
+    if (!current() || !runnerActiveRef.current || deploymentRecoveryRequired()) return;
+    if (workoutRefreshPending.current) {
+      // Another conflict or reconnect can arrive before the old read settles.
+      workoutRefreshQueued.current = true;
+      return;
+    }
+    if (!navigator.onLine) {
+      toast.error("Reconnect to check the workout. Your copy is still on this device.");
+      return;
+    }
+    workoutRefreshPending.current = true;
+    let confirmed = false;
+    try {
+      confirmed = await withDocumentActionDeadline(refreshActiveWorkout(props.sessionId));
+    } catch (error) {
+      if (isDocumentActionTimeout(error)) reportDocumentActionTimeout();
+      else reportDeploymentMismatch(error);
+    } finally {
+      workoutRefreshPending.current = false;
+      if (current() && runnerActiveRef.current) {
+        setWorkoutRefreshFailed(!confirmed);
+        if (workoutRefreshQueued.current && navigator.onLine) {
+          workoutRefreshQueued.current = false;
+          void check();
+        }
       }
-      requestedOrderConflictRefreshesRef.current.add(entry.clientKey);
+    }
+  }, [props.sessionId]);
+  useEffect(() => {
+    const requested = requestedOrderConflictRefreshesRef.current;
+    if (!online) {
+      requested.clear();
+      workoutRefreshQueued.current = false;
+      return;
+    }
+    let needsRefresh = false;
+    for (const entry of failedSetEntries) {
+      const blocker = entry.orderBlocker;
+      if (!blocker || requested.has(entry.clientKey)) continue;
+      const known = props.occurrences.find((row) => row.id === blocker.occurrenceId);
+      if (known && known.outcome !== "pending") continue;
+      requested.add(entry.clientKey);
       needsRefresh = true;
     }
-    if (needsRefresh) router.refresh();
-  }, [failedSetEntries, router]);
+    // Let the signed-in boundary register before checking retained work on mount.
+    if (needsRefresh) queueMicrotask(() => void checkWorkout());
+  }, [failedSetEntries, online, props.occurrences, checkWorkout]);
 
-  const shownExercises = useMemo(() => {
-    const serverComparisons = new Map(
-      props.exercises.map((exercise) => [
-        exercise.id,
-        exercise.previousComparable,
-      ]),
-    );
-    return mergeSessionOutboxSets(
-      exercises.map((exercise) => {
-        const previousComparable =
-          serverComparisons.get(exercise.id) ?? exercise.previousComparable;
-        return {
-          ...exercise,
-          previousComparable:
-            previousComparable?.status === "available" &&
-            previousComparable.exerciseId !== exercise.exerciseId
-              ? undefined
-              : previousComparable,
-        };
-      }),
-      sessionEntries,
-      runtimeSaveStates,
-    );
-  }, [exercises, props.exercises, runtimeSaveStates, sessionEntries]);
+  const safeEquipmentSetups = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(props.equipmentSetups).filter(
+          ([sessionExerciseId, setup]) => {
+            const exercise = exercises.find(
+              (candidate) => candidate.id === sessionExerciseId,
+            );
+            return (
+              exercise != null &&
+              sessionEquipmentSetupMatchesExercise(exercise, setup)
+            );
+          },
+        ),
+      ),
+    [props.equipmentSetups, exercises],
+  );
+  const latestEquipmentEntry = useMemo(
+    () => new Map(sessionEquipmentEntries.map((entry) => [entry.sessionExerciseId, entry])),
+    [sessionEquipmentEntries],
+  );
+  const equipmentLoadMeanings = useMemo(
+    () => Object.fromEntries(Object.entries(safeEquipmentSetups).map(([id, setup]) => [
+      id,
+      resolveEquipmentLoadEntry(setup, latestEquipmentEntry.get(id), equipmentChoices[id]) ?? "legacy_unknown",
+    ])),
+    [safeEquipmentSetups, latestEquipmentEntry, equipmentChoices],
+  );
   const comparisonUnavailableByExerciseId = useMemo(
-    () => Object.fromEntries(shownExercises.map((exercise) => {
+    () => Object.fromEntries(exercises.map((exercise) => {
       const equipmentState = equipmentSelectionComparisonState(
         equipmentSelectionOutbox,
         {
@@ -1477,91 +1435,106 @@ export function SessionRunner(props: SessionRunnerProps) {
       equipmentSelectionOutbox,
       props.ownerId,
       props.sessionId,
-      shownExercises,
+      exercises,
     ],
   );
+  const shownExercises = useMemo(() => {
+    const serverExercises = new Map(props.exercises.map((exercise) => [exercise.id, exercise]));
+    return mergeSessionOutboxSets(
+      exercises.map((exercise) => {
+        // An optimistic replacement keeps the slot ID but not the movement.
+        // Do not revive the old movement's comparison or last-recorded detail.
+        const server = serverExercises.get(exercise.id);
+        const previousComparable = server?.exerciseId !== exercise.exerciseId
+          ? undefined
+          : equipmentLoadMeanings[exercise.id] === "combined_stacks"
+            ? props.previousCombinedByExercise?.[exercise.id]
+            : equipmentRead?.previousComparableByExercise[exercise.id] ?? server.previousComparable;
+        return {
+          ...exercise,
+          previousComparable:
+            previousComparable?.status === "available" &&
+            previousComparable.exerciseId !== exercise.exerciseId
+              ? undefined
+              : previousComparable,
+        };
+      }),
+      sessionEntries,
+      runtimeSaveStates,
+      {
+        equipmentSetups: safeEquipmentSetups,
+        loadMeanings: equipmentLoadMeanings,
+        comparisonUnavailable: comparisonUnavailableByExerciseId,
+      },
+    );
+  }, [
+    comparisonUnavailableByExerciseId,
+    equipmentLoadMeanings,
+    exercises,
+    props.exercises,
+    props.previousCombinedByExercise,
+    equipmentRead,
+    runtimeSaveStates,
+    safeEquipmentSetups,
+    sessionEntries,
+  ]);
+  const revealLinkedCopy = useEffectEvent((entry: WorkoutSetOutboxEntry) => {
+    if (!isEditingWorkoutField()) revealUnsavedSet(entry);
+  });
   useEffect(() => {
     const revealLinkedExercise = () => {
-      const targetId = decodeURIComponent(window.location.hash.slice(1));
+      const targetId = workoutHashTarget(window.location.hash);
       if (!targetId || lastConsumedWorkoutHashRef.current === targetId) return;
 
-      const linkedOccurrence = occurrences.find(
-        (occurrence) =>
-          occurrence.sessionExerciseId != null &&
-          (targetId ===
-            `set-entry-${occurrence.sessionExerciseId}-${occurrence.id}` ||
-            targetId ===
-              `added-set-entry-${occurrence.sessionExerciseId}-${occurrence.id}`),
+      if (targetId.startsWith("retained-set-")) {
+        // A fragment identifies a device copy only inside this owner and
+        // session. Wait for queue hydration. Never substitute a nearby set.
+        const copy = sessionEntries.find((entry) => `retained-set-${entry.clientKey}` === targetId);
+        if (copy) {
+          lastConsumedWorkoutHashRef.current = targetId;
+          revealLinkedCopy(copy);
+        }
+        return;
+      }
+      const destination = workoutRecoveryDestination(
+        targetId, shownExercises, occurrences,
+        new Set(sessionEntries.flatMap((entry) => entry.occurrenceId ? [entry.occurrenceId] : [])),
       );
-      const explicitExercise = shownExercises.find(
-        (exercise) => targetId === `exercise-${exercise.id}`,
-      );
-      const linkedExercise =
-        explicitExercise ??
-        (linkedOccurrence
-          ? shownExercises.find(
-              (exercise) => exercise.id === linkedOccurrence.sessionExerciseId,
-            )
-          : null);
-      if (!linkedExercise) {
+      if (!destination) {
         setExplicitSetRecoveryOccurrenceId(null);
+        staleWorkoutActionHashRef.current = /^(?:added-)?set-entry-|^warmup-occurrence-/.test(targetId);
         return;
       }
 
       lastConsumedWorkoutHashRef.current = targetId;
-      if (linkedOccurrence) {
-        const firstPendingOccurrence = [...occurrences]
-          .filter((occurrence) => occurrence.outcome === "pending")
-          .sort((left, right) => left.sequenceIdx - right.sequenceIdx)[0];
-        if (
-          linkedOccurrence.outcome !== "pending" ||
-          linkedOccurrence.id !== firstPendingOccurrence?.id
-        ) {
-          setExplicitSetRecoveryOccurrenceId(null);
-          staleWorkoutActionHashRef.current = true;
-          return;
-        }
-      }
-
       staleWorkoutActionHashRef.current = false;
-      setExplicitSetRecoveryOccurrenceId(linkedOccurrence?.id ?? null);
-      setExpandedId(linkedExercise.id);
+      setExplicitSetRecoveryOccurrenceId(destination.kind === "set" ? destination.occurrenceId : null);
+      if (destination.exerciseId) setExpandedId(destination.exerciseId);
+      else setWarmupPlanOpen(true);
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
+          if (workoutHashTarget(window.location.hash) !== targetId || isEditingWorkoutField()) return;
           const target = document.getElementById(targetId);
           if (!target) return;
-          revealWorkoutTarget(target, activeWorkoutScrollBehavior());
-          const focusTarget = firstVisibleFocusable(target);
+          const focusTarget = destination.kind === "warmup"
+            ? pendingWarmupButton(target)
+            : firstVisibleFocusable(target);
+          revealWorkoutTarget(destination.kind === "exercise" && focusTarget ? focusTarget : target, activeWorkoutScrollBehavior());
           (focusTarget ?? target).focus({ preventScroll: true });
         });
       });
     };
     const revealChangedHash = () => {
+      actionFragment.cancel();
       lastConsumedWorkoutHashRef.current = null;
       staleWorkoutActionHashRef.current = false;
+      setExplicitSetRecoveryOccurrenceId(null);
       revealLinkedExercise();
     };
     revealLinkedExercise();
     window.addEventListener("hashchange", revealChangedHash);
     return () => window.removeEventListener("hashchange", revealChangedHash);
-  }, [occurrences, shownExercises]);
-  const safeEquipmentSetups = useMemo(
-    () =>
-      Object.fromEntries(
-        Object.entries(props.equipmentSetups).filter(
-          ([sessionExerciseId, setup]) => {
-            const exercise = shownExercises.find(
-              (candidate) => candidate.id === sessionExerciseId,
-            );
-            return (
-              exercise != null &&
-              sessionEquipmentSetupMatchesExercise(exercise, setup)
-            );
-          },
-        ),
-      ),
-    [props.equipmentSetups, shownExercises],
-  );
+  }, [actionFragment, occurrences, shownExercises, sessionEntries]);
   const guidance = useMemo(
     () =>
       projectSessionGuidance({
@@ -1580,10 +1553,16 @@ export function SessionRunner(props: SessionRunnerProps) {
       timer,
     ],
   );
-  const locallyRecordedOccurrenceIds = new Set(
-    sessionEntries.flatMap((entry) =>
-      entry.occurrenceId ? [entry.occurrenceId] : []
-    ),
+  const locallyRecordedOccurrenceIds = useMemo(
+    () => new Set(sessionEntries.flatMap((entry) =>
+      entry.occurrenceId ? [entry.occurrenceId] : [],
+    )),
+    [sessionEntries],
+  );
+  const exerciseLedger = useMemo(() => indexExerciseOccurrences(occurrences), [occurrences]);
+  const nextByExercise = useMemo(
+    () => nextExerciseActions(exerciseLedger, locallyRecordedOccurrenceIds),
+    [exerciseLedger, locallyRecordedOccurrenceIds],
   );
   const activeRestAction =
     guidance.currentAction?.kind === "rest" ? guidance.currentAction : null;
@@ -1622,20 +1601,32 @@ export function SessionRunner(props: SessionRunnerProps) {
   const currentActionId = actionIdentity(guidance.currentAction);
   const currentActionKind = guidance.currentAction?.kind ?? null;
   const manuallyScrolledActionRef = useRef<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const ownScroll = () => {
       manuallyScrolledActionRef.current = currentActionId;
       exerciseDisclosureGenerationRef.current += 1;
     };
+    const ownKeyboardScroll = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isEditingWorkoutField() ||
+          !["PageUp", "PageDown", "Home", "End"].includes(event.key)) return;
+      ownScroll();
+    };
     const resumeInputVisibility = (event: FocusEvent) => {
-      if (event.target instanceof HTMLElement && event.target.matches("input, textarea, select, [contenteditable='true']")) {
+      if (!(event.target instanceof HTMLElement)) return;
+      if (event.target.closest("#finish-workout")) {
+        // Keyboard and assistive technology navigation also supersede any
+        // still-pending frame that would refocus the set or restored timer.
+        ownScroll();
+      } else if (event.target.matches("input, textarea, select, [contenteditable='true']")) {
         manuallyScrolledActionRef.current = null;
       }
     };
+    window.addEventListener("keydown", ownKeyboardScroll);
     document.addEventListener("focusin", resumeInputVisibility);
     window.addEventListener("touchmove", ownScroll, { passive: true });
     window.addEventListener("wheel", ownScroll, { passive: true });
     return () => {
+      window.removeEventListener("keydown", ownKeyboardScroll);
       document.removeEventListener("focusin", resumeInputVisibility);
       window.removeEventListener("touchmove", ownScroll);
       window.removeEventListener("wheel", ownScroll);
@@ -1653,6 +1644,17 @@ export function SessionRunner(props: SessionRunnerProps) {
           guidance.current?.sessionExerciseId ?? null
         : null;
   const currentActionTargetId = actionTargetId(guidance.currentAction);
+  // Reconciliation may refresh occurrences after focus has already moved.
+  // Keep the last pending URL update until its action or owner changes.
+  useLayoutEffect(() => actionFragment.cancel, [
+    actionFragment,
+    props.ownerId,
+    props.sessionId,
+    currentActionId,
+    currentActionTargetId,
+    failedSetRecoverySignature,
+    skipRecoveryExerciseId,
+  ]);
   const restingWorkingSetTargetId =
     currentActionKind === "rest"
       ? actionTargetId(
@@ -1753,17 +1755,15 @@ export function SessionRunner(props: SessionRunnerProps) {
     restingWorkingSetTargetId,
   ]);
   useEffect(() => {
-    if (manuallyScrolledActionRef.current === currentActionId) return;
+    if (rehearsalOpen || manuallyScrolledActionRef.current === currentActionId) return;
     const disclosureGeneration = exerciseDisclosureGenerationRef.current;
     const previousActionId = previousCurrentActionIdRef.current;
     const previousActionSessionExerciseId =
       previousCurrentActionSessionExerciseIdRef.current;
-    const linkedExerciseTarget = decodeURIComponent(
-      window.location.hash.slice(1),
-    );
+    const linkedExerciseTarget = workoutHashTarget(window.location.hash);
     const explicitExerciseOwnsRestFocus =
       (currentActionKind === "rest" || extraRestExerciseId != null) &&
-      linkedExerciseTarget.startsWith("exercise-") &&
+      linkedExerciseTarget?.startsWith("exercise-") &&
       lastConsumedWorkoutHashRef.current === linkedExerciseTarget;
     if (skipRecoveryExerciseId != null) {
       previousCurrentActionIdRef.current = currentActionId;
@@ -1835,11 +1835,11 @@ export function SessionRunner(props: SessionRunnerProps) {
         exerciseDisclosureGenerationRef.current !== disclosureGeneration
       ) return;
       if (!reconcileInitialCurrentAction) {
-        lastConsumedWorkoutHashRef.current = currentActionTargetId;
-        window.history.replaceState(
-          window.history.state,
-          "",
-          `${window.location.pathname}${window.location.search}#${currentActionTargetId}`,
+        actionFragment.follow(
+          currentActionTargetId,
+          () => runnerActiveRef.current && !pageUnloadingRef.current &&
+            exerciseDisclosureGenerationRef.current === disclosureGeneration,
+          () => { lastConsumedWorkoutHashRef.current = currentActionTargetId; },
         );
       }
       if (currentActionSessionExerciseId) {
@@ -1867,9 +1867,7 @@ export function SessionRunner(props: SessionRunnerProps) {
           target != null &&
           (currentActionKind === "day_warmup" ||
             currentActionKind === "exercise_warmup")
-            ? target.querySelector<HTMLElement>(
-                "button[role='checkbox'][aria-checked='false']:not([disabled])",
-              )
+            ? pendingWarmupButton(target)
             : null;
         const stableFocusTarget = target == null
           ? null
@@ -1911,6 +1909,8 @@ export function SessionRunner(props: SessionRunnerProps) {
       window.cancelAnimationFrame(focusFrame);
     };
   }, [
+    actionFragment,
+    rehearsalOpen,
     extraRestExerciseId,
     currentActionId,
     currentActionKind,
@@ -1983,6 +1983,7 @@ export function SessionRunner(props: SessionRunnerProps) {
       { ownerId: props.ownerId, sessionId: props.sessionId },
       now,
     );
+    setRestTimerInvalid(result.status === "invalid" || result.status === "foreign");
     setTimer(result.status === "restored" ? result.timer : null);
     setRestNow(now);
     setRestTimerHydrated(true);
@@ -2114,6 +2115,7 @@ export function SessionRunner(props: SessionRunnerProps) {
         id: detail.setId,
         clientKey: detail.clientKey,
         setNo: detail.entry.setNo,
+        ...queuedSetEquipment(detail.entry),
         weight: detail.entry.weight,
         weightUnit: detail.entry.weightUnit,
         reps: detail.entry.reps,
@@ -2249,19 +2251,24 @@ export function SessionRunner(props: SessionRunnerProps) {
       setOccurrences((current) =>
         mergeEquipmentSelectionOccurrenceStates(current, detail.occurrenceStates),
       );
-      const serverSnapshot =
-        props.equipmentSetups[detail.sessionExerciseId]?.currentSnapshotId ??
-        null;
-      if (serverSnapshot !== detail.snapshotId) {
-        setComparisonRefreshTargets((current) => ({
-          ...current,
-          [detail.sessionExerciseId]: detail.snapshotId ?? "none",
-        }));
-      }
-      router.refresh();
+      setEquipmentAcknowledgements((current) => {
+        const id = detail.sessionExerciseId;
+        const pending = pendingEquipmentComparison({
+          sessionExerciseId: id,
+          serverSnapshotId: props.equipmentSetups[id]?.currentSnapshotId ?? null,
+          serverOccurrences: equipmentOccurrences,
+          pending: current[id],
+          received: detail,
+        });
+        if (pending === current[id]) return current;
+        const next = { ...current };
+        if (pending) next[id] = pending;
+        else delete next[id];
+        return next;
+      });
     };
     return subscribeToEquipmentSelectionOutboxStatus(onStatus);
-  }, [props.equipmentSetups, props.exercises, router]);
+  }, [props.equipmentSetups, props.exercises, equipmentOccurrences]);
 
   useEffect(
     () => () => {
@@ -2277,14 +2284,10 @@ export function SessionRunner(props: SessionRunnerProps) {
   const plannedPerformed = guidance.totals.plannedPerformed;
   const extraPerformed = guidance.totals.extraPerformed;
   const workoutOnlyPerformed = guidance.totals.workoutOnlyPerformed;
-  const pendingWorking = guidance.totals.pending;
   const pendingPlannedOccurrences = occurrences.filter(
     (occurrence) =>
       occurrence.origin === "planned" && occurrence.outcome === "pending",
   ).length;
-  const sessionEquipmentEntries = equipmentSelectionOutbox.entries.filter(
-    (entry) => entry.ownerId === props.ownerId && entry.sessionId === props.sessionId,
-  );
   const finishEquipmentReasonAvailable = pendingPlannedOccurrences > 0 &&
     occurrences.filter((occurrence) => occurrence.outcome === "pending")
       .every((occurrence) => {
@@ -2370,8 +2373,11 @@ export function SessionRunner(props: SessionRunnerProps) {
     outbox.quarantined.length > 0 ||
     outbox.error != null ||
     occurrenceOutbox.error != null;
+  const timingNeedsReview = timing.reviewRequired || serverNeedsTimingReview;
+  const excessNoteLength = finishNote.length - WORKOUT_FINISH_NOTE_LIMIT;
+  const finishNoteTooLong = excessNoteLength > 0;
   const effectiveDurationChoice =
-    timing.reviewRequired && durationChoice === "wall_clock_no_stale_signal"
+    timingNeedsReview && durationChoice === "wall_clock_no_stale_signal"
       ? null
       : durationChoice;
   const ownerReportedSeconds = validateOwnerReportedActiveMinutes(
@@ -2381,22 +2387,57 @@ export function SessionRunner(props: SessionRunnerProps) {
   const durationReviewReady =
     effectiveDurationChoice === "interruption_unknown" ||
     (effectiveDurationChoice === "wall_clock_no_stale_signal" &&
-      !timing.reviewRequired) ||
+      !timingNeedsReview) ||
     (effectiveDurationChoice === "owner_reported" &&
       ownerReportedSeconds != null &&
       ownerReportedSeconds <= timing.wallClockSeconds);
 
-  const finishBlocker = finishing
-    ? { message: "Saving workout…", target: null }
-    : finishConflictDetected
-      ? { message: "Review the saved workout before retrying this finish request.", target: "finish-conflict-details" }
-      : finishBlocked
-        ? { message: "Resolve pending or failed saves before finishing.", target: "finish-unsaved-details" }
-        : !durationReviewReady
-          ? { message: "Review active time before saving.", target: "active-workout-timing-review" }
-          : finishRecoveryCommand == null && pendingPlannedOccurrences > 0 && !finishReasonReady
-            ? { message: "Choose why you are finishing early before saving.", target: "completion-reason" }
-            : null;
+  function getFinishBlocker() {
+    if (finishing) return { message: "Saving workout…", target: null };
+    if (unreadableFinish) return {
+      message: "Repbook can’t read the previous finish details. Review the copy on this device.",
+      target: "unreadable-finish",
+    };
+    if (finishNoteTooLong) return {
+      message: `Shorten your note by ${excessNoteLength.toLocaleString("en-CA")} ${excessNoteLength === 1 ? "character" : "characters"} before saving.`,
+      target: "finish-note",
+    };
+    if (finishConflictDetected) return {
+      message: "Review the saved workout before retrying this finish request.",
+      target: "finish-conflict-details",
+    };
+    if (finishBlocked) return {
+      message: "Resolve pending or failed saves before finishing.",
+      target: "finish-unsaved-details",
+    };
+    // A retained command may already have committed. Retry exactly once per
+    // tap, even after the clock crossed the review threshold.
+    if (finishRecoveryCommand) return null;
+    if (!durationReviewReady) return {
+      message: "Review active time before saving.",
+      target: "active-workout-timing-review",
+    };
+    if (pendingPlannedOccurrences > 0 && !finishReasonReady) return {
+      message: "Choose why you are finishing early before saving.",
+      target: "completion-reason",
+    };
+    return null;
+  }
+  const finishBlocker = getFinishBlocker();
+  const timingFirst = timingNeedsReview || finishRecoveryCommand != null;
+  const finishReasonField = (
+    <WorkoutFinishReason
+      remaining={pendingPlannedOccurrences}
+      reason={finishRecoveryCommand ? finishRecoveryCommand.completionReason ?? null : completionReason}
+      retained={finishRecoveryCommand != null}
+      saving={finishing}
+      equipmentReasonAvailable={finishEquipmentReasonAvailable}
+      onChange={(reason) => {
+        setCompletionReason(reason);
+        setFinishError(null);
+      }}
+    />
+  );
 
   function plannedExerciseNameForOccurrence(
     occurrence: SessionOccurrenceData,
@@ -2416,6 +2457,7 @@ export function SessionRunner(props: SessionRunnerProps) {
     occurrence: SessionOccurrenceData,
   ): boolean {
     if (!occurrence.sessionExerciseId) return false;
+    if (comparisonRefreshTargets[occurrence.sessionExerciseId]) return true;
     const setup = safeEquipmentSetups[occurrence.sessionExerciseId];
     const compatibleChoiceNotDurable =
       setup?.decisionState === "ready" &&
@@ -2524,15 +2566,18 @@ export function SessionRunner(props: SessionRunnerProps) {
       return false;
     }
     const setup = safeEquipmentSetups[exercise.id];
-    const pendingEquipmentSelection = equipmentSelectionOutbox.entries
-      .filter((entry) =>
-        entry.ownerId === props.ownerId && entry.sessionId === props.sessionId &&
-        entry.sessionExerciseId === exercise.id && entry.operation === "select")
-      .at(-1) ?? null;
-    const pendingEquipmentOption = pendingEquipmentSelection == null ? null :
-      setup?.options.find((option) =>
-        option.equipmentItemId === pendingEquipmentSelection.equipmentItemId &&
-        option.attachmentItemId === pendingEquipmentSelection.attachmentItemId) ?? null;
+    const pendingEquipmentSelection = latestEquipmentEntry.get(exercise.id);
+    if ((comparisonRefreshTargets[exercise.id] && !pendingEquipmentSelection) ||
+        equipmentSetChanged(occurrence, equipmentOccurrences)) {
+      toast.error("The equipment changed. Check the updated setup before logging this set.");
+      return false;
+    }
+    if (pendingEquipmentSelection && (
+      !setup || equipmentLoadMeanings[exercise.id] === "legacy_unknown"
+    )) {
+      toast.error("Check the equipment selection before logging this set.");
+      return false;
+    }
     const decision = resolveSetLoggingEquipment({
       hasSetup: setup != null,
       hasAvailableSnapshot:
@@ -2541,11 +2586,7 @@ export function SessionRunner(props: SessionRunnerProps) {
       optionCount: setup?.options.length ?? 0,
       decisionState: setup?.decisionState ?? "legacy_unknown",
       recordsLoad: performed.measurement.weight != null,
-      effectiveLoadMeaning: setup
-        ? (pendingEquipmentOption?.loadEntryMeaning ??
-            equipmentLoadMeanings[exercise.id] ??
-            setup.loadEntryMeaning) ?? null
-        : "legacy_unknown",
+      effectiveLoadMeaning: equipmentLoadMeanings[exercise.id] ?? "legacy_unknown",
     });
     if (decision.status === "choose_setup") {
       toast.error("Choose the physical equipment setup before logging this set.");
@@ -2620,12 +2661,13 @@ export function SessionRunner(props: SessionRunnerProps) {
         return false;
       }
       markWorkoutInteraction(WORKOUT_INTERACTION_MARKS.setRetainedLocally);
+      const retained = queued.entry ? { ...set, ...queuedSetEquipment(queued.entry) } : set;
       setExercises((current) =>
         current.map((candidate) =>
           candidate.id !== exercise.id ||
           candidate.sets.some((existing) => existing.clientKey === set.clientKey)
             ? candidate
-            : { ...candidate, sets: [...candidate.sets, set] },
+            : { ...candidate, sets: [...candidate.sets, retained] },
         ),
       );
       // Rest-timer reconciliation has its own cross-tab lock and ordering
@@ -2762,7 +2804,12 @@ export function SessionRunner(props: SessionRunnerProps) {
   }
 
   async function retrySet(clientKey: string) {
-    const retried = await retryWorkoutSet(clientKey);
+    const entry = sessionEntries.find((candidate) => candidate.clientKey === clientKey);
+    if (!entry) {
+      toast.error("This device copy changed. Reopen recovery and try again.");
+      return;
+    }
+    const retried = await recoverDeviceSave({ kind: "set", entry }, "retry");
     if (!retried.ok) toast.error(retried.reason);
     else {
       window.setTimeout(
@@ -2778,10 +2825,7 @@ export function SessionRunner(props: SessionRunnerProps) {
       toast.error("This device copy changed. Reopen recovery and try again.");
       return;
     }
-    const removed = await discardWorkoutSetDeviceCopy(
-      window.localStorage,
-      entry,
-    );
+    const removed = await recoverDeviceSave({ kind: "set", entry }, "discard");
     if (!removed.ok) {
       toast.error(removed.reason);
       return;
@@ -2792,13 +2836,6 @@ export function SessionRunner(props: SessionRunnerProps) {
         sets: exercise.sets.filter((set) => set.clientKey !== clientKey),
       }))
     );
-    if (entry) {
-      publishWorkoutSetOutboxEvent({
-        type: "discarded",
-        clientKey,
-        sessionId: entry.sessionId,
-      });
-    }
   }
 
   const transitionRestTimer = useCallback(async (
@@ -3191,6 +3228,7 @@ export function SessionRunner(props: SessionRunnerProps) {
   ]);
 
   async function handleFinish() {
+    if (finishing || finishNoteTooLong || unreadableFinish || finishConflictDetected) return;
     if (finishBlocked) {
       toast.error(
         skipConfirmationExerciseId != null
@@ -3203,10 +3241,7 @@ export function SessionRunner(props: SessionRunnerProps) {
       );
       return;
     }
-    if (
-      finishRecoveryCommand != null &&
-      deploymentRecoveryRequired()
-    ) {
+    if (deploymentRecoveryRequired()) {
       setFinishError(
         "Reload to retry saving the workout.",
       );
@@ -3249,11 +3284,13 @@ export function SessionRunner(props: SessionRunnerProps) {
             }
           : { basis: effectiveDurationChoice! },
     };
+    const stillCurrent = captureDeviceSession();
     setFinishing(true);
     setFinishError(null);
     try {
       const completion = await withOutboxLock(() =>
         withOccurrenceMutationOutboxLock(async () => {
+          if (!stillCurrent()) return { blocked: true as const, result: null };
           const latestSetQueue = getWorkoutSetOutboxSnapshot();
           const latestOccurrenceQueue = getOccurrenceMutationOutboxSnapshot();
           const freshExitQueues: WorkoutExitQueues = {
@@ -3275,26 +3312,53 @@ export function SessionRunner(props: SessionRunnerProps) {
           if (finishBlockedByRecordedWork(freshExitQueues)) {
             return { blocked: true as const, result: null };
           }
+          const next = finishRecoveryCommand && finishRaw.current != null
+            ? finishRaw.current
+            : JSON.stringify(command);
           if (
             !writeFinishRecovery(
               window.localStorage,
               finishRecoveryKey,
-              command,
+              finishRaw.current,
+              next,
             )
           ) {
             throw new Error("finish_recovery_storage_unavailable");
           }
+          finishRaw.current = next;
           setFinishRecoveryCommand(command);
-          removeFinishRecovery(window.localStorage, legacyFinishRecoveryKey);
+          if (legacyFinishRaw.current != null) {
+            writeFinishRecovery(window.localStorage, legacyFinishRecoveryKey, legacyFinishRaw.current, null);
+            legacyFinishRaw.current = null;
+          }
           await clearMatchingRestTimer();
+          if (!stillCurrent()) return { blocked: true as const, result: null };
           const { version: _recoveryVersion, ...completionInput } = command;
           void _recoveryVersion;
           const result = await withDocumentActionDeadline(
             completeSession(completionInput),
           );
+          // Keep the original on network failure or conflict. Only a definitive
+          // rejection can unlock edits. Keep timing reviews across a reload.
+          if (stillCurrent() && result?.ok === false && result.code !== "finish_payload_conflict") {
+            const needsTiming = result.code === "duration_review_required" ||
+              result.code === "invalid_duration_review";
+            const reviewed = needsTiming
+              ? JSON.stringify({ ...command, timingReviewRequired: true })
+              : null;
+            if (writeFinishRecovery(window.localStorage, finishRecoveryKey, next, reviewed)) {
+              finishRaw.current = reviewed;
+            }
+            if (needsTiming) {
+              setServerNeedsTimingReview(true);
+              setDurationChoice(null);
+            }
+            setFinishRecoveryCommand(null);
+          }
           return { blocked: false as const, result };
         }),
       );
+      if (!stillCurrent()) return;
       if (completion.blocked) {
         setFinishError(
           "A recorded workout change entered the device queue. Review it before finishing.",
@@ -3305,11 +3369,6 @@ export function SessionRunner(props: SessionRunnerProps) {
       const result = completion.result;
       if (result?.ok === false) {
         setFinishConflictDetected(result.code === "finish_payload_conflict");
-        if (result.code !== "finish_payload_conflict") {
-          removeFinishRecovery(window.localStorage, finishRecoveryKey);
-          removeFinishRecovery(window.localStorage, legacyFinishRecoveryKey);
-          setFinishRecoveryCommand(null);
-        }
         setFinishError(result.message);
         if (result.code === "equipment_reason_unverified") {
           setCompletionReason(null);
@@ -3323,7 +3382,7 @@ export function SessionRunner(props: SessionRunnerProps) {
         error.message === "finish_recovery_storage_unavailable"
       ) {
         setFinishError(
-          "Repbook cannot safely retain this finish request on your device, so nothing was sent. Free device storage or reload, then try again.",
+          "Repbook could not keep these finish details. Nothing was sent. Check other tabs and device storage before you reload.",
         );
         setFinishing(false);
         return;
@@ -3428,7 +3487,7 @@ export function SessionRunner(props: SessionRunnerProps) {
   function retryOccurrenceEntry(
     entry: (typeof sessionOccurrenceEntries)[number],
   ) {
-    void retryOccurrenceMutation(entry.clientKey).then((retried) => {
+    void recoverDeviceSave({ kind: "occurrence", entry }, "retry").then((retried) => {
       if (!retried.ok) toast.error(retried.reason);
     });
   }
@@ -3436,7 +3495,7 @@ export function SessionRunner(props: SessionRunnerProps) {
   function discardOccurrenceEntry(
     entry: (typeof sessionOccurrenceEntries)[number],
   ) {
-    void removeOccurrenceMutation(entry.clientKey).then((removed) => {
+    void recoverDeviceSave({ kind: "occurrence", entry }, "discard").then((removed) => {
       if (!removed.ok) {
         toast.error(removed.reason);
         return;
@@ -3444,11 +3503,6 @@ export function SessionRunner(props: SessionRunnerProps) {
       setAcknowledgedOccurrenceIds((current) =>
         current.filter((id) => id !== entry.occurrenceId),
       );
-      publishOccurrenceMutationOutboxEvent({
-        type: "discarded",
-        clientKey: entry.clientKey,
-        sessionId: entry.sessionId,
-      });
     });
   }
 
@@ -3507,6 +3561,7 @@ export function SessionRunner(props: SessionRunnerProps) {
         // The user's extra-set editor owns focus while its rest begins.
         exerciseDisclosureGenerationRef.current += 1;
         const focusTarget = `exercise-${sessionExerciseId}`;
+        actionFragment.cancel();
         lastConsumedWorkoutHashRef.current = focusTarget;
         window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#${focusTarget}`);
         setExpandedId(sessionExerciseId);
@@ -3608,7 +3663,7 @@ export function SessionRunner(props: SessionRunnerProps) {
     } finally {
       appendInFlightRef.current = false;
     }
-  }, [appendRecoveryKey, exercises, occurrences, primeRestCue, props.ownerId, props.sessionId, refreshRestTimer]);
+  }, [actionFragment, appendRecoveryKey, exercises, occurrences, primeRestCue, props.ownerId, props.sessionId, refreshRestTimer]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -3680,48 +3735,6 @@ export function SessionRunner(props: SessionRunnerProps) {
     : failedSetEntries.filter(
         (entry) => entry.sessionExerciseId === currentActionExercise.id,
       );
-  const allowLogWithRetainedFailure =
-    currentActionOccurrence?.kind === "working_set" &&
-    retainedFailuresForCurrentExercise.length > 0 &&
-    retainedFailuresForCurrentExercise.every(
-      (entry) =>
-        entry.reviewRequired == null &&
-        entry.orderBlocker?.occurrenceId === currentActionOccurrence.id,
-    );
-  function nextPendingOccurrenceForExercise(exerciseId: string) {
-    return occurrences.find(
-      (occurrence) =>
-        occurrence.sessionExerciseId === exerciseId &&
-        occurrence.kind === "working_set" &&
-        occurrence.outcome === "pending" &&
-        !locallyRecordedOccurrenceIds.has(occurrence.id),
-    ) ?? null;
-  }
-
-  function nextLoggableOccurrenceForExercise(exerciseId: string) {
-    const occurrence = nextPendingOccurrenceForExercise(exerciseId);
-    return occurrence &&
-      workingSetOccurrenceOrderIsEligible(
-        occurrence,
-        occurrences,
-        locallyRecordedOccurrenceIds,
-      )
-      ? occurrence
-      : null;
-  }
-
-  function pendingPreparationForExercise(exerciseId: string) {
-    const workingOccurrence = nextPendingOccurrenceForExercise(exerciseId);
-    if (!workingOccurrence) return null;
-    return occurrences.find(
-      (occurrence) =>
-        occurrence.kind === "exercise_warmup" &&
-        occurrence.sessionExerciseId === exerciseId &&
-        occurrence.outcome === "pending" &&
-        occurrence.sequenceIdx < workingOccurrence.sequenceIdx,
-    ) ?? null;
-  }
-
   function revealExerciseCard(exerciseId: string) {
     setExpandedId(exerciseId);
     if (!activeGroupMemberIds.has(exerciseId)) return;
@@ -3756,6 +3769,7 @@ export function SessionRunner(props: SessionRunnerProps) {
       revealExerciseCard(occurrenceAction.sessionExerciseId);
     }
     setFinishOpen(false);
+    actionFragment.cancel();
     lastConsumedWorkoutHashRef.current = targetId;
     staleWorkoutActionHashRef.current = false;
     window.history.replaceState(
@@ -3803,62 +3817,112 @@ export function SessionRunner(props: SessionRunnerProps) {
     requestAnimationFrame(() => {
       const target = document.getElementById(targetId);
       if (!target) return;
-      revealWorkoutTarget(target, activeWorkoutScrollBehavior());
-      const focusTarget = firstVisibleFocusable(target.parentElement ?? target);
-      (focusTarget ?? target).focus({ preventScroll: true });
+      // An unconfirmed skip offers a retry. A confirmed skip needs a choice,
+      // so keep focus on its explanation until the user chooses an action.
+      const destination = target.querySelector<HTMLButtonElement>(
+        "button[data-skip-retry]:not(:disabled)",
+      ) ?? target;
+      revealWorkoutTarget(destination, activeWorkoutScrollBehavior());
+      destination.focus({ preventScroll: true });
     });
+  }
+
+  function revealFinishCopy(kind: "set" | "change", clientKey: string) {
+    if (kind === "set") {
+      const stillRetained = getWorkoutSetOutboxSnapshot().entries.some((copy) =>
+        copy.ownerId === props.ownerId && copy.sessionId === props.sessionId && copy.clientKey === clientKey,
+      );
+      if (!stillRetained) return;
+      setUnmatchedSetCopy(clientKey);
+    }
+    setFinishOpen(true);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!runnerActiveRef.current || isEditingWorkoutField()) return;
+      const target = document.getElementById(`finish-${kind}-${clientKey}`);
+      target?.scrollIntoView({ block: "center", behavior: "instant" });
+      target?.focus({ preventScroll: true });
+    }));
+  }
+
+  function afterFinishDismissal(targetId: string, focus: () => void) {
+    // Wait for the drawer's focus trap and return-focus animation to release.
+    const drawer = document.querySelector('[data-testid="finish-workout-scroll"]');
+    const generation = ++exerciseDisclosureGenerationRef.current;
+    setFinishOpen(false);
+    actionFragment.cancel();
+    lastConsumedWorkoutHashRef.current = targetId;
+    staleWorkoutActionHashRef.current = false;
+    // This is an explicit link. Let the router adopt the fragment so its
+    // next refresh cannot replace it with the previous destination.
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${window.location.search}#${targetId}`,
+    );
+    let waitFrames = 120;
+    const attempt = () => {
+      if (!runnerActiveRef.current || generation !== exerciseDisclosureGenerationRef.current ||
+          workoutHashTarget(window.location.hash) !== targetId) return;
+      if (drawer?.isConnected && waitFrames-- > 0) {
+        requestAnimationFrame(attempt);
+        return;
+      }
+      if (!isEditingWorkoutField()) focus();
+    };
+    requestAnimationFrame(attempt);
   }
 
   function revealUnsavedSet(entry: WorkoutSetOutboxEntry) {
     const targetId = `exercise-${entry.sessionExerciseId}`;
-    setFinishOpen(false);
+    // Finish can contain retained work that no longer has a ledger row.
+    // Never substitute another copy, even for the same exercise and set.
+    if (!shownExercises.some((exercise) => exercise.id === entry.sessionExerciseId) ||
+        (skipRecoveryExerciseId != null && skipRecoveryExerciseId !== entry.sessionExerciseId)) {
+      revealFinishCopy("set", entry.clientKey);
+      return;
+    }
     revealExerciseCard(entry.sessionExerciseId);
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${window.location.search}#${targetId}`,
-    );
-    requestAnimationFrame(() => {
-      const target = document.getElementById(targetId);
-      if (!target) return;
-      revealWorkoutTarget(target, activeWorkoutScrollBehavior());
-      const focusTarget = target.querySelector<HTMLElement>(
-        "button, [href], input",
-      );
-      focusTarget?.focus({ preventScroll: true });
+    afterFinishDismissal(targetId, () => {
+      const target = document.getElementById(`retained-set-${entry.clientKey}`);
+      if (!target || !document.getElementById(targetId)?.contains(target) || !target.getClientRects().length) {
+        revealFinishCopy("set", entry.clientKey);
+        return;
+      }
+      revealWorkoutTarget(target, "instant");
+      target.focus({ preventScroll: true });
     });
   }
 
+  const reviewTrayCopy = useEffectEvent((event: Event) => {
+    if (!(event instanceof CustomEvent)) return;
+    const copy = sessionEntries.find((entry) => entry.clientKey === event.detail);
+    if (copy) revealUnsavedSet(copy);
+  });
+  useEffect(() => {
+    const review = (event: Event) => reviewTrayCopy(event);
+    window.addEventListener(REVIEW_WORKOUT_SET_COPY, review);
+    return () => window.removeEventListener(REVIEW_WORKOUT_SET_COPY, review);
+  }, []);
+
   function revealOrderBlocker(targetId: string) {
-    const blocker = occurrences.find((occurrence) => {
-      if (occurrence.kind !== "working_set") {
-        return targetId === `warmup-occurrence-${occurrence.id}`;
-      }
-      if (!occurrence.sessionExerciseId) return false;
-      const position = workingSetDisplayPosition(occurrence, occurrences);
-      const prefix = position.kind === "extra" ? "added-set-entry" : "set-entry";
-      return `${prefix}-${occurrence.sessionExerciseId}-${occurrence.id}` === targetId;
-    });
-    if (blocker?.sessionExerciseId) {
-      revealExerciseCard(blocker.sessionExerciseId);
-    } else if (blocker) {
+    const blocker = workoutRecoveryDestination(targetId, shownExercises, occurrences, locallyRecordedOccurrenceIds);
+    if (!blocker || blocker.kind === "exercise") {
+      if (online) void checkWorkout();
+      else toast.error("Reconnect to check the workout order.");
+      return;
+    }
+    if (blocker.exerciseId) {
+      revealExerciseCard(blocker.exerciseId);
+    } else {
       setWarmupPlanOpen(true);
     }
-    setFinishOpen(false);
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${window.location.search}#${targetId}`,
-    );
-    window.requestAnimationFrame(() => {
+    afterFinishDismissal(targetId, () => {
       const target = document.getElementById(targetId);
       if (!target) return;
       revealWorkoutTarget(target, activeWorkoutScrollBehavior());
-      const focusTarget = blocker?.kind !== "working_set"
-        ? target.querySelector<HTMLElement>(
-            "button[role='checkbox'][aria-checked='false']:not([disabled])",
-          ) ?? firstVisibleFocusable(target)
-        : firstVisibleFocusable(target);
+      const focusTarget = blocker.kind === "warmup"
+        ? pendingWarmupButton(target)
+        : target;
       (focusTarget ?? target).focus({ preventScroll: true });
     });
   }
@@ -3917,7 +3981,7 @@ export function SessionRunner(props: SessionRunnerProps) {
           : "review" as const;
     const attachments: ContextualNoteScopeValue["attachments"] = [];
     if (occurrence && exercise) {
-      if (timer) {
+      if (timer && occurrence.completedSetId) {
         attachments.push({
           key: `rest:${occurrence.id}`,
           kind: "rest",
@@ -4112,12 +4176,13 @@ export function SessionRunner(props: SessionRunnerProps) {
               ? `Set ${blocker.setNo}`
               : `Round ${blocker.groupRound} · Set ${blocker.setNo}`,
         blockerExerciseName: blocker.exerciseName,
-        blockerTargetId:
-          workoutSetOrderBlockerTargetId(blocker) ?? undefined,
+        blockerTargetId: occurrences.some((row) => row.id === blocker.occurrenceId)
+          ? workoutSetOrderBlockerTargetId(blocker) ?? undefined
+          : undefined,
       };
     }
     return blockers;
-  }, [failedSetEntries]);
+  }, [failedSetEntries, occurrences]);
   const setReviewRequired = useMemo(
     () => Object.fromEntries(
       failedSetEntries
@@ -4130,7 +4195,7 @@ export function SessionRunner(props: SessionRunnerProps) {
     guidance.currentAction?.kind === "working_set";
   const currentPreparationBlocker = currentWorkingAction == null
     ? null
-    : pendingPreparationForExercise(currentWorkingAction.sessionExerciseId);
+    : nextByExercise.get(currentWorkingAction.sessionExerciseId)?.preparation ?? null;
   const currentMetricType = currentWorkingExercise == null
     ? null
     : resolveFutureSetWriterMetricType({
@@ -4140,35 +4205,65 @@ export function SessionRunner(props: SessionRunnerProps) {
   const currentEquipmentDecision = currentWorkingExercise == null
     ? null
     : safeEquipmentSetups[currentWorkingExercise.id]?.decisionState ?? null;
-  const currentActionBlockingReason = unresolvedExerciseSkip
-    ? "Resolve the exercise skip before continuing."
-    : currentWorkingAction == null || currentWorkingExercise == null
-      ? null
-      : currentPreparationBlocker != null
-        ? `Complete ${plannedExerciseNameForOccurrence(currentPreparationBlocker) ?? currentWorkingExercise.name} preparation first.`
-        : retainedFailuresForCurrentExercise.length > 0 &&
-            !allowLogWithRetainedFailure
-          ? "Retry or discard the unsaved copy before logging this set."
-        : currentEquipmentDecision === "unavailable"
+  function getCurrentSetBlocker(): CurrentSetBlocker | null {
+    if (unresolvedExerciseSkip) {
+      return { kind: "exercise_skip", reason: "Resolve the exercise skip before continuing." };
+    }
+    if (!currentWorkingAction || !currentWorkingExercise) return null;
+    if (currentPreparationBlocker) {
+      return {
+        kind: "preparation",
+        targetId: `warmup-occurrence-${currentPreparationBlocker.id}`,
+        reason: `Complete ${plannedExerciseNameForOccurrence(currentPreparationBlocker) ?? currentWorkingExercise.name} preparation first.`,
+      };
+    }
+    const failed = retainedFailuresForCurrentExercise.find((entry) =>
+      entry.reviewRequired != null || entry.orderBlocker?.occurrenceId !== currentWorkingAction.occurrenceId,
+    );
+    if (failed) {
+      return {
+        kind: "failed_set",
+        clientKey: failed.clientKey,
+        reason: "Retry or discard the unsaved copy before logging this set.",
+      };
+    }
+    if (currentEquipmentDecision === "unavailable" || currentEquipmentDecision === "incompatible") {
+      return {
+        kind: "replace_equipment",
+        reason: currentEquipmentDecision === "unavailable"
           ? "Equipment unavailable. Replace for today or skip exercise."
-          : currentEquipmentDecision === "configuration_incomplete"
-            ? "Complete equipment setup before logging this set."
-          : currentEquipmentDecision === "incompatible"
-            ? "Equipment setup incompatible. Replace for today or skip exercise."
-            : currentActionOccurrence != null &&
-                equipmentConfirmationBlocks(currentActionOccurrence)
-              ? "Choose equipment before logging this set."
-            : currentMetricType != null &&
-                !isSupportedSetWriterSemanticDefinition({
-                  metricType: currentMetricType,
-                  loadSemantics: currentWorkingExercise.loadSemantics,
-                })
-              ? "Measurement setup needs attention. See the exercise for recovery options."
-              : null;
+          : "Equipment setup incompatible. Replace for today or skip exercise.",
+      };
+    }
+    if (currentEquipmentDecision === "configuration_incomplete") {
+      return { kind: "complete_setup", reason: "Complete equipment setup before logging this set." };
+    }
+    if (currentActionOccurrence && equipmentConfirmationBlocks(currentActionOccurrence)) {
+      const selection = latestEquipmentEntry.get(currentWorkingExercise.id);
+      if (selection || comparisonRefreshTargets[currentWorkingExercise.id]) {
+        const reason = selection?.status === "needs_attention"
+          ? "Review the equipment change before logging."
+          : !online ? "Reconnect to confirm the setup."
+          : !selection && equipmentReadFailed ? "Try loading the updated setup again."
+          : "Waiting for the setup to save.";
+        return { kind: "check_equipment", reason };
+      }
+      return { kind: "choose_equipment", reason: "Choose equipment before logging this set." };
+    }
+    if (currentMetricType && !isSupportedSetWriterSemanticDefinition({
+      metricType: currentMetricType,
+      loadSemantics: currentWorkingExercise.loadSemantics,
+    })) {
+      return { kind: "measurement", reason: "Measurement setup needs attention. See the exercise for recovery options." };
+    }
+    return null;
+  }
+  const currentSetBlocker = getCurrentSetBlocker();
+  const currentActionBlockingReason = currentSetBlocker?.reason ?? null;
   const currentSetCommitOccurrence =
     currentWorkingAction == null || currentWorkingExercise == null
       ? null
-      : nextLoggableOccurrenceForExercise(currentWorkingExercise.id);
+      : nextByExercise.get(currentWorkingExercise.id)?.loggable ?? null;
   const currentSetFormId =
     currentWorkingSetRevealed &&
     currentActionBlockingReason == null &&
@@ -4227,11 +4322,13 @@ export function SessionRunner(props: SessionRunnerProps) {
           : unreadableRecordedCopiesPending
             ? "Review unreadable recorded-work copies before finishing."
             : "Retry or discard unsaved workout changes before finishing.";
+  // The dock, Coach and notes read the live countdown directly. Rebuild
+  // the queue for new guidance (including rest phase changes), not each second.
   const activeWorkoutViewModel = useMemo(
     () => projectActiveWorkoutViewModel({
       guidance,
       exercises: shownExercises,
-      occurrences,
+      occurrences: exerciseLedger,
       unit: props.unit,
       loadEntryMeaningByExerciseId: Object.fromEntries(
         shownExercises.map((exercise) => [
@@ -4243,12 +4340,14 @@ export function SessionRunner(props: SessionRunnerProps) {
       ),
       comparisonUnavailableByExerciseId,
       currentActionBlockingReason,
-      restRemainingSeconds: restRemainingSec,
       finishBlocked,
       completionBlocker,
-      unreadableRecordedWork: unreadableRecordedCopiesPending,
+      failedSetCopies: failedSetEntries,
+      failedWorkoutChanges: sessionOccurrenceEntries,
+      unreadableRecordedWork: outbox.quarantined.length > 0 || outbox.error != null,
       occurrenceQueueError: occurrenceOutbox.error != null,
       unresolvedExerciseSkip,
+      skipRecoveryExerciseId,
     }),
     [
       comparisonUnavailableByExerciseId,
@@ -4257,16 +4356,42 @@ export function SessionRunner(props: SessionRunnerProps) {
       equipmentLoadMeanings,
       finishBlocked,
       guidance,
+      failedSetEntries,
+      sessionOccurrenceEntries,
+      outbox.quarantined.length,
+      outbox.error,
+      skipRecoveryExerciseId,
       occurrenceOutbox.error,
-      occurrences,
+      exerciseLedger,
       props.unit,
-      restRemainingSec,
       safeEquipmentSetups,
       shownExercises,
-      unreadableRecordedCopiesPending,
       unresolvedExerciseSkip,
     ],
   );
+  // Only compare evidence while the preview is open. The ticking countdown
+  // updates the estimate, but a replaced or adjusted timer invalidates it.
+  const rehearsalInput: Omit<WorkoutRehearsalInput, "minutes" | "busyExerciseIds"> = {
+    exercises: shownExercises,
+    occurrences,
+    guidance,
+    equipmentSetups: safeEquipmentSetups,
+    intents: props.rehearsalSource?.intentBySessionExerciseId ?? {},
+    holdExerciseIds: props.rehearsalSource?.restrictedSessionExerciseIds ?? [],
+    equipmentItemBySessionExerciseId: props.rehearsalSource?.equipmentItemBySessionExerciseId,
+    restRemainingSec: !restTimerHydrated || restTimerInvalid ? null : restRemainingSec ?? 0,
+    pendingSave: finishBlocked || equipmentGuidancePending || !equipmentOutboxHydrated ||
+      finishRecoveryCommand != null || Object.keys(comparisonRefreshTargets).length > 0,
+    failedSave: activeWorkoutViewModel.recovery.length > 0 ||
+      sessionEquipmentEntries.some((entry) => entry.status === "needs_attention") ||
+      equipmentSelectionOutbox.quarantined.length > 0 || equipmentSelectionOutbox.error != null,
+  };
+  function currentRehearsalKey() {
+    return JSON.stringify([
+      props.sessionId, props.historyRevision, timer?.generationId, timer?.endsAt,
+      timer?.phase, restTimerInvalid, restTimerHydrated, workoutRehearsalEvidenceKey(rehearsalInput),
+    ]);
+  }
   const explicitSetRecoveryOccurrence =
     explicitSetRecoveryOccurrenceId == null
       ? null
@@ -4285,9 +4410,10 @@ export function SessionRunner(props: SessionRunnerProps) {
       ) {
         setExpandedId(currentActionSessionExerciseId);
       }
+      actionFragment.cancel();
       lastConsumedWorkoutHashRef.current = preparationTargetId;
       window.history.replaceState(
-        window.history.state,
+        null,
         "",
         `${window.location.pathname}${window.location.search}#${preparationTargetId}`,
       );
@@ -4308,6 +4434,7 @@ export function SessionRunner(props: SessionRunnerProps) {
         });
       });
     }, [
+      actionFragment,
       currentActionSessionExerciseId,
       preparationWarmupAction,
       preparationTargetId,
@@ -4624,14 +4751,16 @@ export function SessionRunner(props: SessionRunnerProps) {
           const dock = document.getElementById("workout-rest-status");
           if (!dock || dock.contains(target)) return;
           const rect = target.getBoundingClientRect();
+          const saves = document.querySelector('[aria-label="Device save status"]')?.getBoundingClientRect();
+          const covered = saves && saves.right > rect.left && saves.left < rect.right;
           const delta = workoutFocusScrollDelta({
             targetTop: rect.top, targetBottom: rect.bottom,
-            dockTop: dock.getBoundingClientRect().top,
+            dockTop: Math.min(dock.getBoundingClientRect().top, covered ? saves.top : Infinity),
           });
           if (delta > 0) window.scrollBy({ top: delta, behavior: "instant" });
         });
       }}
-      className="athlete-workflow one-next-workout mx-auto flex max-w-3xl flex-col gap-2 p-3 pb-[calc(var(--active-workout-overlay-bottom,calc(8rem+env(safe-area-inset-bottom)))+1rem)] min-[361px]:gap-3 sm:p-5 sm:pb-[calc(var(--active-workout-overlay-bottom,calc(8rem+env(safe-area-inset-bottom)))+1.25rem)] lg:p-8 lg:pb-24"
+      className="athlete-workflow one-next-workout mx-auto flex max-w-3xl flex-col gap-2 p-3 pb-[calc(var(--active-workout-overlay-bottom,calc(8rem+env(safe-area-inset-bottom)))+1rem)] min-[361px]:gap-3 sm:p-5 sm:pb-[calc(var(--active-workout-overlay-bottom,calc(8rem+env(safe-area-inset-bottom)))+1.25rem)] lg:px-8 lg:pt-8"
     >
       <ContextualNoteScope value={contextualNoteScope} />
       <p
@@ -4705,9 +4834,42 @@ export function SessionRunner(props: SessionRunnerProps) {
         />
       </div>
 
-      <Button type="button" variant="ghost" className="one-next-speak" onClick={() => openContextualNoteComposer()}>
-        <MessageSquareText aria-hidden="true" /> Speak or type a note
-      </Button>
+      <div className="flex flex-wrap items-center justify-between gap-x-1">
+        <Button type="button" variant="ghost" className="one-next-speak px-1" onClick={() => openContextualNoteComposer()}>
+          <MessageSquareText aria-hidden="true" /> Speak or type a note
+        </Button>
+        {props.rehearsalSource != null && (
+          <Button
+            type="button"
+            ref={rehearsalTrigger}
+            variant="ghost"
+            className="min-h-11 px-1 text-primary"
+            aria-label="Short on time? Preview a shorter workout"
+            aria-haspopup="dialog"
+            onClick={() => setRehearsal({
+              key: currentRehearsalKey(),
+              draftLimits: pendingSetDraftLimits(workoutViewKey, new Map(
+                occurrences.filter((step) => step.outcome === "pending")
+                  .map((step) => [step.id, step.sessionExerciseId]),
+              )),
+            })}
+          >
+            <Timer aria-hidden="true" /> Short on time?
+          </Button>
+        )}
+      </div>
+      {rehearsalOpen && (
+        <WorkoutRehearsal
+          open
+          onOpenChange={(open) => { if (!open) setRehearsal(null); }}
+          triggerRef={rehearsalTrigger}
+          input={{
+            ...rehearsalInput,
+            holdExerciseIds: [...rehearsalInput.holdExerciseIds, ...rehearsal.draftLimits],
+          }}
+          stale={props.rehearsalSource == null || rehearsal.key !== currentRehearsalKey()}
+        />
+      )}
       <div className="one-next-view-switch" role="group" aria-label="Workout view">
         <Button type="button" variant="ghost" aria-pressed={workoutView === "focused"}
           onClick={() => setWorkoutView("focused")}>Current set</Button>
@@ -4717,19 +4879,38 @@ export function SessionRunner(props: SessionRunnerProps) {
 
       <WorkoutRecoveryStatus
         items={activeWorkoutViewModel.recovery}
+        offline={!online && (sessionEntries.length > 0 || sessionOccurrenceEntries.length > 0)}
         onResolve={(item) => {
-          setWorkoutView("overview");
-          if (item.kind === "unresolved_exercise_skip") {
-            revealSkippedExerciseRecovery();
-            return;
+          switch (item.kind) {
+            case "unreadable_recorded_work":
+              document.getElementById("review-workout-set-copies")?.click();
+              return;
+            case "occurrence_queue_error":
+              document.getElementById("review-workout-change-copies")?.click();
+              return;
+            case "failed_change":
+              revealFinishCopy("change", item.clientKey);
+              return;
+            case "unresolved_exercise_skip":
+              revealSkippedExerciseRecovery();
+              return;
+            case "failed_set": {
+              const entry = failedSetEntries.find((copy) => copy.clientKey === item.clientKey);
+              if (entry) revealUnsavedSet(entry);
+            }
           }
-          const entry = failedSetEntries.find(
-            (candidate) =>
-              candidate.sessionExerciseId === item.sessionExerciseId,
-          );
-          if (entry) revealUnsavedSet(entry);
         }}
       />
+
+      {workoutRefreshFailed && failedSetEntries.length > 0 && (
+        <div role="status" className="ui-state px-3 py-2 text-sm" data-ui-state="retained">
+          <p>Repbook couldn’t check the workout. Your set is still on this device.</p>
+          <Button type="button" variant="outline" className="mt-2 min-h-11" disabled={!online}
+            onClick={() => void checkWorkout()}>
+            Check workout again
+          </Button>
+        </div>
+      )}
 
       {timing.reviewRequired && (
         <section
@@ -4849,13 +5030,18 @@ export function SessionRunner(props: SessionRunnerProps) {
             (candidate) => candidate.id === queueItem.sessionExerciseId,
           );
           if (!exercise) return null;
-          const workingOccurrences = occurrences.filter((occurrence) =>
-            occurrence.sessionExerciseId === exercise.id && occurrence.kind === "working_set",
-          );
-          const exerciseWarmups = warmupOccurrences.filter((item) =>
-            item.sessionExerciseId === exercise.id && item.kind === "exercise_warmup");
+          const rows = exerciseLedger.byExercise.get(exercise.id);
+          const next = nextByExercise.get(exercise.id);
+          const workingOccurrences = rows?.workingOccurrences ?? [];
+          const exerciseWarmups = rows?.exerciseWarmups ?? [];
           const pendingWarmups = exerciseWarmups.filter((item) => item.outcome === "pending");
           const resolvedWarmups = exerciseWarmups.filter((item) => item.outcome !== "pending");
+          const expanded = skipRecoveryExerciseId != null
+            ? skipRecoveryExerciseId === exercise.id
+            : activeGroupMemberIds.has(exercise.id)
+              ? !collapsedActiveGroupMemberIds.has(exercise.id)
+              : expandedId === exercise.id;
+          const updatingEquipment = comparisonRefreshTargets[exercise.id] != null;
           const equipmentSetup = props.equipmentSetups[exercise.id] ?? null;
           const equipmentSetupMatches = equipmentSetup != null &&
             sessionEquipmentSetupMatchesExercise(exercise, equipmentSetup);
@@ -4871,7 +5057,7 @@ export function SessionRunner(props: SessionRunnerProps) {
             );
           const equipmentSetupForcedOpen =
             exercise.modificationType !== "skipped" &&
-            (equipmentProjectionNeedsAttention ||
+            (updatingEquipment || equipmentProjectionNeedsAttention ||
               equipmentSetupNeedsAttention ||
               (equipmentSetup != null &&
                 equipmentSetup.decisionState !== "ready") ||
@@ -4885,8 +5071,20 @@ export function SessionRunner(props: SessionRunnerProps) {
             dayName: props.templateName,
             exercise,
           });
-          const equipmentPanel =
-            exercise.modificationType !== "skipped" && equipmentSetupMatches ? (
+          const equipmentPanel = updatingEquipment && !equipmentSetupNeedsAttention ? (
+            <section aria-label={`Equipment setup for ${exercise.name}`} className="p-3 text-sm">
+              <p role="status">{!online
+                ? "Equipment changed. Reconnect to check the setup before logging this exercise."
+                : equipmentReadFailed
+                  ? "The updated equipment setup couldn’t be loaded. Your entries are still here."
+                  : "Updating equipment setup…"}</p>
+              {online && equipmentReadFailed && (
+                <Button type="button" variant="outline" className="mt-2 min-h-11" onClick={retryEquipmentRead}>
+                  Check equipment again
+                </Button>
+              )}
+            </section>
+          ) : exercise.modificationType !== "skipped" && equipmentSetupMatches ? (
             <EquipmentSetupPanel
               sessionExerciseId={exercise.id}
               exerciseName={exercise.name}
@@ -4898,12 +5096,14 @@ export function SessionRunner(props: SessionRunnerProps) {
                 equipmentSetup.loadEntryMeaning ??
                 "legacy_unknown"
               }
-              onLoadEntryMeaningChange={(meaning) =>
-                setEquipmentLoadMeanings((current) => ({
+              onLoadEntryMeaningChange={(meaning) => {
+                const snapshotId = equipmentSetup.currentSnapshotId;
+                if (!snapshotId || latestEquipmentEntry.has(exercise.id)) return;
+                setEquipmentChoices((current) => ({
                   ...current,
-                  [exercise.id]: meaning,
-                }))
-              }
+                  [exercise.id]: { snapshotId, meaning },
+                }));
+              }}
               onReplaceForToday={() => {
                 setExpandedId(exercise.id);
                 setAdjustment({
@@ -4948,6 +5148,8 @@ export function SessionRunner(props: SessionRunnerProps) {
             />
           ) : null}
           <ExerciseCard
+            draftScope={workoutViewKey}
+            onRestoreSkippedSet={(occurrence) => applyOccurrenceMutation(occurrence, "restore")}
             focused={workoutView === "focused"}
             key={`${exercise.id}:${exercise.exerciseId}:${exercise.metricType}:${exercise.loadType}:${exercise.loadSemantics}`}
             exercise={exercise}
@@ -4977,17 +5179,12 @@ export function SessionRunner(props: SessionRunnerProps) {
                 (item) => item.sessionExerciseId === exercise.id,
               )!
             }
-            expanded={
-              skipRecoveryExerciseId != null
-                ? skipRecoveryExerciseId === exercise.id
-                : activeGroupMemberIds.has(exercise.id)
-                  ? !collapsedActiveGroupMemberIds.has(exercise.id)
-                  : expandedId === exercise.id
-            }
+            expanded={expanded}
             equipmentDecision={equipmentPanel ? (
               equipmentSetupForcedOpen ? (
                 <div
                   id={`equipment-setup-${exercise.id}`}
+                  tabIndex={-1}
                   data-testid="exercise-equipment-setup"
                   data-ui-surface={
                     equipmentSetup?.decisionState === "ready"
@@ -5003,6 +5200,16 @@ export function SessionRunner(props: SessionRunnerProps) {
                 >
                   {equipmentPanel}
                 </div>
+              ) : expanded && equipmentSetup && (
+                equipmentSetup.options.length > 1 || equipmentSetup.loadEntryMeaningChoices.length > 0
+              ) ? (
+                <details className="border-t text-sm" data-testid="change-equipment">
+                  <summary className="min-h-11 cursor-pointer content-center px-3 py-2 font-medium text-primary [overflow-wrap:anywhere]">
+                    Equipment · {equipmentSetup.currentEquipmentLabel ?? "Change setup"}
+                    {equipmentSetup.currentAttachmentLabel && <> · {equipmentSetup.currentAttachmentLabel}</>}
+                  </summary>
+                  {equipmentPanel}
+                </details>
               ) : (
                 <div hidden aria-hidden="true">
                   {equipmentPanel}
@@ -5053,8 +5260,16 @@ export function SessionRunner(props: SessionRunnerProps) {
               setExpandedId(expandedId === exercise.id ? null : exercise.id);
             }}
             plateConfigs={safePlateConfigs}
+            weightSetup={latestEquipmentEntry.has(exercise.id)
+              ? equipmentLoadMeanings[exercise.id] && equipmentLoadMeanings[exercise.id] !== "legacy_unknown"
+                ? "pending"
+                : "checking"
+              : updatingEquipment || equipmentSetup?.cableSetupChanged ? "checking" : "ready"}
             machineLoadConfig={
               safeEquipmentSetups[exercise.id]?.machineLoadConfig ?? null
+            }
+            cableLoadConfig={
+              safeEquipmentSetups[exercise.id]?.cableLoadConfig ?? null
             }
             incrementals={props.incrementals}
             unit={props.unit}
@@ -5064,14 +5279,13 @@ export function SessionRunner(props: SessionRunnerProps) {
               null
             }
             activeOccurrence={
-              activeWorkoutViewModel.displayMode === "rest"
-                ? explicitSetRecoveryOccurrence?.sessionExerciseId === exercise.id
-                  ? explicitSetRecoveryOccurrence
-                  : nextLoggableOccurrenceForExercise(exercise.id)
-                : nextLoggableOccurrenceForExercise(exercise.id)
+              activeWorkoutViewModel.displayMode === "rest" &&
+              explicitSetRecoveryOccurrence?.sessionExerciseId === exercise.id
+                ? explicitSetRecoveryOccurrence
+                : next?.loggable ?? null
             }
             preparationBlocker={(() => {
-              const preparation = pendingPreparationForExercise(exercise.id);
+              const preparation = next?.preparation;
               return preparation
                 ? {
                     blockerOccurrenceId: preparation.id,
@@ -5119,27 +5333,12 @@ export function SessionRunner(props: SessionRunnerProps) {
                   : "No further unresolved work"
                 : null
             }
-            warmupResolved={
-              occurrences.some(
-                (occurrence) =>
-                  occurrence.kind === "exercise_warmup" &&
-                  occurrence.sessionExerciseId === exercise.id,
-              ) &&
-              occurrences.every(
-                (occurrence) =>
-                  occurrence.kind !== "exercise_warmup" ||
-                  occurrence.sessionExerciseId !== exercise.id ||
-                  occurrence.outcome !== "pending",
-              )
-            }
+            warmupResolved={exerciseWarmups.length > 0 && pendingWarmups.length === 0}
             groupContext={groupContextByExerciseId[exercise.id] ?? null}
             occurrenceChangesBlocked={
               sessionEquipmentEntries.some(
                 (entry) => entry.sessionExerciseId === exercise.id,
-              ) || (() => {
-                const occurrence = nextPendingOccurrenceForExercise(exercise.id);
-                return occurrence ? equipmentConfirmationBlocks(occurrence) : false;
-              })()
+              ) || (next != null && equipmentConfirmationBlocks(next.pending))
             }
             onSetRestored={(set) => {
               if (!runnerActiveRef.current) return;
@@ -5302,9 +5501,7 @@ export function SessionRunner(props: SessionRunnerProps) {
               handleAppendSet(exercise.id, occurrenceId, expectedSetNo)
             }
             onSkipSet={async ({ reason, reasonCode, note }, requestedOccurrence) => {
-              const occurrence =
-                requestedOccurrence ??
-                nextPendingOccurrenceForExercise(exercise.id);
+              const occurrence = requestedOccurrence ?? next?.pending;
               if (!occurrence) {
                 return false;
               }
@@ -5323,7 +5520,7 @@ export function SessionRunner(props: SessionRunnerProps) {
             setOrderBlockers={setOrderBlockers}
             setReviewRequired={setReviewRequired}
             onRevealBlocker={revealOrderBlocker}
-            onRefreshWorkout={() => router.refresh()}
+            onRefreshWorkout={() => void checkWorkout()}
             onHistoryRevisionChange={setHistoryRevision}
             onOpenCoach={() => openCoach(exercise.id)}
             onExplainInsight={(insight) => openCoach(exercise.id, insight)}
@@ -5351,7 +5548,7 @@ export function SessionRunner(props: SessionRunnerProps) {
               );
               setExpandedId(exercise.id);
             }}
-            onSkipRequestFailure={(reason, code) => {
+            onSkipRequestFailure={(reason) => {
               if (
                 pageUnloadingRef.current ||
                 !runnerActiveRef.current ||
@@ -5365,7 +5562,6 @@ export function SessionRunner(props: SessionRunnerProps) {
                 reason,
                 `Repbook did not confirm the ${skipRecoveryReasonLabel(reason)} skip. Review the exercise, then try again or return to the current set.`,
               );
-              if (code === "skip_stale") router.refresh();
               return true;
             }}
             skipConfirmationPending={
@@ -5461,15 +5657,6 @@ export function SessionRunner(props: SessionRunnerProps) {
               </Button>
               <div className="min-w-0">
                 <DrawerTitle className="text-lg">Finish workout</DrawerTitle>
-                <DrawerDescription className="mt-1 text-left">
-                  {plannedPerformed} of {totalPlanned} planned sets done. Wall clock {elapsed}.
-                  {extraPerformed > 0
-                    ? ` ${extraPerformed} extra set${extraPerformed === 1 ? "" : "s"} performed.`
-                    : ""}
-                  {workoutOnlyPerformed > 0
-                    ? ` ${workoutOnlyPerformed} workout-only set${workoutOnlyPerformed === 1 ? "" : "s"} performed.`
-                    : ""}
-                </DrawerDescription>
               </div>
             </div>
           </DrawerHeader>
@@ -5477,13 +5664,19 @@ export function SessionRunner(props: SessionRunnerProps) {
             data-testid="finish-workout-scroll"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4"
           >
-            <div className="flex flex-col gap-4">
+            <div className="flex flex-col gap-3 pt-3">
+            <DrawerDescription className="text-left">
+              {plannedPerformed} of {totalPlanned} planned sets done. Wall clock {elapsed}.
+              {extraPerformed > 0
+                ? ` ${extraPerformed} extra set${extraPerformed === 1 ? "" : "s"} performed.`
+                : ""}
+              {workoutOnlyPerformed > 0
+                ? ` ${workoutOnlyPerformed} workout-only set${workoutOnlyPerformed === 1 ? "" : "s"} performed.`
+                : ""}
+            </DrawerDescription>
             <div className="rounded-md border bg-muted/30 p-3 text-sm">
               <p>
-                {nonPerformedSummary || "All planned sets are accounted for."}
-                {pendingWorking > 0
-                  ? " Any sets left open will be marked not completed with the one reason you choose below."
-                  : ""}
+                {nonPerformedSummary ? `${nonPerformedSummary}.` : "All planned sets are accounted for."}
               </p>
               {warmupOccurrences.length > 0 && (
                 <p className="mt-1 text-xs text-muted-foreground">
@@ -5574,11 +5767,21 @@ export function SessionRunner(props: SessionRunnerProps) {
                     {sessionEntries.map((entry) => (
                       <li
                         key={entry.clientKey}
+                        id={`finish-set-${entry.clientKey}`}
+                        tabIndex={-1}
                         className="rounded-md border border-amber-700/25 bg-background/70 p-3 text-foreground"
                       >
                         <p className="font-medium">
                           {entry.exerciseName} · Set {entry.setNo}
                         </p>
+                        <p className="mt-1 break-words text-sm">
+                          {formatRetainedMeasurement(entry)}{formatRetainedContext(entry)}
+                        </p>
+                        {unmatchedSetCopy === entry.clientKey && (
+                          <p className="mt-1 text-sm">
+                            This copy has no visible set in the workout. Check the recorded details here.
+                          </p>
+                        )}
                         <p className="mt-1 text-xs text-muted-foreground">
                           {entry.status === "needs_attention"
                             ? "Save failed — copy kept on this device"
@@ -5629,14 +5832,16 @@ export function SessionRunner(props: SessionRunnerProps) {
                               Retry save
                             </Button>
                           ) : null}
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="flex-1"
-                            onClick={() => revealUnsavedSet(entry)}
-                          >
-                            Review device copy
-                          </Button>
+                          {unmatchedSetCopy !== entry.clientKey && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="flex-1"
+                              onClick={() => revealUnsavedSet(entry)}
+                            >
+                              Review device copy
+                            </Button>
+                          )}
                           {entry.status === "needs_attention" && (
                             <Button
                               type="button"
@@ -5657,6 +5862,8 @@ export function SessionRunner(props: SessionRunnerProps) {
                     {sessionOccurrenceEntries.map((entry) => (
                       <li
                         key={entry.clientKey}
+                        id={`finish-change-${entry.clientKey}`}
+                        tabIndex={-1}
                         className="rounded-md border border-amber-700/25 bg-background/70 p-3 text-foreground"
                       >
                         <p className="font-medium">{entry.label}</p>
@@ -5722,13 +5929,30 @@ export function SessionRunner(props: SessionRunnerProps) {
                 in the background.
               </p>
             )}
+            {unreadableFinish && (
+              <div id="unreadable-finish" tabIndex={-1} className="rounded-lg border p-3 text-sm">
+                <p>Reload to check your finish details. Your saved sets are unchanged.</p>
+                {unreadableFinish.raw != null && (
+                  <FinishCopyRemoval
+                    storageKey={unreadableFinish.key ?? finishRecoveryKey}
+                    raw={unreadableFinish.raw}
+                    onRemoved={() => {
+                      finishRaw.current = null;
+                      setUnreadableFinish(null);
+                    }}
+                  />
+                )}
+              </div>
+            )}
+            {!timingFirst && finishReasonField}
             <ActiveWorkoutTimingReview
               wallClockLabel={elapsed}
               wallClockSeconds={timing.wallClockSeconds}
-              reviewRequired={timing.reviewRequired}
+              reviewRequired={timingNeedsReview}
               choice={effectiveDurationChoice}
               ownerReportedMinutes={ownerReportedMinutes}
-              readOnly={finishRecoveryCommand != null}
+              readOnly={finishing || finishRecoveryCommand != null}
+              retryPending={finishRecoveryCommand != null && !finishing && !finishConflictDetected}
               onChoiceChange={(choice) => {
                 setDurationChoice(choice);
                 setFinishError(null);
@@ -5738,51 +5962,7 @@ export function SessionRunner(props: SessionRunnerProps) {
                 setFinishError(null);
               }}
             />
-            {pendingPlannedOccurrences > 0 && (
-              <div className="rounded-lg border bg-background p-3">
-                <label
-                  htmlFor="completion-reason"
-                  className="text-sm font-medium"
-                >
-                  Why are you finishing this workout early?
-                </label>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  Choose one reason for all {pendingPlannedOccurrences}{" "}
-                  {pendingPlannedOccurrences === 1
-                    ? "remaining planned item"
-                    : "remaining planned items"}. Repbook will close {pendingPlannedOccurrences === 1
-                    ? "it"
-                    : "them"} together—you do not need to skip sets or exercises
-                  one at a time. Elapsed time does not choose the reason
-                  automatically.
-                </p>
-                <select
-                  id="completion-reason"
-                  value={completionReason ?? ""}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setCompletionReason(
-                      incompleteSessionReasonIsValid(value) ? value : null,
-                    );
-                    setFinishError(null);
-                  }}
-                  className="mt-3 min-h-11 w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-required="true"
-                  disabled={finishRecoveryCommand != null}
-                >
-                  <option value="">Choose a reason</option>
-                  {INCOMPLETE_SESSION_REASONS.filter((reason) =>
-                    reason !== "equipment_unavailable_incompatible" ||
-                    finishEquipmentReasonAvailable ||
-                    finishRecoveryCommand?.completionReason === reason
-                  ).map((reason) => (
-                    <option key={reason} value={reason}>
-                      {INCOMPLETE_SESSION_REASON_LABELS[reason]}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            {timingFirst && finishReasonField}
             {finishError && (
               <div id="finish-conflict-details" tabIndex={-1} className="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
                 <p role="alert">{finishError}</p>
@@ -5799,17 +5979,16 @@ export function SessionRunner(props: SessionRunnerProps) {
                       type="button"
                       variant="ghost"
                       onClick={() => {
-                        removeFinishRecovery(
-                          window.localStorage,
-                          finishRecoveryKey,
-                        );
-                        removeFinishRecovery(
-                          window.localStorage,
-                          legacyFinishRecoveryKey,
-                        );
-                        setFinishRecoveryCommand(null);
-                        setFinishConflictDetected(false);
-                        setFinishError(null);
+                        const stillCurrent = captureDeviceSession();
+                        void withOutboxLock(() => {
+                          if (!stillCurrent()) return;
+                          if (!writeFinishRecovery(window.localStorage, finishRecoveryKey, finishRaw.current, null)) {
+                            setFinishError("The copy on this device changed. Reload to review it.");
+                            return;
+                          }
+                          finishRaw.current = null;
+                          router.replace(`/history/${props.sessionId}`);
+                        });
                       }}
                     >
                       Discard unsaved change
@@ -5822,17 +6001,25 @@ export function SessionRunner(props: SessionRunnerProps) {
               <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-3 py-2 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
                 <span>Optional note and fatigue</span>
                 <span className="text-xs text-muted-foreground">
-                  {finishNote.trim() || fatigue != null ? "Added" : "Skip if not useful"}
+                  {finishNoteTooLong ? "Over limit" : finishNote.trim() || fatigue != null ? "Added" : "Skip if not useful"}
                 </span>
               </summary>
               <div className="space-y-4 border-t p-3">
                 <Textarea
+                  id="finish-note"
+                  className="max-h-40 overflow-y-auto"
+                  aria-label="Session note (optional)"
+                  aria-describedby="finish-note-count"
+                  aria-invalid={finishNoteTooLong}
                   placeholder="Session note (optional) — how did it go?"
                   value={finishNote}
                   onChange={(e) => setFinishNote(e.target.value)}
                   rows={2}
-                  disabled={finishRecoveryCommand != null}
+                  disabled={finishRecoveryCommand != null || finishing}
                 />
+                <p id="finish-note-count" className="text-xs text-muted-foreground">
+                  {finishNote.length.toLocaleString("en-CA")} / 2,000 characters
+                </p>
                 <div>
                   <p
                     id={fatigueLabelId}
@@ -5852,7 +6039,7 @@ export function SessionRunner(props: SessionRunnerProps) {
                         size="touch"
                         className="flex-1"
                         aria-pressed={fatigue === n}
-                        disabled={finishRecoveryCommand != null}
+                        disabled={finishRecoveryCommand != null || finishing}
                         onClick={() => setFatigue(fatigue === n ? null : n)}
                       >
                         {n}
@@ -5865,20 +6052,19 @@ export function SessionRunner(props: SessionRunnerProps) {
                 </div>
               </div>
             </details>
-            {finishRecoveryCommand != null && !finishConflictDetected && (
-              <p className="text-xs leading-5 text-muted-foreground">
-                These details cannot be edited while Repbook retries saving them.
-              </p>
-            )}
             </div>
           </div>
-          <DrawerFooter className="border-t bg-popover pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+          <DrawerFooter className="max-h-[48dvh] overflow-y-auto overscroll-contain border-t bg-popover pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
             {finishBlocker && (
-              <div id="finish-save-blocker" className="text-sm" role="status">
+              <div id="finish-save-blocker" className="flex flex-wrap items-center justify-between gap-x-2 text-sm" role="status">
                 <p>{finishBlocker.message}</p>
                 {finishBlocker.target && (
-                  <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => {
+                  <Button type="button" variant="link" size="touch" className="max-w-full px-0" onClick={() => {
                     const target = document.getElementById(finishBlocker.target!);
+                    if (target?.id === "finish-note") {
+                      const section = target.closest("details");
+                      if (section) section.open = true;
+                    }
                     target?.scrollIntoView({ block: "start", behavior: activeWorkoutScrollBehavior() });
                     target?.focus({ preventScroll: true });
                   }}>
@@ -5895,12 +6081,13 @@ export function SessionRunner(props: SessionRunnerProps) {
             >
               {finishing ? "Saving workout…" : "Save workout"}
             </Button>
-            <div className="mt-2 border-t pt-2">
+            <div className="border-t pt-2">
             <ActiveWorkoutDiscard
               ownerId={props.ownerId}
               sessionId={props.sessionId}
               sessionName={props.templateName}
               triggerLabel="Discard workout"
+              onDiscardingChange={setDiscarding}
               onBeforeDiscard={() =>
                 clearMatchingRestTimer()
               }
@@ -5963,63 +6150,49 @@ export function SessionRunner(props: SessionRunnerProps) {
             currentWorkingSetRevealed
           }
           currentSetFormId={currentSetFormId}
-          currentSetBlockingReason={currentActionBlockingReason}
+          currentSetBlocker={currentSetBlocker}
           onPrimaryAction={() => {
-            if (
-              currentStatusAction?.kind === "working_set" &&
-              currentWorkingExercise != null &&
-              currentEquipmentDecision === "configuration_incomplete"
-            ) {
-              const equipment = document.getElementById(
-                `equipment-setup-${currentWorkingExercise.id}`,
-              );
-              if (equipment) {
-                revealWorkoutTarget(
-                  equipment,
-                  activeWorkoutScrollBehavior(),
-                );
+            if (currentStatusAction?.kind === "working_set" && currentWorkingExercise && currentSetBlocker) {
+              switch (currentSetBlocker.kind) {
+                case "exercise_skip":
+                  revealSkippedExerciseRecovery();
+                  return;
+                case "preparation":
+                  revealOrderBlocker(currentSetBlocker.targetId);
+                  return;
+                case "failed_set": {
+                  const entry = failedSetEntries.find((copy) => copy.clientKey === currentSetBlocker.clientKey);
+                  if (entry) revealUnsavedSet(entry);
+                  return;
+                }
+                case "replace_equipment":
+                  revealExerciseCard(currentWorkingExercise.id);
+                  setAdjustment({ exerciseId: currentWorkingExercise.id, intent: "replace_equipment" });
+                  return;
+                case "measurement":
+                case "complete_setup":
+                case "check_equipment":
+                case "choose_equipment": {
+                  const target = currentSetBlocker.kind === "measurement"
+                    ? document.getElementById(actionTargetId(currentStatusAction))
+                    : document.getElementById(`equipment-setup-${currentWorkingExercise.id}`);
+                  if (!target) {
+                    revealCurrentWorkoutAction();
+                    return;
+                  }
+                  const selector = currentSetBlocker.kind === "measurement"
+                    ? "[data-workout-measurement-error]"
+                    : currentSetBlocker.kind === "complete_setup"
+                      ? '[data-testid="complete-equipment-setup"]'
+                      : currentSetBlocker.kind === "check_equipment"
+                        ? "button:not([disabled])"
+                        : "select:not([disabled])";
+                  const field = target.querySelector<HTMLElement>(selector) ?? target;
+                  revealWorkoutTarget(field, activeWorkoutScrollBehavior());
+                  field.focus({ preventScroll: true });
+                  return;
+                }
               }
-              window.requestAnimationFrame(() => {
-                equipment
-                  ?.querySelector<HTMLElement>(
-                    '[data-testid="complete-equipment-setup"]',
-                  )
-                  ?.focus({ preventScroll: true });
-              });
-              return;
-            }
-            if (
-              currentStatusAction?.kind === "working_set" &&
-              currentWorkingExercise != null &&
-              (currentEquipmentDecision === "unavailable" ||
-                currentEquipmentDecision === "incompatible")
-            ) {
-              setExpandedId(currentWorkingExercise.id);
-              setAdjustment({
-                exerciseId: currentWorkingExercise.id,
-                intent: "replace_equipment",
-              });
-              return;
-            }
-            if (
-              currentStatusAction?.kind === "working_set" &&
-              currentWorkingExercise != null &&
-              currentEquipmentDecision === "ready" &&
-              currentSetFormId == null
-            ) {
-              const equipment = document.getElementById(
-                `equipment-setup-${currentWorkingExercise.id}`,
-              );
-              equipment?.scrollIntoView({
-                behavior: activeWorkoutScrollBehavior(),
-                block: "center",
-              });
-              window.requestAnimationFrame(() => {
-                equipment?.querySelector<HTMLElement>("select, button")?.focus({
-                  preventScroll: true,
-                });
-              });
-              return;
             }
             if (
               currentStatusAction != null &&

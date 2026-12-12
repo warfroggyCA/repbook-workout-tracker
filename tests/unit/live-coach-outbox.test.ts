@@ -294,7 +294,8 @@ describe("Live Coach device outbox", () => {
       discardLiveCoachOutboxQuarantinedEntry(
         storage,
         initial.quarantined[0]!.quarantineKey,
-        initial.quarantined[0]!.raw
+        initial.quarantined[0]!.raw,
+        queuedInput().ownerId,
       )
     ).toEqual({
       ok: true,
@@ -356,7 +357,8 @@ describe("Live Coach device outbox", () => {
       discardLiveCoachOutboxQuarantinedEntry(
         storage,
         stale.quarantineKey,
-        stale.raw
+        stale.raw,
+        queuedInput().ownerId,
       )
     ).toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
     expect(readLiveCoachOutbox(storage).quarantined[0]?.raw).toEqual(replacement);
@@ -377,7 +379,8 @@ describe("Live Coach device outbox", () => {
       discardLiveCoachOutboxQuarantinedEntry(
         storage,
         selected.quarantineKey,
-        cyclic
+        cyclic,
+        queuedInput().ownerId,
       )
     ).toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
     expect(storage.getItem(LIVE_COACH_OUTBOX_STORAGE_KEY)).toBe(storedRaw);

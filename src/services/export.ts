@@ -1,5 +1,6 @@
 import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@/db";
+import { withConsistentRead } from "@/db/transaction";
 import {
   workoutSessions,
   sessionExercises,
@@ -79,10 +80,10 @@ export function toCsv(headers: string[], rows: unknown[][]): string {
   ].join("\n");
 }
 
-export function sinceDate(weeks: number | null): Date | null {
+export function sinceDate(weeks: number | null, now = new Date()): Date | null {
   return weeks == null
     ? null
-    : new Date(Date.now() - weeks * 7 * 24 * 60 * 60 * 1000);
+    : new Date(now.getTime() - weeks * 7 * 24 * 60 * 60 * 1000);
 }
 
 function reviewedMappingContext(input: {
@@ -111,12 +112,12 @@ function reviewedMappingContext(input: {
   });
 }
 
-/** Set-level history — the spreadsheet-friendly core export (plan §16). */
-export async function buildSetsCsv(
+async function readSetExport(
   db: Db,
   userId: string,
-  since: Date | null
-): Promise<string> {
+  since: Date | null,
+  afterSetRead?: () => Promise<void>,
+) {
   const rows = await db
     .select({
       date: workoutSessions.startedAt,
@@ -247,6 +248,7 @@ export async function buildSetsCsv(
     )
     .orderBy(workoutSessions.startedAt, sessionExercises.orderIdx, completedSets.setNo);
 
+  await afterSetRead?.();
   const occurrenceOnlyRows = await db
     .select({
       date: workoutSessions.startedAt,
@@ -396,6 +398,18 @@ export async function buildSetsCsv(
   const plannedExerciseNames = new Map(
     plannedExercises.map((exercise) => [exercise.id, exercise.name])
   );
+  return { rows, occurrenceOnlyRows, ownerMappings, correctedSetIds, plannedExerciseNames };
+}
+
+/** Keep the CSV renderer outside the transaction, after all evidence is loaded. */
+export async function buildSetsCsv(
+  db: Db,
+  userId: string,
+  since: Date | null,
+  afterSetRead?: () => Promise<void>,
+): Promise<string> {
+  const { rows, occurrenceOnlyRows, ownerMappings, correctedSetIds, plannedExerciseNames } =
+    await withConsistentRead(db, (tx) => readSetExport(tx, userId, since, afterSetRead));
   const displayOccurrences = [...rows, ...occurrenceOnlyRows].flatMap((row) =>
     row.occurrenceId != null &&
     row.occurrenceKind != null &&
@@ -696,8 +710,8 @@ export async function buildPainFatigueCsv(
   userId: string,
   since: Date | null
 ): Promise<string> {
-  const [pain, fatigue] = await Promise.all([
-    db
+  const [pain, fatigue] = await withConsistentRead(db, async (tx) => [
+    await tx
       .select({
         date: painLogs.createdAt,
         sessionId: painLogs.sessionId,
@@ -728,22 +742,31 @@ export async function buildPainFatigueCsv(
         note: painLogs.note,
       })
       .from(painLogs)
-      .leftJoin(exercises, eq(painLogs.exerciseId, exercises.id))
+      .leftJoin(exercises, and(
+        eq(painLogs.exerciseId, exercises.id),
+        or(isNull(exercises.userId), eq(exercises.userId, userId)),
+      ))
       .leftJoin(completedSets, eq(painLogs.completedSetId, completedSets.id))
       .leftJoin(
         sessionExercises,
-        eq(completedSets.sessionExerciseId, sessionExercises.id),
+        and(
+          eq(completedSets.sessionExerciseId, sessionExercises.id),
+          eq(sessionExercises.sessionId, painLogs.sessionId),
+        ),
       )
       .leftJoin(workoutSessions, eq(painLogs.sessionId, workoutSessions.id))
       .where(
         and(
           eq(painLogs.userId, userId),
           isNull(painLogs.archivedAt),
-          or(isNull(painLogs.sessionId), isNull(workoutSessions.archivedAt)),
+          or(
+            isNull(painLogs.sessionId),
+            and(eq(workoutSessions.userId, userId), isNull(workoutSessions.archivedAt)),
+          ),
           ...(since ? [gte(painLogs.createdAt, since)] : [])
         )
       ),
-    db
+    await tx
       .select({
         createdAt: fatigueLogs.createdAt,
         severity: fatigueLogs.severity,
@@ -757,12 +780,12 @@ export async function buildPainFatigueCsv(
           isNull(fatigueLogs.archivedAt),
           or(
             isNull(fatigueLogs.sessionId),
-            isNull(workoutSessions.archivedAt)
+            and(eq(workoutSessions.userId, userId), isNull(workoutSessions.archivedAt))
           ),
           ...(since ? [gte(fatigueLogs.createdAt, since)] : [])
         )
       ),
-  ]);
+  ] as const);
 
   const painRows = pain.map((entry) => ({
     ...entry,

@@ -14,7 +14,7 @@ import {
 } from "@/db/schema";
 import { hevyMappingKey } from "@/services/exercise-map";
 import { convertWeight, KG_TO_LB, type LoadUnit } from "@/lib/units";
-import { estimateOneRepMax } from "@/lib/one-rep-max";
+import { EST_ONE_RM_MAX_REPS, estimateOneRepMax } from "@/lib/one-rep-max";
 import { activityDateKey, activityTypeLabel } from "@/lib/activities";
 import {
   addLocalDays,
@@ -23,6 +23,8 @@ import {
 } from "@/lib/workout-calendar";
 import {
   historyCalendarWindow,
+  parseHistoryEvidencePage,
+  type HistoryEvidencePage,
   type HistoryCalendarView,
 } from "@/lib/history-navigation";
 import {
@@ -73,6 +75,7 @@ import {
   classifyReportingTargetOutcome,
   deriveMeasurementKind,
   resolveFrozenCountingBasis,
+  type CountingBasis,
 } from "@/lib/training-report";
 import { projectReportingExerciseFamily } from "@/lib/reporting-exercise-family";
 
@@ -546,6 +549,12 @@ export function buildHistoryCalendarSessions(
             }),
           }))
       );
+      const loads = sets.flatMap(({ set, semantics }) =>
+        semantics.loadedWorkEligible && set.weight != null &&
+        set.weightUnit != null && set.reps != null
+          ? [convertWeight(set.weight, set.weightUnit, displayUnit) * set.reps]
+          : [],
+      );
       const targetEvidence = plannedTargetEvidenceForHistorySession(session);
       const targetOutcomes = summarizePrescriptionOutcomes(
         targetEvidence.outcomes,
@@ -574,19 +583,8 @@ export function buildHistoryCalendarSessions(
           session,
         ),
         sets: sets.length,
-        volume: Math.round(
-          sets.reduce(
-            (total, { set, semantics }) =>
-              total +
-                (!semantics.loadedWorkEligible ||
-                set.weight == null ||
-                set.reps == null
-                  ? 0
-                  : convertWeight(set.weight, set.weightUnit, displayUnit) *
-                    set.reps),
-            0
-          )
-        ),
+        hasLoadedVolume: loads.length > 0,
+        volume: Math.round(loads.reduce((total, load) => total + load, 0)),
         targetOutcomes,
         targetDenominatorComplete: targetEvidence.denominatorComplete,
         targetHitRate: targetOutcomes.atOrAboveRate,
@@ -657,6 +655,7 @@ export function summarizeHistory(
   let loadedSets = 0;
   let loadedVolume = 0;
   let timedActivitySeconds = 0;
+  let timedPerSideSeconds = 0;
   let distanceKm = 0;
   let excludedMetricSets = 0;
   const targetEvidence = chronological.map((session) =>
@@ -681,6 +680,7 @@ export function summarizeHistory(
       sessions: number;
       sets: number;
       volume: number;
+      hasLoadedVolume: boolean;
       durationMinutes: number;
       durationSessions: number;
     }
@@ -698,6 +698,9 @@ export function summarizeHistory(
       observations: Array<{
         sessionId: string;
         date: string;
+        setMetric: string;
+        weightUnit: string | null;
+        setNo?: number;
         metric: "estimated_strength" | "reps";
         score: number;
         weight: number | null;
@@ -732,6 +735,7 @@ export function summarizeHistory(
       sessions: 0,
       sets: 0,
       volume: 0,
+      hasLoadedVolume: false,
       durationMinutes: 0,
       durationSessions: 0,
     };
@@ -820,11 +824,13 @@ export function summarizeHistory(
       familyStats.sets += sets.length;
 
       let bestWeighted:
-        { score: number; weight: number; reps: number } | undefined;
+        { score: number; weight: number; weightUnit: string; reps: number } | undefined;
       let bestReps = 0;
       let rawObservation:
         | {
             weight: number | null;
+            weightUnit: string | null;
+            setMetric: string;
             reps: number;
             exclusionReason: SetMetricExclusionReason;
           }
@@ -890,23 +896,26 @@ export function summarizeHistory(
           }
           if (
             semantics.exclusionReason != null &&
-            (!rawObservation || set.reps >= rawObservation.reps)
+            !rawObservation && !set.excludeFromAnalytics
           ) {
             rawObservation = {
-              weight:
-                set.weight == null
-                  ? null
-                  : convertWeight(set.weight, set.weightUnit, displayUnit),
+              weight: set.weight,
+              weightUnit: set.weightUnit ?? null,
+              setMetric: set.metricType ?? metricType,
               reps: set.reps,
               exclusionReason: semantics.exclusionReason,
             };
           }
         }
-        if (set.durationSeconds != null) timedActivitySeconds += set.durationSeconds;
+        if (set.durationSeconds != null && !set.excludeFromAnalytics) {
+          if (set.metricType === "weight_duration_per_side") timedPerSideSeconds += set.durationSeconds;
+          else timedActivitySeconds += set.durationSeconds;
+        }
         if (set.distanceKm != null) distanceKm += set.distanceKm;
         if (
           measurementAssessment.progressionEligible &&
           semantics.loadedWorkEligible &&
+          set.weightUnit != null &&
           set.weight != null &&
           set.reps != null
         ) {
@@ -921,6 +930,7 @@ export function summarizeHistory(
           loadedSets += 1;
           loadedVolume += volume;
           weekly.volume += volume;
+          weekly.hasLoadedVolume = true;
           exerciseStats.volume += volume;
           familyStats.volume += volume;
           const score = semantics.estimatedStrengthEligible
@@ -929,7 +939,8 @@ export function summarizeHistory(
           if (score != null && (!bestWeighted || score > bestWeighted.score)) {
             bestWeighted = {
               score,
-              weight: Math.round(normalizedWeight * 100) / 100,
+              weight: set.weight,
+              weightUnit: set.weightUnit,
               reps: set.reps,
             };
           }
@@ -949,6 +960,8 @@ export function summarizeHistory(
               date: session.localDate,
               metric: "estimated_strength",
               score: bestWeighted.score,
+              setMetric: "weight_reps",
+              weightUnit: bestWeighted.weightUnit,
               weight: bestWeighted.weight,
               reps: bestWeighted.reps,
               exclusionReason: null,
@@ -959,6 +972,8 @@ export function summarizeHistory(
                 date: session.localDate,
                 metric: "reps",
                 score: bestReps,
+                setMetric: "reps",
+                weightUnit: null,
                 weight: null,
                 reps: bestReps,
                 exclusionReason: null,
@@ -968,6 +983,8 @@ export function summarizeHistory(
                 date: session.localDate,
                 metric: "reps",
                 score: rawObservation!.reps,
+                setMetric: rawObservation!.setMetric,
+                weightUnit: rawObservation!.weightUnit,
                 weight: rawObservation!.weight,
                 reps: rawObservation!.reps,
                 exclusionReason: rawObservation!.exclusionReason,
@@ -983,6 +1000,7 @@ export function summarizeHistory(
     sessions: number;
     sets: number;
     volume: number;
+    hasLoadedVolume: boolean;
     durationMinutes: number;
     durationSessions: number;
   }> = [];
@@ -995,6 +1013,7 @@ export function summarizeHistory(
       sessions: 0,
       sets: 0,
       volume: 0,
+      hasLoadedVolume: false,
       durationMinutes: 0,
       durationSessions: 0,
     };
@@ -1002,6 +1021,7 @@ export function summarizeHistory(
       weekStartISO: `${week}T00:00:00.000Z`,
       sessions: values.sessions,
       sets: values.sets,
+      hasLoadedVolume: values.hasLoadedVolume,
       volume: Math.round(values.volume),
       durationMinutes: Math.round(values.durationMinutes),
       durationSessions: values.durationSessions,
@@ -1017,7 +1037,7 @@ export function summarizeHistory(
       const first = observations[0];
       const latest = observations.at(-1)!;
       const comparable =
-        observations.length > 1 &&
+        first.sessionId !== latest.sessionId &&
         first.metric === latest.metric &&
         first.score > 0 &&
         first.exclusionReason == null &&
@@ -1038,6 +1058,9 @@ export function summarizeHistory(
           sourceSessionId: first.sessionId,
           localDate: first.date,
           weight: first.weight,
+          weightUnit: first.weightUnit,
+          setMetric: first.setMetric,
+          setNo: first.setNo,
           reps: first.reps,
           estimatedStrength:
             first.metric === "estimated_strength" ? Math.round(first.score) : null,
@@ -1046,6 +1069,9 @@ export function summarizeHistory(
           sourceSessionId: latest.sessionId,
           localDate: latest.date,
           weight: latest.weight,
+          weightUnit: latest.weightUnit,
+          setMetric: latest.setMetric,
+          setNo: latest.setNo,
           reps: latest.reps,
           estimatedStrength:
             latest.metric === "estimated_strength" ? Math.round(latest.score) : null,
@@ -1067,6 +1093,8 @@ export function summarizeHistory(
         (exercise.metricType === "weight_reps" ||
           exercise.metricType === "reps") &&
         exercise.loadSemantics !== "assistance" &&
+        new Set(exercise.observations.filter((item) => !item.exclusionReason)
+          .map((item) => item.metric)).size === 1 &&
         exercise.observations.some(
           (observation) => observation.exclusionReason == null
         )
@@ -1083,6 +1111,8 @@ export function summarizeHistory(
         localDate: best.date,
         metric: best.metric,
         weight: best.weight,
+        weightUnit: best.weightUnit,
+        setMetric: best.setMetric,
         reps: best.reps,
         estimatedStrength:
           best.metric === "estimated_strength" ? Math.round(best.score) : null,
@@ -1274,7 +1304,7 @@ export function summarizeHistory(
     const recentVolume = comparisonWeeks
       .slice(midpoint)
       .reduce((total, week) => total + week.volume, 0);
-    if (priorVolume > 0) {
+    if (priorVolume > 0 && comparisonWeeks.slice(midpoint).some((week) => week.hasLoadedVolume)) {
       const change = Math.round(((recentVolume - priorVolume) / priorVolume) * 100);
       insights.push({
         tone: change > 10 ? "positive" : change < -10 ? "watch" : "neutral",
@@ -1365,6 +1395,8 @@ export function summarizeHistory(
       loadedSets,
       loadedVolume: Math.round(loadedVolume),
       timedActivityMinutes: Math.round(timedActivitySeconds / 60),
+      timedActivitySeconds,
+      timedPerSideSeconds,
       distanceKm: round(distanceKm, 2),
       excludedMetricSets,
       semanticExclusions: [...semanticExclusions.entries()]
@@ -1389,6 +1421,7 @@ export function summarizeHistory(
       }))
       .sort((a, b) => b.sets - a.sets),
     exerciseProgress,
+    hasMoreExerciseEvidence: false,
     exerciseEvidence: [] as Array<{
       exerciseId: string;
       exercise: string;
@@ -1398,6 +1431,7 @@ export function summarizeHistory(
       retainedSets: number;
       exactLinkedSets: number;
       calculationEligibleSets: number;
+      comparisonEligibleSets: number;
       tiers: ExerciseEvidenceTier[];
       sources: string[];
       sourceExerciseKeys: string[];
@@ -1413,6 +1447,13 @@ export function summarizeHistory(
         tier: ExerciseEvidenceTier;
         exactLinked: boolean;
         calculationEligible: boolean;
+        comparisonEligible: boolean;
+        displayOrder: number;
+        metricType: string;
+        durationSeconds: number | null;
+        distanceKm: number | null;
+        loadSemantics: string | null;
+        countingBasis: CountingBasis;
         mappingStatus: ReviewedMappingStatus;
         reviewedMapping: ReviewedExerciseMapping | null;
         source: string;
@@ -1455,10 +1496,11 @@ export async function getHistoryReport(
   plannedPerWeek: number,
   now = new Date(),
   suppliedProfile?: { timezone: string; unit: LoadUnit },
-  exerciseEvidenceSelection?: {
+  evidenceRequest?: {
     exerciseId: string | null;
     tier: ExerciseEvidenceTier | "all";
-  },
+    page?: HistoryEvidencePage | null;
+  } | "summary",
 ) {
   const since = historyRangeStart(range, now);
   const profile =
@@ -1474,45 +1516,64 @@ export async function getHistoryReport(
       ))
     : null;
   const nowLocalDate = workoutLocalDate(now, profile.timezone);
+  // Insights and Coach consume aggregate results only. Preserve full reports by default.
+  const includeEvidence = evidenceRequest !== "summary";
+  const exerciseEvidenceSelection = includeEvidence ? evidenceRequest : undefined;
   const selectedExerciseId = exerciseEvidenceSelection?.exerciseId ?? null;
   const selectedEvidenceTier = exerciseEvidenceSelection?.tier ?? "all";
-  const [historicalSourceBindings, ownerMappingRows] = await Promise.all([
-    db
-      .selectDistinct({
-        sourceName: sessionExercises.sourceExerciseName,
-        exerciseId: sessionExercises.exerciseId,
-      })
-      .from(sessionExercises)
-      .innerJoin(
-        workoutSessions,
-        eq(sessionExercises.sessionId, workoutSessions.id),
-      )
-      .innerJoin(
-        exercises,
-        and(
-          eq(sessionExercises.exerciseId, exercises.id),
-          or(isNull(exercises.userId), eq(exercises.userId, userId)),
-        ),
-      )
-      .where(
-        and(
-          eq(workoutSessions.userId, userId),
-          eq(workoutSessions.source, "hevy"),
-          inArray(workoutSessions.status, ["completed", "abandoned"]),
-          isNull(workoutSessions.archivedAt),
-          isNotNull(sessionExercises.sourceExerciseName),
-          ...(sinceLocalDate
-            ? [gte(workoutSessions.localDate, sinceLocalDate)]
-            : []),
-        ),
+  const page = parseHistoryEvidencePage(exerciseEvidenceSelection?.page ?? undefined);
+  const newer = page?.startsWith("newer.") === true;
+  const order = newer
+    ? sql`local_date, started_at, session_id, set_no, set_id`
+    : sql`local_date DESC, started_at DESC, session_id DESC, set_no DESC, set_id DESC`;
+  const pageBoundary = page
+    ? sql`WHERE (local_date, started_at, session_id, set_no, set_id) ${newer ? sql`>` : sql`<`} (
+        SELECT local_date, started_at, session_id, set_no, set_id
+        FROM matching_evidence WHERE set_id = ${page.slice(6)}::uuid
+      )`
+    : sql``;
+  const historicalSourceBindings = await db
+    .selectDistinct({
+      sourceName: sessionExercises.sourceExerciseName,
+      exerciseId: sessionExercises.exerciseId,
+    })
+    .from(sessionExercises)
+    .innerJoin(
+      workoutSessions,
+      eq(sessionExercises.sessionId, workoutSessions.id),
+    )
+    .innerJoin(
+      exercises,
+      and(
+        eq(sessionExercises.exerciseId, exercises.id),
+        or(isNull(exercises.userId), eq(exercises.userId, userId)),
       ),
-    db.query.externalExerciseMappings.findMany({
+    )
+    .where(
+      and(
+        eq(workoutSessions.userId, userId),
+        eq(workoutSessions.source, "hevy"),
+        inArray(workoutSessions.status, ["completed", "abandoned"]),
+        isNull(workoutSessions.archivedAt),
+        isNotNull(sessionExercises.sourceExerciseName),
+        ...(sinceLocalDate
+          ? [gte(workoutSessions.localDate, sinceLocalDate)]
+          : []),
+      ),
+    );
+  const sourceKeys = [...new Set(historicalSourceBindings.flatMap(({ sourceName }) =>
+    sourceName == null ? [] : [hevyMappingKey(sourceName)],
+  ))];
+  const ownerMappingRows = sourceKeys.length === 0 ? [] :
+    await db.query.externalExerciseMappings.findMany({
       where: and(
         eq(externalExerciseMappings.userId, userId),
         eq(externalExerciseMappings.source, "hevy"),
+        sql`${externalExerciseMappings.normalizedKey} IN (
+          SELECT jsonb_array_elements_text(${JSON.stringify(sourceKeys)}::jsonb)
+        )`,
       ),
-    }),
-  ]);
+    });
   const ownerMappings: ReviewedExerciseMapping[] = ownerMappingRows.map(
     (mapping) => ({
       id: mapping.id,
@@ -1524,14 +1585,17 @@ export async function getHistoryReport(
       confirmedAtISO: mapping.confirmedAt.toISOString(),
     }),
   );
+  const mappingsByKey = new Map(ownerMappings.map((item) => [item.normalizedKey, item]));
   const sourceMappingResolutions = historicalSourceBindings.flatMap(
     (binding) => {
       if (binding.sourceName == null) return [];
+      const normalizedKey = hevyMappingKey(binding.sourceName);
+      const mapping = mappingsByKey.get(normalizedKey);
       const resolved = resolveReviewedExerciseMapping({
         source: "hevy",
         performedExerciseId: binding.exerciseId,
-        normalizedKey: hevyMappingKey(binding.sourceName),
-        mappings: ownerMappings,
+        normalizedKey,
+        mappings: mapping ? [mapping] : [],
       });
       return [
         {
@@ -1650,7 +1714,7 @@ export async function getHistoryReport(
              se.prescribed_counting_basis,
              se.target_sets,
              se.modification_type, se.skip_reason, se.substitution_reason,
-             s.status, s.template_id, s.local_date, s.week_start,
+             s.status, s.template_id, s.local_date, s.week_start, s.started_at, s.performed_time_precision,
              s.source AS session_source, s.import_batch_id,
              CASE
                WHEN s.source <> 'hevy' THEN 'not_applicable'
@@ -1723,10 +1787,13 @@ export async function getHistoryReport(
     ), occurrences AS MATERIALIZED (
       SELECT * FROM selected_occurrences WHERE status = 'completed'
     ), working_sets AS MATERIALIZED (
-      SELECT o.*, occurrence.id AS occurrence_id,
-             occurrence.origin AS occurrence_origin,
+      SELECT o.exercise_id, o.session_exercise_id, o.session_id, o.exercise_name,
+             o.local_date, o.started_at, o.performed_time_precision, o.primary_muscles,
+             o.load_type, o.exercise_metric_type, o.load_semantics, o.modification_type,
              cs.id AS set_id, cs.set_no, cs.weight, cs.weight_unit,
              cs.reps, cs.rpe,
+             cs.performed_semantics_version, cs.performed_load_type,
+             cs.performed_load_semantics, cs.equipment_snapshot_id,
              cs.metric_type AS set_metric_type,
              cs.load_entry_meaning,
              cs.distance_km, cs.duration_seconds, cs.exclude_from_analytics,
@@ -1741,21 +1808,10 @@ export async function getHistoryReport(
              ) AS counting_basis_supported,
              ${eligiblePrescriptionOutcomeSql(workingSetSemantics)}
                AS prescription_outcome_eligible,
-             CASE
-              WHEN o.modification_type = 'as_planned'
-                 AND occurrence.origin = 'planned'
-                 AND o.prescribed_counting_semantics_version = 1
-                 AND o.prescribed_counting_basis = 'not_applicable'
-               THEN CASE
-                 WHEN occurrence.occurrence_count = 1
-                 THEN ${prescriptionOutcomeSql(workingSetOutcome)}
-                 ELSE 'unknown'
-               END
-               ELSE 'unknown'
-             END AS prescription_outcome,
              ${setMetricExclusionReasonSql(workingSetSemantics)}
                AS metric_exclusion_reason,
              CASE
+               WHEN cs.weight_unit IS NULL THEN NULL
                WHEN cs.weight IS NULL OR cs.weight_unit = ${profile.unit} THEN cs.weight
                WHEN cs.weight_unit = 'kg' AND ${profile.unit} = 'lb'
                  THEN cs.weight * ${KG_TO_LB}
@@ -1765,64 +1821,40 @@ export async function getHistoryReport(
       JOIN completed_sets cs ON cs.session_exercise_id = o.session_exercise_id
         AND cs.archived_at IS NULL
         AND NOT cs.is_warmup
-      JOIN LATERAL (
-        SELECT candidate.*, count(*) OVER ()::int AS occurrence_count
-        FROM session_occurrences candidate
-        WHERE candidate.completed_set_id = cs.id
-          AND candidate.session_exercise_id = o.session_exercise_id
-          AND candidate.kind = 'working_set'
-          AND candidate.outcome = 'completed'
-        ORDER BY candidate.sequence_idx, candidate.id
-        LIMIT 1
-      ) occurrence ON true
-      WHERE o.reviewed_mapping_status IN ('not_applicable', 'confirmed')
-    ), terminal_target_sets AS MATERIALIZED (
-      SELECT occurrence.id AS occurrence_id,
-             CASE
-               WHEN o.modification_type = 'as_planned'
-                 AND occurrence.origin = 'planned'
-                 AND o.prescribed_counting_semantics_version = 1
-                 AND o.prescribed_counting_basis = 'not_applicable'
-               THEN CASE
-                 WHEN occurrence.occurrence_count = 1
-                 THEN ${prescriptionOutcomeSql(workingSetOutcome)}
-                 ELSE 'unknown'
-               END
-               ELSE 'unknown'
-             END AS prescription_outcome
-      FROM selected_occurrences o
-      JOIN completed_sets cs ON cs.session_exercise_id = o.session_exercise_id
-        AND cs.archived_at IS NULL
-        AND NOT cs.is_warmup
-      JOIN LATERAL (
-        SELECT candidate.*, count(*) OVER ()::int AS occurrence_count
-        FROM session_occurrences candidate
-        WHERE candidate.completed_set_id = cs.id
-          AND candidate.session_exercise_id = o.session_exercise_id
-          AND candidate.kind = 'working_set'
-          AND candidate.outcome = 'completed'
-        ORDER BY candidate.sequence_idx, candidate.id
-        LIMIT 1
-      ) occurrence ON true
+      -- The unique completed_set_id index and composite foreign key prove
+      -- at most one linked working occurrence. Keep session ownership explicit.
+      JOIN session_occurrences occurrence
+        ON occurrence.completed_set_id = cs.id
+       AND occurrence.session_id = o.session_id
+       AND occurrence.session_exercise_id = o.session_exercise_id
+       AND occurrence.kind = 'working_set'
+       AND occurrence.outcome = 'completed'
       WHERE o.reviewed_mapping_status IN ('not_applicable', 'confirmed')
     ), planned_outcomes AS MATERIALIZED (
-      SELECT ledger.id::text AS evidence_id,
-             ledger.session_id,
+      SELECT occurrence.session_id,
              CASE
-               WHEN ledger.outcome = 'completed'
-                 THEN coalesce(ws.prescription_outcome, 'unknown')
+               WHEN occurrence.outcome = 'completed'
+                 AND cs.id IS NOT NULL
+                 AND o.reviewed_mapping_status IN ('not_applicable', 'confirmed')
+                 AND o.modification_type = 'as_planned'
+                 AND o.prescribed_counting_semantics_version = 1
+                 AND o.prescribed_counting_basis = 'not_applicable'
+               THEN ${prescriptionOutcomeSql(workingSetOutcome)}
                ELSE 'unknown'
              END AS prescription_outcome
       FROM selected_sessions s
-      JOIN session_occurrences ledger ON ledger.session_id = s.id
-      LEFT JOIN terminal_target_sets ws ON ws.occurrence_id = ledger.id
-      WHERE ledger.kind = 'working_set'
-        AND ledger.origin = 'planned'
+      JOIN session_occurrences occurrence ON occurrence.session_id = s.id
+      LEFT JOIN selected_occurrences o ON o.session_id = s.id
+        AND o.session_exercise_id = occurrence.session_exercise_id
+      LEFT JOIN completed_sets cs ON cs.id = occurrence.completed_set_id
+        AND cs.session_exercise_id = o.session_exercise_id
+        AND cs.archived_at IS NULL AND NOT cs.is_warmup
+      WHERE occurrence.kind = 'working_set'
+        AND occurrence.origin = 'planned'
 
       UNION ALL
 
-      SELECT o.session_exercise_id::text || ':legacy-plan:' || slot.ordinality::text,
-             o.session_id,
+      SELECT o.session_id,
              'unknown'::text AS prescription_outcome
       FROM selected_occurrences o
       CROSS JOIN LATERAL (
@@ -1839,13 +1871,66 @@ export async function getHistoryReport(
         WITH ORDINALITY AS slot(value, ordinality)
       WHERE o.modification_type <> 'added'
         AND o.target_sets BETWEEN 1 AND 100
-    ), retained_exercise_sets_raw AS MATERIALIZED (
-      SELECT o.*, cs.id AS set_id, cs.set_no, cs.weight, cs.weight_unit,
-             cs.reps, cs.metric_type AS set_metric_type,
+    ), target_counts AS MATERIALIZED (
+      SELECT session_id,
+             count(*) FILTER (WHERE prescription_outcome = 'below')::int AS below_count,
+             count(*) FILTER (WHERE prescription_outcome = 'at')::int AS at_count,
+             count(*) FILTER (WHERE prescription_outcome = 'above')::int AS above_count,
+             count(*) FILTER (WHERE prescription_outcome = 'unknown')::int AS unknown_count
+      FROM planned_outcomes GROUP BY session_id
+    ), comparison_candidates AS MATERIALIZED (
+      -- Score only performed, uniquely linked sets with a known counting basis.
+      -- Keep scored units separate from the recorded measurements below.
+      SELECT ws.set_id, ws.exercise_id, ws.set_metric_type, ws.performed_load_type,
+             ws.performed_load_semantics, equipment.profile_kind,
+             CASE WHEN equipment.profile_kind IN ('plate_loaded_machine', 'cable_machine')
+               THEN equipment.configuration_hash END AS machine_setup,
+             -- The WHERE clause applies EST_ONE_RM_MAX_REPS before estimating strength.
+             CASE WHEN ws.loaded_work_eligible
+               THEN ws.normalized_weight * (1 + ws.reps / 30.0)
+               ELSE ws.reps::float8 END AS score
+      FROM working_sets ws
+      LEFT JOIN session_equipment_snapshots equipment
+        ON equipment.id = ws.equipment_snapshot_id
+       AND equipment.session_exercise_id = ws.session_exercise_id
+       AND equipment.session_id = ws.session_id
+       AND equipment.user_id = ${userId}::uuid
+      WHERE ws.performed_semantics_version = 1
+        AND btrim(ws.performed_load_type) <> ''
+        AND ws.performed_load_semantics IS NOT NULL
+        AND ws.counting_basis_supported AND ws.modification_type = 'as_planned'
+        AND ws.duration_seconds IS NULL AND ws.distance_km IS NULL
+        AND NOT ws.exclude_from_analytics
+        AND (ws.equipment_snapshot_id IS NULL OR equipment.id IS NOT NULL)
+        AND (
+          (ws.loaded_work_eligible AND ws.weight_unit IS NOT NULL
+            AND ws.weight > 0 AND ws.weight < 'Infinity'::float8
+            AND ws.reps BETWEEN 1 AND ${EST_ONE_RM_MAX_REPS})
+          OR (ws.prescription_outcome_eligible AND ws.set_metric_type = 'reps'
+            AND ws.weight_unit IS NULL AND ws.reps > 0)
+        )
+    ), comparable_exercises AS (
+      -- A single record must never rank repetitions against strength, or
+      -- combine different frozen equipment or load meanings.
+      SELECT exercise_id FROM comparison_candidates
+      GROUP BY exercise_id
+      HAVING count(DISTINCT (set_metric_type, performed_load_type,
+        performed_load_semantics, profile_kind, machine_setup)) = 1
+    ), comparable_sets AS MATERIALIZED (
+      SELECT candidate.set_id, candidate.score
+      FROM comparison_candidates candidate
+      JOIN comparable_exercises USING (exercise_id)
+    ), retained_exercise_sets_raw AS NOT MATERIALIZED (
+      SELECT o.exercise_id, o.session_exercise_id, o.session_id, o.exercise_name,
+             o.local_date, o.started_at, o.exercise_scope, o.family_id, o.family_name,
+             o.session_source, o.import_batch_id, o.reviewed_mapping_status,
+             cs.id AS set_id, cs.set_no, cs.weight, cs.weight_unit,
+             cs.reps, cs.metric_type AS set_metric_type, cs.distance_km, cs.duration_seconds,
+             comparable.set_id IS NOT NULL AS comparison_eligible,
              cs.performed_semantics_version, cs.performed_load_type,
              cs.performed_load_semantics, cs.exclude_from_analytics,
              occurrence.origin AS occurrence_origin,
-             occurrence.occurrence_count,
+             occurrence.id IS NOT NULL AS exact_occurrence_linked,
              EXISTS (
                SELECT 1 FROM record_versions version
                WHERE version.user_id = ${userId}::uuid
@@ -1856,16 +1941,14 @@ export async function getHistoryReport(
       JOIN completed_sets cs ON cs.session_exercise_id = o.session_exercise_id
         AND cs.archived_at IS NULL
         AND NOT cs.is_warmup
-      LEFT JOIN LATERAL (
-        SELECT candidate.origin, count(*) OVER ()::int AS occurrence_count
-        FROM session_occurrences candidate
-        WHERE candidate.completed_set_id = cs.id
-          AND candidate.session_exercise_id = o.session_exercise_id
-          AND candidate.kind = 'working_set'
-          AND candidate.outcome = 'completed'
-        ORDER BY candidate.sequence_idx, candidate.id
-        LIMIT 1
-      ) occurrence ON true
+      LEFT JOIN comparable_sets comparable ON comparable.set_id = cs.id
+      LEFT JOIN session_occurrences occurrence
+        ON occurrence.completed_set_id = cs.id
+       AND occurrence.session_id = o.session_id
+       AND occurrence.session_exercise_id = o.session_exercise_id
+       AND occurrence.kind = 'working_set'
+       AND occurrence.outcome = 'completed'
+      WHERE ${includeEvidence}
     ), retained_exercise_sets AS MATERIALIZED (
       SELECT evidence.*,
              CASE
@@ -1888,7 +1971,7 @@ export async function getHistoryReport(
                WHEN evidence.performed_semantics_version IS NULL
                  AND evidence.performed_load_type IS NULL
                  AND evidence.performed_load_semantics IS NULL THEN 'legacy'
-               WHEN evidence.occurrence_count IS DISTINCT FROM 1
+               WHEN NOT evidence.exact_occurrence_linked
                  OR evidence.occurrence_origin = 'legacy' THEN 'legacy'
                WHEN evidence.reviewed_mapping_status = 'missing' THEN 'legacy'
                WHEN evidence.corrected THEN 'corrected'
@@ -1898,8 +1981,8 @@ export async function getHistoryReport(
                WHEN evidence.session_source = 'history_manual' THEN 'manual'
                ELSE 'native'
              END AS evidence_tier,
-             evidence.occurrence_count = 1 AS exact_occurrence_linked,
-             evidence.occurrence_count = 1
+             evidence.exact_occurrence_linked
+               AND NOT evidence.exclude_from_analytics
                AND evidence.reviewed_mapping_status IN (
                  'not_applicable', 'confirmed'
                )
@@ -1913,30 +1996,54 @@ export async function getHistoryReport(
                AND btrim(evidence.performed_load_semantics::text) <> ''
                AS calculation_eligible
       FROM retained_exercise_sets_raw evidence
-    ), visible_exercise_evidence AS MATERIALIZED (
-      SELECT *
-      FROM retained_exercise_sets
+    ), matching_evidence AS NOT MATERIALIZED (
+      SELECT * FROM retained_exercise_sets
       WHERE (${selectedExerciseId}::uuid IS NULL
              OR exercise_id = ${selectedExerciseId}::uuid)
         AND (${selectedEvidenceTier}::text = 'all'
              OR evidence_tier = ${selectedEvidenceTier}::text)
-      ORDER BY local_date DESC, session_id DESC, set_no DESC
-      LIMIT ${HISTORY_EXERCISE_EVIDENCE_LIMIT}
+    ), evidence_window AS MATERIALIZED (
+      SELECT * FROM matching_evidence
+      ${pageBoundary}
+      ORDER BY ${order}
+      LIMIT ${HISTORY_EXERCISE_EVIDENCE_LIMIT + 1}
+    ), visible_exercise_evidence AS MATERIALIZED (
+      -- Resolve the anchor in this filtered owner scope. Sort only the page
+      -- back into newest-first order when seeking toward newer results.
+      SELECT page.*, o.source_exercise_key, o.source_exercise_name,
+             o.planned_exercise_id, o.modification_type, o.prescribed_counting_semantics_version,
+             o.prescribed_counting_basis, o.reviewed_mapping_id, o.reviewed_mapping_source,
+             o.reviewed_mapping_normalized_key, o.reviewed_mapping_source_name,
+             o.reviewed_mapping_source_equipment, o.reviewed_mapping_exercise_id,
+             o.reviewed_mapping_confirmed_at,
+             row_number() OVER (ORDER BY page.local_date DESC, page.started_at DESC,
+               page.session_id DESC, page.set_no DESC, page.set_id DESC) AS display_order
+      FROM (
+        SELECT * FROM evidence_window ORDER BY ${order}
+        LIMIT ${HISTORY_EXERCISE_EVIDENCE_LIMIT}
+      ) page
+      JOIN occurrences o ON o.session_exercise_id = page.session_exercise_id
     ), exercise_evidence_rows AS (
-      SELECT exercise_id, exercise_name, exercise_scope,
+      SELECT exercise_id,
+             (array_agg(exercise_name ORDER BY local_date DESC, started_at DESC, set_id DESC))[1] AS exercise_name,
+             exercise_scope,
              family_id, family_name,
              count(*)::int AS retained_sets,
              count(*) FILTER (WHERE exact_occurrence_linked)::int
                AS exact_linked_sets,
+             count(*) FILTER (WHERE comparison_eligible)::int AS comparison_eligible_sets,
              count(*) FILTER (WHERE calculation_eligible)::int
                AS calculation_eligible_sets,
              array_agg(DISTINCT evidence_tier ORDER BY evidence_tier)
                AS evidence_tiers,
              array_agg(DISTINCT session_source ORDER BY session_source)
                AS sources,
-             array_agg(DISTINCT source_exercise_key ORDER BY source_exercise_key)
-               FILTER (WHERE source_exercise_key IS NOT NULL)
-               AS source_exercise_keys,
+             ARRAY(
+               SELECT DISTINCT visible.source_exercise_key FROM visible_exercise_evidence visible
+               WHERE visible.exercise_id = retained_exercise_sets.exercise_id
+                 AND visible.source_exercise_key IS NOT NULL
+               ORDER BY visible.source_exercise_key
+             ) AS source_exercise_keys,
              coalesce((
                SELECT jsonb_agg(jsonb_build_object(
                  'setId', visible.set_id,
@@ -1946,6 +2053,16 @@ export async function getHistoryReport(
                  'weight', visible.weight,
                  'weightUnit', visible.weight_unit,
                  'reps', visible.reps,
+                 'metricType', visible.set_metric_type,
+                 'durationSeconds', visible.duration_seconds,
+                 'distanceKm', visible.distance_km,
+                 'loadSemantics', CASE WHEN visible.performed_semantics_version = 1
+                   THEN visible.performed_load_semantics END,
+                 'countingBasis', CASE WHEN visible.modification_type = 'as_planned'
+                   AND visible.prescribed_counting_semantics_version = 1
+                   THEN visible.prescribed_counting_basis END,
+                 'displayOrder', visible.display_order,
+                 'comparisonEligible', visible.comparison_eligible,
                  'tier', visible.evidence_tier,
                  'exactLinked', visible.exact_occurrence_linked,
                  'calculationEligible', visible.calculation_eligible,
@@ -1970,13 +2087,12 @@ export async function getHistoryReport(
                  'sourceExerciseName', visible.source_exercise_name,
                  'plannedExerciseId', visible.planned_exercise_id,
                  'performedExerciseId', visible.exercise_id
-               ) ORDER BY visible.local_date DESC, visible.session_id DESC,
-                 visible.set_no DESC)
+               ) ORDER BY visible.display_order)
                FROM visible_exercise_evidence visible
                WHERE visible.exercise_id = retained_exercise_sets.exercise_id
              ), '[]'::jsonb) AS evidence
       FROM retained_exercise_sets
-      GROUP BY exercise_id, exercise_name, exercise_scope, family_id, family_name
+      GROUP BY exercise_id, exercise_scope, family_id, family_name
     ), week_duration_rows AS (
       SELECT week_start,
              round(coalesce(sum(
@@ -1993,6 +2109,7 @@ export async function getHistoryReport(
       SELECT s.week_start,
              count(DISTINCT s.id)::int AS sessions,
              count(ws.set_id)::int AS sets,
+             count(ws.set_id) FILTER (WHERE ws.loaded_work_eligible) > 0 AS has_loaded_volume,
              round(coalesce(sum(CASE
                WHEN NOT ws.loaded_work_eligible THEN 0
                ELSE ws.normalized_weight * ws.reps
@@ -2008,125 +2125,77 @@ export async function getHistoryReport(
       FROM working_sets ws
       CROSS JOIN LATERAL jsonb_array_elements_text(ws.primary_muscles) AS muscles(muscle)
       GROUP BY muscle
-    ), weighted_observations AS (
-      SELECT DISTINCT ON (session_exercise_id)
-             session_exercise_id,
-             normalized_weight,
-             reps,
-             -- Mirrors EST_ONE_RM_MAX_REPS in src/lib/one-rep-max.ts.
-             normalized_weight * (1 + reps / 30.0) AS score
-      FROM working_sets
-      WHERE loaded_work_eligible
-        AND reps BETWEEN 1 AND 12 -- EST_ONE_RM_MAX_REPS
-      ORDER BY session_exercise_id, score DESC, set_no
-    ), rep_observations AS (
-      SELECT session_exercise_id, max(reps)::int AS reps
-      FROM working_sets
-      WHERE prescription_outcome_eligible
-        AND set_metric_type = 'reps'
-        AND reps IS NOT NULL
-      GROUP BY session_exercise_id
-    ), raw_observations AS (
-      SELECT DISTINCT ON (session_exercise_id)
-             session_exercise_id, normalized_weight AS weight, reps,
-             metric_exclusion_reason
-      FROM working_sets
-      WHERE NOT exclude_from_analytics
-        AND reps IS NOT NULL
-        AND metric_exclusion_reason IS NOT NULL
-      ORDER BY session_exercise_id, reps DESC, set_no DESC
-    ), observations AS (
-      SELECT o.session_exercise_id, o.exercise_id, o.session_id, o.local_date,
-             CASE WHEN wo.score IS NOT NULL THEN 'estimated_strength' ELSE 'reps' END AS metric,
-             coalesce(wo.score, ro.reps::float8, raw.reps::float8) AS score,
-             coalesce(wo.normalized_weight, raw.weight) AS weight,
-             coalesce(wo.reps, ro.reps, raw.reps)::int AS reps,
-             CASE
-               WHEN wo.score IS NOT NULL OR ro.reps IS NOT NULL THEN NULL
-               ELSE raw.metric_exclusion_reason
+    ), observations AS MATERIALIZED (
+      -- Repeated slots in one workout are one observation. Keep unsupported
+      -- reps as context without scoring them or choosing the highest value.
+      SELECT DISTINCT ON (ws.exercise_id, ws.session_id)
+             ws.exercise_id, ws.session_id, ws.local_date, ws.started_at,
+             ws.performed_time_precision, ws.set_id, ws.set_no,
+             ws.weight, ws.weight_unit, ws.reps, ws.set_metric_type,
+             CASE WHEN ws.set_metric_type = 'weight_reps' AND ranked.score IS NOT NULL
+               THEN 'estimated_strength' ELSE 'reps' END AS metric,
+             ranked.score,
+             CASE WHEN ranked.score IS NULL
+               THEN coalesce(ws.metric_exclusion_reason, 'unsupported_metric')
              END AS metric_exclusion_reason
-      FROM occurrences o
-      LEFT JOIN weighted_observations wo USING (session_exercise_id)
-      LEFT JOIN rep_observations ro USING (session_exercise_id)
-      LEFT JOIN raw_observations raw USING (session_exercise_id)
-      WHERE wo.score IS NOT NULL OR ro.reps > 0 OR raw.reps IS NOT NULL
-    ), exercise_base AS (
-      SELECT ws.exercise_id, ws.exercise_name, ws.load_type,
-             ws.exercise_metric_type, ws.load_semantics,
-             count(DISTINCT ws.session_id)::int AS sessions,
-             count(ws.set_id)::int AS sets,
-             round(coalesce(sum(CASE
-               WHEN NOT ws.loaded_work_eligible THEN 0
-               ELSE ws.normalized_weight * ws.reps
-             END), 0))::int AS volume
       FROM working_sets ws
-      GROUP BY ws.exercise_id, ws.exercise_name, ws.load_type,
-               ws.exercise_metric_type, ws.load_semantics
+      LEFT JOIN comparable_sets ranked ON ranked.set_id = ws.set_id
+      WHERE NOT ws.exclude_from_analytics AND ws.reps IS NOT NULL
+      ORDER BY ws.exercise_id, ws.session_id, ranked.score DESC NULLS LAST,
+               ws.set_no, ws.set_id
+    ), exercise_base AS (
+      SELECT ws.exercise_id, latest.exercise_name, latest.load_type,
+             latest.exercise_metric_type, latest.load_semantics,
+             count(DISTINCT ws.session_id)::int AS sessions,
+             count(*)::int AS sets,
+             round(coalesce(sum(ws.normalized_weight * ws.reps)
+               FILTER (WHERE ws.loaded_work_eligible), 0))::int AS volume
+      FROM working_sets ws
+      JOIN (
+        SELECT DISTINCT ON (exercise_id) exercise_id, exercise_name, load_type,
+               exercise_metric_type, load_semantics
+        FROM working_sets
+        ORDER BY exercise_id, local_date DESC, started_at DESC, set_id DESC
+      ) latest USING (exercise_id)
+      GROUP BY ws.exercise_id, latest.exercise_name, latest.load_type,
+               latest.exercise_metric_type, latest.load_semantics
     ), exercise_rows AS (
       SELECT eb.*,
-             counts.observations,
              first.metric AS first_metric, first.score AS first_score,
              first.weight AS first_weight, first.reps AS first_reps,
+             first.weight_unit AS first_weight_unit, first.set_metric_type AS first_set_metric,
+             first.set_no AS first_set_no,
              first.metric_exclusion_reason AS first_exclusion_reason,
              first.session_id AS first_session_id,
              first.local_date AS first_local_date,
              latest.metric AS latest_metric, latest.score AS latest_score,
              latest.weight AS latest_weight, latest.reps AS latest_reps,
+             latest.weight_unit AS latest_weight_unit, latest.set_metric_type AS latest_set_metric,
+             latest.set_no AS latest_set_no,
              latest.metric_exclusion_reason AS latest_exclusion_reason,
              latest.session_id AS latest_session_id,
-             latest.local_date AS latest_local_date
+             latest.local_date AS latest_local_date,
+             (first.local_date <> latest.local_date OR
+               (first.performed_time_precision = 'instant' AND latest.performed_time_precision = 'instant'
+                AND first.started_at < latest.started_at)) AS ordered
       FROM exercise_base eb
-      JOIN LATERAL (
-        SELECT count(*)::int AS observations
-        FROM observations WHERE exercise_id = eb.exercise_id
-      ) counts ON counts.observations > 0
-      JOIN LATERAL (
-        SELECT * FROM observations
-        WHERE exercise_id = eb.exercise_id
-        ORDER BY local_date, session_exercise_id
-        LIMIT 1
-      ) first ON true
-      JOIN LATERAL (
-        SELECT * FROM observations
-        WHERE exercise_id = eb.exercise_id
-        ORDER BY local_date DESC, session_exercise_id DESC
-        LIMIT 1
-      ) latest ON true
-    ), record_candidates AS (
-      SELECT ws.exercise_id, ws.exercise_name, ws.session_id, ws.local_date,
-             ws.set_no, ws.normalized_weight AS weight, ws.reps,
-             CASE
-               WHEN ws.loaded_work_eligible
-                 AND ws.reps BETWEEN 1 AND 12 -- EST_ONE_RM_MAX_REPS
-                 THEN 'estimated_strength'
-               WHEN ws.prescription_outcome_eligible
-                 AND ws.set_metric_type = 'reps'
-                 THEN 'reps'
-               ELSE NULL
-             END AS metric,
-             CASE
-               WHEN ws.loaded_work_eligible
-                 AND ws.reps BETWEEN 1 AND 12 -- EST_ONE_RM_MAX_REPS
-                 -- Mirrors EST_ONE_RM_MAX_REPS in src/lib/one-rep-max.ts.
-                 THEN ws.normalized_weight * (1 + ws.reps / 30.0)
-               WHEN ws.prescription_outcome_eligible
-                 AND ws.set_metric_type = 'reps'
-                 THEN ws.reps::float8
-               ELSE NULL
-             END AS score
-      FROM working_sets ws
-      WHERE NOT ws.exclude_from_analytics
-        AND ws.reps IS NOT NULL
-        AND ws.reps > 0
+      JOIN (
+        SELECT DISTINCT ON (exercise_id) * FROM observations
+        ORDER BY exercise_id, (score IS NULL), local_date, started_at, session_id
+      ) first USING (exercise_id)
+      JOIN (
+        SELECT DISTINCT ON (exercise_id) * FROM observations
+        ORDER BY exercise_id, (score IS NULL), local_date DESC, started_at DESC, session_id DESC
+      ) latest USING (exercise_id)
     ), record_rows AS (
       SELECT DISTINCT ON (candidate.exercise_id)
-             candidate.*, base.sessions
-      FROM record_candidates candidate
-      JOIN exercise_base base ON base.exercise_id = candidate.exercise_id
-      WHERE candidate.metric IS NOT NULL AND candidate.score IS NOT NULL
+             candidate.*, base.sessions, base.exercise_name
+      FROM observations candidate
+      JOIN exercise_base base USING (exercise_id)
+      WHERE candidate.score IS NOT NULL
       ORDER BY candidate.exercise_id, candidate.score DESC,
-               candidate.local_date DESC, candidate.session_id DESC,
-               candidate.set_no DESC
+               candidate.local_date DESC, candidate.started_at DESC,
+               candidate.session_id DESC, candidate.set_no DESC
     ), program_skip_reason_rows AS (
       SELECT reason, count(*)::int AS count
       FROM (
@@ -2231,34 +2300,18 @@ export async function getHistoryReport(
                ELSE NULL END AS duration_min,
              s.duration_excluded,
              count(ws.set_id)::int AS sets,
+             count(ws.set_id) FILTER (WHERE ws.loaded_work_eligible) > 0 AS has_loaded_volume,
              round(coalesce(sum(CASE
                WHEN NOT ws.loaded_work_eligible THEN 0
                ELSE ws.normalized_weight * ws.reps
              END), 0))::int AS volume,
-             CASE WHEN (
-               SELECT count(*) FROM planned_outcomes planned
-               WHERE planned.session_id = s.id
-                 AND planned.prescription_outcome <> 'unknown'
-             ) > 0 THEN round(
-               (SELECT count(*) FROM planned_outcomes planned
-                WHERE planned.session_id = s.id
-                  AND planned.prescription_outcome IN ('at', 'above')) * 100.0 /
-               (SELECT count(*) FROM planned_outcomes planned
-                WHERE planned.session_id = s.id
-                  AND planned.prescription_outcome <> 'unknown')
-             )::int ELSE NULL END AS target_hit_rate,
-             (SELECT count(*)::int FROM planned_outcomes planned
-               WHERE planned.session_id = s.id
-                 AND planned.prescription_outcome = 'below') AS target_below,
-             (SELECT count(*)::int FROM planned_outcomes planned
-               WHERE planned.session_id = s.id
-                 AND planned.prescription_outcome = 'at') AS target_at,
-             (SELECT count(*)::int FROM planned_outcomes planned
-               WHERE planned.session_id = s.id
-                 AND planned.prescription_outcome = 'above') AS target_above,
-             (SELECT count(*)::int FROM planned_outcomes planned
-               WHERE planned.session_id = s.id
-                 AND planned.prescription_outcome = 'unknown') AS target_unknown,
+             round((targets.at_count + targets.above_count) * 100.0 /
+               nullif(targets.below_count + targets.at_count + targets.above_count, 0)
+             )::int AS target_hit_rate,
+             coalesce(targets.below_count, 0) AS target_below,
+             coalesce(targets.at_count, 0) AS target_at,
+             coalesce(targets.above_count, 0) AS target_above,
+             coalesce(targets.unknown_count, 0) AS target_unknown,
              NOT EXISTS (
                SELECT 1 FROM selected_occurrences planned_exercise
                WHERE planned_exercise.session_id = s.id
@@ -2286,7 +2339,9 @@ export async function getHistoryReport(
                  AND length(btrim(pl.body_part)) BETWEEN 1 AND 50) AS pain_events
       FROM recent_sessions s
       LEFT JOIN working_sets ws ON ws.session_id = s.id
-      GROUP BY s.id, s.template_name, s.status, s.started_at, s.timezone,
+      LEFT JOIN target_counts targets ON targets.session_id = s.id
+      GROUP BY targets.below_count, targets.at_count, targets.above_count, targets.unknown_count,
+               s.id, s.template_name, s.status, s.started_at, s.timezone,
                s.local_date, s.finished_at, s.duration_excluded,
                s.effective_duration_minutes
     )
@@ -2301,8 +2356,10 @@ export async function getHistoryReport(
         WHERE loaded_work_eligible) AS loaded_sets,
       round(coalesce((SELECT sum(normalized_weight * reps) FROM working_sets
         WHERE loaded_work_eligible), 0))::int AS loaded_volume,
-      round(coalesce((SELECT sum(duration_seconds) FROM working_sets
-        WHERE NOT exclude_from_analytics), 0) / 60.0)::int AS timed_activity_minutes,
+      coalesce((SELECT sum(duration_seconds) FROM working_sets
+        WHERE NOT exclude_from_analytics AND set_metric_type <> 'weight_duration_per_side'), 0) AS timed_activity_seconds,
+      coalesce((SELECT sum(duration_seconds) FROM working_sets
+        WHERE NOT exclude_from_analytics AND set_metric_type = 'weight_duration_per_side'), 0) AS timed_per_side_seconds,
       round(coalesce((SELECT sum(distance_km) FROM working_sets
         WHERE NOT exclude_from_analytics), 0)::numeric, 2)::float8 AS distance_km,
       (SELECT count(*)::int FROM working_sets
@@ -2318,14 +2375,10 @@ export async function getHistoryReport(
       (SELECT round(avg(effective_duration_minutes))::int
         FROM completed_sessions
         WHERE NOT duration_excluded) AS average_duration_min,
-      (SELECT count(*)::int FROM planned_outcomes
-        WHERE prescription_outcome = 'below') AS target_below,
-      (SELECT count(*)::int FROM planned_outcomes
-        WHERE prescription_outcome = 'at') AS target_at,
-      (SELECT count(*)::int FROM planned_outcomes
-        WHERE prescription_outcome = 'above') AS target_above,
-      (SELECT count(*)::int FROM planned_outcomes
-        WHERE prescription_outcome = 'unknown') AS target_unknown,
+      (SELECT coalesce(sum(below_count), 0) FROM target_counts) AS target_below,
+      (SELECT coalesce(sum(at_count), 0) FROM target_counts) AS target_at,
+      (SELECT coalesce(sum(above_count), 0) FROM target_counts) AS target_above,
+      (SELECT coalesce(sum(unknown_count), 0) FROM target_counts) AS target_unknown,
       NOT EXISTS (
         SELECT 1 FROM selected_occurrences planned_exercise
         WHERE planned_exercise.modification_type <> 'added'
@@ -2405,6 +2458,7 @@ export async function getHistoryReport(
         FROM muscle_rows), '[]'::jsonb) AS muscles,
       coalesce((SELECT jsonb_agg(to_jsonb(exercise_rows)
         ORDER BY sessions DESC, sets DESC) FROM exercise_rows), '[]'::jsonb) AS exercise_progress,
+      (SELECT count(*) FROM evidence_window) > ${HISTORY_EXERCISE_EVIDENCE_LIMIT} AS has_more_evidence,
       coalesce((SELECT jsonb_agg(to_jsonb(exercise_evidence_rows)
         ORDER BY retained_sets DESC, exercise_name)
         FROM exercise_evidence_rows), '[]'::jsonb) AS exercise_evidence,
@@ -2455,7 +2509,7 @@ export async function getHistoryReport(
           'startedAtISO', to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
           'timezone', timezone, 'calendarDateKey', calendar_date_key,
           'durationMin', duration_min, 'durationExcluded', duration_excluded,
-          'sets', sets, 'volume', volume,
+          'sets', sets, 'volume', volume, 'hasLoadedVolume', has_loaded_volume,
           'targetHitRate', target_hit_rate,
           'targetDenominatorComplete', target_denominator_complete,
           'targetBelow', target_below, 'targetAt', target_at,
@@ -2499,6 +2553,7 @@ export async function getHistoryReport(
         sessions: Number(week.sessions),
         sets: Number(week.sets),
         volume: Number(week.volume),
+        hasLoadedVolume: Boolean(week.has_loaded_volume),
         durationMinutes: Number(week.duration_minutes),
         durationSessions: Number(week.duration_sessions),
       },
@@ -2514,6 +2569,7 @@ export async function getHistoryReport(
       sessions: 0,
       sets: 0,
       volume: 0,
+      hasLoadedVolume: false,
       durationMinutes: 0,
       durationSessions: 0,
     };
@@ -2521,6 +2577,7 @@ export async function getHistoryReport(
       weekStartISO: `${week}T00:00:00.000Z`,
       sessions: values.sessions,
       sets: values.sets,
+      hasLoadedVolume: values.hasLoadedVolume,
       volume: values.volume,
       durationMinutes: values.durationMinutes,
       durationSessions: values.durationSessions,
@@ -2536,7 +2593,8 @@ export async function getHistoryReport(
     const latestMetric = String(exercise.latest_metric) as
       "estimated_strength" | "reps";
     const comparable =
-      Number(exercise.observations) > 1 &&
+      exercise.ordered === true &&
+      exercise.first_session_id !== exercise.latest_session_id &&
       firstMetric === latestMetric &&
       firstScore > 0 &&
       exercise.first_exclusion_reason == null &&
@@ -2568,7 +2626,10 @@ export async function getHistoryReport(
         sourceSessionId: String(exercise.first_session_id),
         localDate: String(exercise.first_local_date),
         weight:
-          exercise.first_weight == null ? null : round(Number(exercise.first_weight), 2),
+          exercise.first_weight == null ? null : Number(exercise.first_weight),
+        weightUnit: exercise.first_weight_unit == null ? null : String(exercise.first_weight_unit),
+        setMetric: String(exercise.first_set_metric),
+        setNo: Number(exercise.first_set_no),
         reps: Number(exercise.first_reps),
         estimatedStrength:
           firstMetric === "estimated_strength" ? Math.round(firstScore) : null,
@@ -2577,7 +2638,10 @@ export async function getHistoryReport(
         sourceSessionId: String(exercise.latest_session_id),
         localDate: String(exercise.latest_local_date),
         weight:
-          exercise.latest_weight == null ? null : round(Number(exercise.latest_weight), 2),
+          exercise.latest_weight == null ? null : Number(exercise.latest_weight),
+        weightUnit: exercise.latest_weight_unit == null ? null : String(exercise.latest_weight_unit),
+        setMetric: String(exercise.latest_set_metric),
+        setNo: Number(exercise.latest_set_no),
         reps: Number(exercise.latest_reps),
         estimatedStrength:
           latestMetric === "estimated_strength" ? Math.round(latestScore) : null,
@@ -2603,6 +2667,7 @@ export async function getHistoryReport(
     retainedSets: Number(exercise.retained_sets),
     exactLinkedSets: Number(exercise.exact_linked_sets),
     calculationEligibleSets: Number(exercise.calculation_eligible_sets),
+    comparisonEligibleSets: Number(exercise.comparison_eligible_sets),
     tiers: (exercise.evidence_tiers as unknown[]).map(
       (tier) => String(tier) as ExerciseEvidenceTier,
     ),
@@ -2648,6 +2713,16 @@ export async function getHistoryReport(
         tier: String(entry.tier) as ExerciseEvidenceTier,
         exactLinked: Boolean(entry.exactLinked),
         calculationEligible: Boolean(entry.calculationEligible),
+        comparisonEligible: Boolean(entry.comparisonEligible),
+        displayOrder: Number(entry.displayOrder),
+        metricType: String(entry.metricType),
+        durationSeconds: entry.durationSeconds == null ? null : Number(entry.durationSeconds),
+        distanceKm: entry.distanceKm == null ? null : Number(entry.distanceKm),
+        loadSemantics: entry.loadSemantics == null ? null : String(entry.loadSemantics),
+        countingBasis: resolveFrozenCountingBasis({
+          semanticsVersion: entry.countingBasis == null ? null : 1,
+          basis: entry.countingBasis == null ? null : String(entry.countingBasis),
+        }),
         mappingStatus: String(entry.mappingStatus) as ReviewedMappingStatus,
         reviewedMapping:
           entry.reviewedMapping == null
@@ -2763,7 +2838,9 @@ export async function getHistoryReport(
       sessions: Number(record.sessions),
       localDate: String(record.local_date),
       metric,
-      weight: record.weight == null ? null : round(Number(record.weight), 2),
+      weight: record.weight == null ? null : Number(record.weight),
+      weightUnit: record.weight_unit == null ? null : String(record.weight_unit),
+      setMetric: String(record.set_metric_type),
       reps: Number(record.reps),
       estimatedStrength:
         metric === "estimated_strength" ? Math.round(Number(record.score)) : null,
@@ -2804,7 +2881,7 @@ export async function getHistoryReport(
     const recentVolume = comparisonWeeks
       .slice(midpoint)
       .reduce((total, week) => total + week.volume, 0);
-    if (priorVolume > 0) {
+    if (priorVolume > 0 && comparisonWeeks.slice(midpoint).some((week) => week.hasLoadedVolume)) {
       const change = Math.round(
         ((recentVolume - priorVolume) / priorVolume) * 100
       );
@@ -2871,6 +2948,7 @@ export async function getHistoryReport(
       durationExcluded: Boolean(session.durationExcluded),
       sets: Number(session.sets),
       volume: Number(session.volume),
+      hasLoadedVolume: Boolean(session.hasLoadedVolume),
       targetOutcomes: buildPrescriptionOutcomeSummary({
         below: Number(session.targetBelow),
         at: Number(session.targetAt),
@@ -2958,7 +3036,9 @@ export async function getHistoryReport(
       totalReps: Number(row.total_reps),
       loadedSets: Number(row.loaded_sets),
       loadedVolume: Number(row.loaded_volume),
-      timedActivityMinutes: Number(row.timed_activity_minutes),
+      timedActivityMinutes: Math.round(Number(row.timed_activity_seconds) / 60),
+      timedActivitySeconds: Number(row.timed_activity_seconds),
+      timedPerSideSeconds: Number(row.timed_per_side_seconds),
       distanceKm: Number(row.distance_km),
       excludedMetricSets: Number(row.excluded_metric_sets),
       semanticExclusions: (
@@ -2985,6 +3065,7 @@ export async function getHistoryReport(
         : 0,
     })),
     exerciseProgress,
+    hasMoreExerciseEvidence: Boolean(row.has_more_evidence),
     exerciseEvidence,
     records,
     families: [...reportingFamilies.entries()]
@@ -3146,6 +3227,7 @@ export async function getHistoryCalendarRecords(
           ws.duration_excluded,
           coalesce(metrics.sets, 0)::int AS sets,
           coalesce(metrics.volume, 0)::int AS volume,
+          metrics.volume IS NOT NULL AS has_loaded_volume,
           CASE WHEN coalesce(metrics.targetable, 0) > 0
             THEN round(metrics.targets_met * 100.0 / metrics.targetable)::int
             ELSE NULL END AS target_hit_rate,
@@ -3167,15 +3249,14 @@ export async function getHistoryCalendarRecords(
         LEFT JOIN LATERAL (
           SELECT
             count(cs.id) FILTER (WHERE NOT cs.is_warmup)::int AS sets,
-            round(coalesce(sum(CASE
-              WHEN cs.is_warmup
-                OR NOT ${eligibleTotalSystemLoadSql(calendarSetSemantics)}
-                THEN 0
+            round(sum(CASE
               WHEN cs.weight_unit = ${displayUnit} THEN cs.weight * cs.reps
               WHEN cs.weight_unit = 'kg' AND ${displayUnit} = 'lb'
                 THEN cs.weight * ${KG_TO_LB} * cs.reps
               ELSE cs.weight / ${KG_TO_LB} * cs.reps
-            END), 0))::int AS volume,
+            END) FILTER (WHERE NOT cs.is_warmup
+              AND cs.weight_unit IS NOT NULL
+              AND ${eligibleTotalSystemLoadSql(calendarSetSemantics)}))::int AS volume,
             (SELECT count(*)::int FROM calendar_planned_outcomes planned
               WHERE planned.session_id = ws.id
                 AND planned.prescription_outcome <> 'unknown') AS targetable,
@@ -3226,16 +3307,6 @@ export async function getHistoryCalendarRecords(
                AND linked.kind = 'working_set'
                AND linked.outcome = 'completed'
            )
-          LEFT JOIN LATERAL (
-            SELECT candidate.*, count(*) OVER ()::int AS occurrence_count
-            FROM session_occurrences candidate
-            WHERE candidate.completed_set_id = cs.id
-              AND candidate.session_exercise_id = se.id
-              AND candidate.kind = 'working_set'
-              AND candidate.outcome = 'completed'
-            ORDER BY candidate.sequence_idx, candidate.id
-            LIMIT 1
-          ) occurrence ON true
           WHERE se.session_id = ws.id
         ) metrics ON true
         LEFT JOIN LATERAL (
@@ -3262,6 +3333,7 @@ export async function getHistoryCalendarRecords(
           false AS duration_excluded,
           NULL::int AS sets,
           NULL::int AS volume,
+          false AS has_loaded_volume,
           NULL::int AS target_hit_rate,
           NULL::int AS target_below,
           NULL::int AS target_at,
@@ -3342,6 +3414,7 @@ export async function getHistoryCalendarRecords(
         durationExcluded: Boolean(row.duration_excluded),
         sets: Number(row.sets),
         volume: Number(row.volume),
+        hasLoadedVolume: Boolean(row.has_loaded_volume),
         targetOutcomes: buildPrescriptionOutcomeSummary({
           below: Number(row.target_below),
           at: Number(row.target_at),
@@ -3411,6 +3484,9 @@ export async function getHistoryCalendarRecords(
                 weight: true,
                 weightUnit: true,
                 loadEntryMeaning: true,
+                performedSemanticsVersion: true,
+                performedLoadType: true,
+                performedLoadSemantics: true,
                 reps: true,
                 metricType: true,
                 distanceKm: true,

@@ -15,6 +15,7 @@ import {
   formatDateTimeLocalInZone,
   parseActivityDurationInput,
   parseActivityDurationParts,
+  resolveActivityStart,
 } from "@/lib/activities";
 
 const now = new Date("2026-07-10T18:00:00.000Z");
@@ -43,6 +44,29 @@ function input(
 }
 
 describe("manual health activities", () => {
+  it("preserves seconds and the recorded instant on either side of a repeated hour", () => {
+    for (const original of ["2026-11-01T05:30:12.040Z", "2026-11-01T06:30:27.345Z"]) {
+      const start = resolveActivityStart("2026-11-01T01:30", "America/Toronto", original);
+      expect(start).toEqual({ outcome: "unique", instant: new Date(original) });
+    }
+  });
+
+  it("refuses guessed offsets for new or changed times, gaps and invalid dates", () => {
+    const zone = "America/Toronto";
+    expect(resolveActivityStart("2026-11-01T01:30", zone, "2026-11-01T06:31:00Z")).toEqual({
+      outcome: "ambiguous",
+      earlier: new Date("2026-11-01T05:30:00Z"),
+      later: new Date("2026-11-01T06:30:00Z"),
+    });
+    expect(dateTimeLocalInZoneToDate("2026-11-01T01:30", zone)).toBeNull();
+    expect(resolveActivityStart("2026-03-08T02:30", zone)).toEqual({ outcome: "nonexistent" });
+    expect(resolveActivityStart("2026-02-29T12:00", zone)).toBeNull();
+    expect(resolveActivityStart("2026-01-01T12:00", "invalid")).toBeNull();
+    expect(resolveActivityStart("2026-01-01T00:05", "Asia/Kathmandu")).toEqual({
+      outcome: "unique", instant: new Date("2025-12-31T18:20:00Z"),
+    });
+  });
+
   it("normalizes duration, distance, pace, elevation, and provenance", () => {
     const activity = normalizeActivityInput(input(), now);
 

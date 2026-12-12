@@ -26,7 +26,8 @@ export async function GET(request: Request) {
     return sensitiveResponse("Invalid export request", { status: 400 });
   }
   const { entity, weeks } = parsed;
-  const since = sinceDate(weeks);
+  const now = new Date();
+  const since = sinceDate(weeks, now);
 
   const db = await getDb();
   const controlled = await runExpensiveOperation(
@@ -47,7 +48,10 @@ export async function GET(request: Request) {
       await recordExport(db, user.id, "csv", { entity, weeks });
       return csv;
     }
-  );
+  ).catch(() => null);
+  if (!controlled) {
+    return sensitiveResponse("The CSV could not be prepared. Try again.", { status: 503 });
+  }
   if (!controlled.ok) {
     return sensitiveResponse(controlled.reason, {
       status: 429,
@@ -58,7 +62,7 @@ export async function GET(request: Request) {
   return sensitiveResponse(controlled.value, {
     headers: {
       "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="${CSV_EXPORT_FILENAMES[entity]}-${new Date().toISOString().slice(0, 10)}.csv"`,
+      "Content-Disposition": `attachment; filename="${CSV_EXPORT_FILENAMES[entity]}-${now.toISOString().slice(0, 10)}.csv"`,
     },
   });
 }

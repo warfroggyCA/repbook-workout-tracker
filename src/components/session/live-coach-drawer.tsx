@@ -1,5 +1,7 @@
 "use client";
 
+import { recoverDeviceSave } from "@/lib/device-save-recovery";
+import { toast } from "sonner";
 import {
   useEffect,
   useEffectEvent,
@@ -49,8 +51,6 @@ import {
   enqueueLiveCoachMessage,
   getLiveCoachOutboxServerSnapshot,
   getLiveCoachOutboxSnapshot,
-  removeLiveCoachMessage,
-  retryLiveCoachMessage,
   subscribeToLiveCoachOutbox,
   type LiveCoachOutboxEntry,
 } from "@/lib/live-coach-outbox";
@@ -488,7 +488,7 @@ export function LiveCoachDrawer({
 }
 
 function QueuedLiveCoachBubble({ entry }: { entry: LiveCoachOutboxEntry }) {
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<LiveCoachOutboxEntry | null>(null);
   const [copied, setCopied] = useState(false);
 
   async function copyText() {
@@ -526,9 +526,10 @@ function QueuedLiveCoachBubble({ entry }: { entry: LiveCoachOutboxEntry }) {
             type="button"
             variant="outline"
             size="sm"
-            onClick={async () =>
-              await retryLiveCoachMessage(entry.clientKey)
-            }
+            onClick={async () => {
+              const result = await recoverDeviceSave({ kind: "coach", entry }, "retry");
+              if (!result.ok) toast.error(result.reason);
+            }}
           >
             <RotateCcw className="size-3.5" /> Try again
           </Button>
@@ -540,15 +541,17 @@ function QueuedLiveCoachBubble({ entry }: { entry: LiveCoachOutboxEntry }) {
           >
             <Copy className="size-3.5" /> {copied ? "Copied" : "Copy text"}
           </Button>
-          {confirmRemove ? (
+          {confirmRemove === entry ? (
             <>
               <Button
                 type="button"
                 variant="destructive"
                 size="sm"
-                onClick={async () =>
-                  await removeLiveCoachMessage(entry.clientKey)
-                }
+                onClick={async () => {
+                  const result = await recoverDeviceSave({ kind: "coach", entry }, "discard");
+                  if (!result.ok) toast.error(result.reason);
+                  setConfirmRemove(null);
+                }}
               >
                 Remove unsaved copy
               </Button>
@@ -556,7 +559,7 @@ function QueuedLiveCoachBubble({ entry }: { entry: LiveCoachOutboxEntry }) {
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => setConfirmRemove(false)}
+                onClick={() => setConfirmRemove(null)}
               >
                 Keep it
               </Button>
@@ -566,7 +569,7 @@ function QueuedLiveCoachBubble({ entry }: { entry: LiveCoachOutboxEntry }) {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => setConfirmRemove(true)}
+              onClick={() => setConfirmRemove(entry)}
             >
               <Trash2 className="size-3.5" /> Remove
             </Button>

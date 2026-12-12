@@ -3,14 +3,18 @@ import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Ban, ShieldAlert, Trash2 } from "lucide-react";
 import { getDb } from "@/db";
-import { getCurrentUser } from "@/lib/user";
+import { getCurrentUser, readCurrentSession } from "@/lib/user";
+import { isValidIanaTimezone } from "@/lib/workout-calendar";
 import { PERMANENT_DELETE_COOKIE } from "@/lib/permanent-delete-cookie";
 import {
   getPermanentDeletePreview,
   getValidPermanentDeleteGrant,
+  permanentDeleteReviewKey,
+  recordedPermanentDeletion,
 } from "@/services/permanent-delete";
 import { PermanentDeleteIdentity } from "@/components/archive/permanent-delete-identity";
 import { PermanentDeleteForm } from "@/components/archive/permanent-delete-form";
+import { archiveCountLabel } from "@/lib/archive-labels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,28 +24,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-
-const countLabels: Record<string, string> = {
-  workoutSessions: "workouts",
-  sessionExercises: "planned exercise entries",
-  completedSets: "sets",
-  sessionNotes: "notes",
-  painLogs: "pain records",
-  fatigueLogs: "fatigue records",
-  healthActivities: "activities",
-  recommendations: "recommendations",
-  userDecisions: "recommendation decisions",
-  adaptationEvents: "program adaptations",
-  coachingInsights: "saved coaching records",
-  historyImportBatches: "import batches",
-  importEvents: "source import files",
-  externalExerciseMappings: "reviewed mappings",
-  customExercises: "custom exercises",
-  exerciseAliases: "exercise aliases",
-  exerciseSources: "exercise sources",
-  exerciseRequirements: "exercise requirements",
-  recordVersions: "edit-history versions",
-};
 
 export default async function PermanentDeletePage({
   params,
@@ -55,14 +37,48 @@ export default async function PermanentDeletePage({
   const user = await getCurrentUser();
   const db = await getDb();
   const preview = await getPermanentDeletePreview(db, user.id, operationId);
-  if (!preview) notFound();
+  if (!preview) {
+    const deletedAt = await recordedPermanentDeletion(db, user.id, operationId);
+    if (!deletedAt) notFound();
+    const timezone = user.profile.timezone;
+    const when = isValidIanaTimezone(timezone)
+      ? deletedAt.toLocaleString("en-CA", {
+          timeZone: timezone, dateStyle: "medium", timeStyle: "long",
+        })
+      : deletedAt.toISOString();
+    return (
+      <main aria-labelledby="deletion-receipt" className="mx-auto flex max-w-3xl flex-col gap-4 p-4 sm:p-6 lg:p-8">
+        <h1 id="deletion-receipt" className="text-2xl font-semibold tracking-tight sm:text-3xl">
+          Deletion recorded
+        </h1>
+        <p>
+          Repbook permanently deleted this selection on{" "}
+          <time dateTime={deletedAt.toISOString()}>{when}</time>.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          You can check Recovery for saved copies.
+        </p>
+        <div className="flex flex-wrap gap-3">
+          <Button render={<Link href="/archive" />} nativeButton={false} size="touch">
+            Back to Archive
+          </Button>
+          <Button render={<Link href="/recovery" />} nativeButton={false} size="touch" variant="outline">
+            Open Recovery
+          </Button>
+        </div>
+      </main>
+    );
+  }
   const token = (await cookies()).get(PERMANENT_DELETE_COOKIE)?.value ?? null;
-  const grant = await getValidPermanentDeleteGrant(
+  const grant = reauth === "failed" ? null : await getValidPermanentDeleteGrant(
     db,
     user.id,
     operationId,
-    token
+    token,
+    await readCurrentSession()
   );
+  const reviewKey = grant && permanentDeleteReviewKey(grant.id, preview);
+  const { archiveMembership, auditRecords } = preview.preservedCounts;
   const deleteCounts = Object.entries(preview.deleteCounts).filter(
     ([, count]) => count > 0
   );
@@ -73,7 +89,7 @@ export default async function PermanentDeletePage({
         render={<Link href="/archive" />}
         nativeButton={false}
         variant="ghost"
-        size="sm"
+        size="touch"
         className="self-start"
       >
         <ArrowLeft className="size-4" /> Back to Archive
@@ -90,19 +106,21 @@ export default async function PermanentDeletePage({
 
       {reauth === "failed" ? (
         <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
-          Identity verification did not match this deletion request. Nothing was
-          deleted; start the identity check again.
+          We couldn’t verify your identity for this selection. Check the records
+          below before starting another identity check.
         </div>
       ) : null}
 
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle>Exact deletion preview</CardTitle>
+            <CardTitle>Records selected for deletion</CardTitle>
             <Badge variant="destructive">Irreversible in Archive</Badge>
           </div>
           <CardDescription>
-            These are the records that will be deleted. Repbook checks this list again before deleting anything.
+            {preview.blockers.length > 0
+              ? "Deletion is blocked. Your records are still in Archive."
+              : "Review these records. Repbook checks the selection again before deleting anything."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -110,15 +128,14 @@ export default async function PermanentDeletePage({
             {deleteCounts.map(([key, count]) => (
               <li key={key} className="rounded-lg border bg-muted/30 px-3 py-2 text-sm">
                 <span className="font-medium">{count}</span>{" "}
-                <span className="text-muted-foreground">{countLabels[key] ?? key}</span>
+                <span className="text-muted-foreground">{archiveCountLabel(key, count)}</span>
               </li>
             ))}
           </ul>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            Preserved after deletion: {preview.preservedCounts.archiveMembership ?? 0}{" "}
-            Archive membership records, {preview.preservedCounts.auditRecords ?? 0}{" "}
-            related audit records, and all existing verified snapshots. The new
-            pre-delete safety snapshot is also preserved outside the primary database.
+            Repbook keeps {archiveMembership} Archive {archiveMembership === 1 ? "entry" : "entries"}
+            {" "}and {auditRecords} audit {auditRecords === 1 ? "record" : "records"}.
+            It also keeps verified backups, including the copy made before deletion.
           </p>
         </CardContent>
       </Card>
@@ -130,8 +147,8 @@ export default async function PermanentDeletePage({
               <Ban className="size-5" /> Deletion is blocked
             </CardTitle>
             <CardDescription>
-              Resolve these linked Archive scopes first. Nothing can be deleted while
-              the dependency closure is ambiguous.
+              The records below are linked to this selection. You can leave the
+              selection in Archive or go back to restore it.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -148,17 +165,19 @@ export default async function PermanentDeletePage({
         <Card>
           <CardHeader>
             <CardTitle>
-              {grant ? "Final irreversible confirmation" : "Verify identity"}
+              {reviewKey ? "Confirm permanent deletion" : "Verify identity"}
             </CardTitle>
             <CardDescription>
-              {grant
-                ? "The single-use identity grant is active for this preview only and expires within minutes."
-                : "A normal session cannot authorize permanent deletion."}
+              {reviewKey
+                ? "This check applies once to the selection above and expires in a few minutes."
+                : "Verify your identity again to continue."}
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {grant ? (
+            {reviewKey ? (
               <PermanentDeleteForm
+                key={reviewKey}
+                reviewKey={reviewKey}
                 operationId={operationId}
                 summary={preview.summary}
               />
@@ -175,9 +194,9 @@ export default async function PermanentDeletePage({
 
       <div className="flex gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
         <ShieldAlert className="mt-0.5 size-4 shrink-0" />
-        Existing provider backups and encrypted snapshots can retain older copies
-        according to their recovery retention. This action permanently removes the
-        reviewed rows from the current application database and Archive.
+        Permanent deletion removes the selected records from Repbook and
+        Archive. Older copies can remain in backups and encrypted snapshots
+        until those copies expire.
       </div>
     </main>
   );

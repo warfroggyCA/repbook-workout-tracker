@@ -21,6 +21,8 @@ import {
   CANONICAL_ROUTINE_PARSER_VERSION,
   parseCanonicalRoutineText,
 } from "@/ai/tasks/routine-parse/deterministic";
+import { AIUnavailableError } from "@/ai/provider";
+import { resolveRoutinePublication } from "@/components/import/routine-import-requests";
 import type { RepSpec } from "@/ai/tasks/routine-parse/schema";
 import {
   createSuggestedDayIntent,
@@ -31,6 +33,7 @@ import { activateProgramAtomically } from "@/services/program-activation";
 
 const mocked = vi.hoisted(() => ({
   db: null as unknown,
+  generate: vi.fn(),
   user: null as unknown,
   createSafetySnapshot: vi.fn(async () => ({
     ok: true as const,
@@ -38,6 +41,10 @@ const mocked = vi.hoisted(() => ({
   })),
 }));
 
+vi.mock("@/services/ai-control", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/services/ai-control")>(),
+  runControlledStructuredGeneration: mocked.generate,
+}));
 vi.mock("@/db", () => ({ getDb: async () => mocked.db }));
 vi.mock("@/lib/user", () => ({ getCurrentUser: async () => mocked.user }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -46,6 +53,7 @@ vi.mock("@/services/snapshots", () => ({
 }));
 
 import {
+  checkImportPublication,
   confirmImport,
   discardImport,
   parseRoutineText,
@@ -70,6 +78,7 @@ describe("reviewed Program import confirmation", () => {
       .returning({ id: users.id });
     await db.insert(userProfiles).values({ userId, unit: "lb" });
     mocked.user = { id: userId, profile: { unit: "lb" } };
+    mocked.generate.mockReset().mockRejectedValue(new AIUnavailableError());
     mocked.createSafetySnapshot.mockClear();
     mocked.createSafetySnapshot.mockResolvedValue({
       ok: true,
@@ -87,6 +96,7 @@ describe("reviewed Program import confirmation", () => {
   }, 30_000);
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     delete process.env.PROGRAM_TEXT_IMPORT_ENABLED;
     await client.close();
   });
@@ -221,6 +231,59 @@ Ramp-up: Empty bar | reps=10`)!;
     expect(mocked.createSafetySnapshot).toHaveBeenCalledTimes(1);
   });
 
+  it("checks a lost acknowledgment without publishing twice or disclosing other receipts", async () => {
+    const staged = await stageReview();
+    const reviewed = {
+      ...staged.input,
+      destination: "create_new_active" as const,
+      programName: "  Synthetic review  ",
+    };
+    await expect(checkImportPublication(reviewed)).resolves.toEqual({ ok: false });
+    expect(mocked.createSafetySnapshot).not.toHaveBeenCalled();
+    const lostAcknowledgment = vi.fn(async (input: ConfirmImportInput) => {
+      const result = await confirmImport(input);
+      if (!result.ok) return result;
+      throw new Error("Response lost after commit");
+    });
+    const result = await resolveRoutinePublication(
+      reviewed, "publish", lostAcknowledgment, checkImportPublication,
+    );
+    expect(result.ok).toBe(true);
+    expect(lostAcknowledgment).toHaveBeenCalledTimes(1);
+    await expect(confirmImport(reviewed)).resolves.toEqual(result);
+    process.env.PROGRAM_TEXT_IMPORT_ENABLED = "false";
+    await expect(checkImportPublication({
+      ...reviewed, programName: reviewed.programName.trim(),
+    })).resolves.toEqual(result);
+    for (const altered of [
+      { programName: "Another review" },
+      { destination: "replace_active" as const },
+      { stageDigest: "a".repeat(64) },
+      { days: [] },
+    ]) {
+      await expect(checkImportPublication({ ...reviewed, ...altered })).resolves.toEqual({ ok: false });
+    }
+    mocked.user = { id: crypto.randomUUID(), profile: { unit: "lb" } };
+    await expect(checkImportPublication(reviewed)).resolves.toEqual({ ok: false });
+    mocked.user = { id: userId, profile: { unit: "lb" } };
+    await db.update(importEvents).set({ resultProgramVersionId: crypto.randomUUID() })
+      .where(eq(importEvents.id, staged.eventId));
+    await expect(checkImportPublication(reviewed)).resolves.toEqual({ ok: false });
+    expect(await db.query.programs.findMany()).toHaveLength(1);
+    expect(await db.query.programVersions.findMany()).toHaveLength(1);
+    expect(mocked.createSafetySnapshot).toHaveBeenCalledTimes(1);
+    expect(mocked.generate).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("never confirms or discards another import source through routine actions", async () => {
+    const staged = await stageReview();
+    await db.update(importEvents).set({ source: "csv" }).where(eq(importEvents.id, staged.eventId));
+    await expect(confirmImport(staged.input)).resolves.toMatchObject({ ok: false });
+    await expect(discardImport(staged.eventId)).resolves.toEqual({ ok: false });
+    expect(await db.query.importEvents.findFirst()).toMatchObject({ status: "parsed" });
+    expect(mocked.createSafetySnapshot).not.toHaveBeenCalled();
+  });
+
   it("can publish the reviewed routines as a separate named Program", async () => {
     const existing = await activateProgramAtomically(db, {
       userId,
@@ -297,6 +360,63 @@ Ramp-up: Empty bar | reps=10`)!;
     });
   });
 
+  it("requires an explicit AI choice for both free text and ambiguous exercise matching", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-test-key");
+    const freeForm = { text: "Please plan one day of presses", clientImportId: crypto.randomUUID() };
+    await expect(parseRoutineText(freeForm)).resolves.toMatchObject({
+      ok: false, reason: expect.stringContaining("Nothing was sent to AI"),
+    });
+    await expect(parseRoutineText({
+      ...freeForm, allowAI: "true" as unknown as true,
+    })).resolves.toMatchObject({ ok: false });
+    expect(await db.query.importEvents.findMany()).toHaveLength(0);
+    const text = "Program: Synthetic example\nDay 1 — Press\nBarbell Incline Press 3x8, rest 90 sec";
+    const manual = await parseRoutineText({ text, clientImportId: crypto.randomUUID() });
+    expect(manual).toMatchObject({ ok: true, mappings: [{ matchType: "none", exerciseId: null }] });
+    expect(mocked.generate).not.toHaveBeenCalled();
+
+    // With consent a failed provider match still permits a manual pick.
+    const assisted = await parseRoutineText({ text, clientImportId: crypto.randomUUID(), allowAI: true });
+    expect(assisted).toMatchObject({ ok: true, mappings: [{ matchType: "none", exerciseId: null }] });
+    expect(mocked.generate).toHaveBeenCalledTimes(1);
+    expect(mocked.generate).toHaveBeenCalledWith(db, userId, expect.objectContaining({
+      task: "exercise_map",
+      input: JSON.stringify([{
+        rawName: "Barbell Incline Press",
+        candidates: [{ exerciseId, name: "Barbell Bench Press" }],
+      }]),
+    }));
+    expect(await db.query.aiParsingEvents.findMany()).toHaveLength(0);
+    expect(await db.query.programs.findMany()).toHaveLength(0);
+  });
+
+  it("lets the owner retry manually after a disconnected provider and redacts a failed attempt", async () => {
+    const request = {
+      text: "Synthetic routine in free text", clientImportId: crypto.randomUUID(), allowAI: true as const,
+    };
+    await expect(parseRoutineText(request)).resolves.toMatchObject({
+      ok: false, reason: expect.stringContaining("AI import is unavailable"),
+    });
+    expect(mocked.generate).not.toHaveBeenCalled();
+    expect(await db.query.importEvents.findMany()).toHaveLength(0);
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-test-key");
+    await expect(parseRoutineText(request)).resolves.toMatchObject({
+      ok: false, discarded: true, reason: expect.stringContaining("example format without AI"),
+    });
+    expect(mocked.generate).toHaveBeenCalledWith(db, userId, expect.objectContaining({
+      task: "routine_parse", input: request.text,
+    }));
+    expect(await db.query.importEvents.findFirst()).toMatchObject({
+      id: request.clientImportId, status: "discarded", rawPayload: "", parsedPayload: null,
+    });
+    await expect(parseRoutineText({
+      clientImportId: crypto.randomUUID(),
+      text: "Program: Manual\nDay 1 — Strength\nBarbell Bench Press 3x8, rest 90 sec",
+    })).resolves.toMatchObject({ ok: true });
+    expect(mocked.generate).toHaveBeenCalledTimes(1);
+    expect(await db.query.programVersions.findMany()).toHaveLength(0);
+  });
+
   it("rejects malformed and oversized paste input without durable staging", async () => {
     await expect(parseRoutineText({
       text: "x".repeat(20_001),
@@ -319,6 +439,7 @@ Ramp-up: Empty bar | reps=10`)!;
     try {
       await expect(
         parseRoutineText({
+          allowAI: true,
           text: `Program: Detached notes
 Day 1 — Strength
 Main workout:
@@ -350,6 +471,7 @@ Exercise notes: This must not be attached by an AI fallback.`,
     try {
       await expect(
         parseRoutineText({
+          allowAI: true,
           text: `Program: Empty notes
 Day 1 — Strength
 Main workout:
@@ -747,12 +869,15 @@ Exercise notes:   `,
     const overlappingRequest = await confirmImport(staged.input);
     expect(overlappingRequest).toEqual({
       ok: false,
+      uncertain: true,
       reason: "An import was just started for this account. Wait briefly and try again.",
     });
     expect(mocked.createSafetySnapshot).toHaveBeenCalledTimes(1);
 
+    await expect(checkImportPublication(staged.input)).resolves.toEqual({ ok: false });
     releaseSnapshot();
     const published = await winningRequest;
+    await expect(checkImportPublication(staged.input)).resolves.toEqual(published);
     expect(published.ok).toBe(true);
     await expect(confirmImport(staged.input)).resolves.toEqual(published);
     expect(mocked.createSafetySnapshot).toHaveBeenCalledTimes(1);

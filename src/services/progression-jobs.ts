@@ -1,11 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { PGlite } from "@electric-sql/pglite";
 import { sql } from "drizzle-orm";
 import type { Db } from "@/db";
+import { withDbTransaction } from "@/db/transaction";
 import { camelRows, resultRows } from "@/db/result";
-import * as schema from "@/db/schema";
 import type { CoachingPrefs } from "@/db/schema";
-import { optionalEnv } from "@/lib/env";
 import { PROGRESSION_JOB_MAX_ATTEMPTS } from "@/lib/progression-job-contract";
 import {
   categorizeDiagnosticError,
@@ -15,14 +13,6 @@ import { evaluateSessionProgression } from "@/services/progression";
 import { acquireHistoryRevisionLock } from "@/services/history-revision-lock";
 
 class ProgressionLeaseLostError extends Error {}
-
-type TransactionalDb = Db & {
-  transaction<T>(callback: (tx: Db) => Promise<T>): Promise<T>;
-};
-
-type PgliteBridgeGlobal = typeof globalThis & {
-  workoutTrackerPgliteBridgeClient?: PGlite;
-};
 
 type ProgressionJobRow = {
   id: string;
@@ -52,37 +42,6 @@ function parsePrefs(value: unknown): CoachingPrefs {
     throw new Error("The progression job has invalid coaching preferences.");
   }
   return parsed as CoachingPrefs;
-}
-
-async function withProgressionTransaction<T>(
-  db: Db,
-  callback: (tx: Db) => Promise<T>,
-): Promise<T> {
-  const bridgeClient = (globalThis as PgliteBridgeGlobal)
-    .workoutTrackerPgliteBridgeClient;
-  if (bridgeClient) {
-    const { drizzle } = await import("drizzle-orm/pglite");
-    const transactionalDb = drizzle(bridgeClient, { schema }) as unknown as
-      TransactionalDb;
-    return transactionalDb.transaction(callback);
-  }
-
-  const databaseUrl = optionalEnv("DATABASE_URL");
-  if (databaseUrl) {
-    const [{ Pool }, { drizzle }] = await Promise.all([
-      import("@neondatabase/serverless"),
-      import("drizzle-orm/neon-serverless"),
-    ]);
-    const pool = new Pool({ connectionString: databaseUrl, max: 1 });
-    try {
-      const transactionalDb = drizzle(pool, { schema }) as unknown as TransactionalDb;
-      return await transactionalDb.transaction(callback);
-    } finally {
-      await pool.end();
-    }
-  }
-
-  return (db as TransactionalDb).transaction(callback);
 }
 
 export async function claimProgressionJob(
@@ -382,8 +341,20 @@ export async function processProgressionJob(
   if (!job) return { status: "unavailable" as const, jobId: jobId ?? null };
   try {
     await dependencies.afterClaim?.(job);
-    const completed = await withProgressionTransaction(db, async (tx) => {
+    const completed = await withDbTransaction(db, async (tx) => {
       await acquireHistoryRevisionLock(tx, job.userId);
+      // Match publication's Program → account lock order. Even expiring an
+      // existing proposal fires the account evidence trigger before the pending
+      // recommendation trigger locks the Program. Cover stale finalization too.
+      await tx.execute(sql`
+        SELECT program.id
+        FROM workout_sessions session
+        JOIN programs program ON program.id = session.source_program_id
+          AND program.user_id = session.user_id
+        WHERE session.id = ${job.sessionId}::uuid
+          AND session.user_id = ${job.userId}::uuid
+        FOR UPDATE OF program
+      `);
       if (!(await progressionJobFenceIsCurrent(tx, job))) {
         return finalizeClaimedJob(tx, job, now());
       }

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
   completedSets,
@@ -281,6 +281,8 @@ describe("V2 T02 correction recovery", () => {
       "history",
       { store, keyring },
     );
+    const queries = vi.spyOn(database.client, "query");
+    onTestFinished(() => { queries.mockRestore(); });
     const conflictRestore = await restoreDataSnapshot(
       database.db,
       fixture.userId,
@@ -292,11 +294,16 @@ describe("V2 T02 correction recovery", () => {
       },
       { store, keyring, appVersion: "v2-t02-restore" },
     );
+    // Verify the exact database guard without exposing its error in Recovery.
+    const rejected = queries.mock.settledResults.find((result) => result.type === "rejected");
+    expect(rejected?.value).toMatchObject({
+      code: "23505",
+      message: "Snapshot version identity conflicts with retained history.",
+    });
     expect(conflictRestore).toMatchObject({
       ok: false,
-      reason: expect.stringContaining(
-        "Snapshot version identity conflicts with retained history",
-      ),
+      reason: "We couldn’t confirm the restore. Check your records and the safety copy in Recovery before trying again.",
+      safetySnapshotId: expect.any(String),
     });
     expect(
       await database.db.query.completedSets.findFirst({

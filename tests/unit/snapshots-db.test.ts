@@ -56,6 +56,8 @@ import {
 import { MemorySnapshotObjectStore } from "@/services/snapshot-store";
 import {
   createDataSnapshot,
+  createAutomaticSafetySnapshot,
+  listDataSnapshots,
   readVerifiedDataSnapshot,
   resolveSnapshotAppVersion,
   SNAPSHOT_SERIALIZED_SIZE_LIMIT_BYTES,
@@ -3503,7 +3505,7 @@ describe("verified off-database snapshots", () => {
     expect(result).toMatchObject({
       ok: false,
       code: "snapshot_encryption_failed",
-      reason: "Snapshot encryption key must be 32 bytes.",
+      reason: "We couldn’t encrypt the snapshot. Check the encryption settings.",
     });
     expect(await db.query.dataSnapshots.findMany()).toHaveLength(0);
     expect(store.objects.size).toBe(0);
@@ -3542,7 +3544,7 @@ describe("verified off-database snapshots", () => {
     expect(result).toMatchObject({
       ok: false,
       code: "snapshot_serialization_failed",
-      reason: "Snapshot exceeds the maximum supported nesting depth.",
+      reason: "We couldn’t prepare these records for a snapshot. Run recovery checks.",
     });
     expect(keyResolveCalls).toBe(0);
     expect(await db.query.dataSnapshots.findMany()).toHaveLength(0);
@@ -3790,6 +3792,10 @@ describe("verified off-database snapshots", () => {
       .update(progressionJobInputSessions)
       .set({ historyRevision: 1 })
       .where(eq(progressionJobInputSessions.jobId, job.id));
+    await db.insert(progressionJobInputSessions).values({
+      jobId: job.id, userId, sessionId, historyRevision: 1,
+      sourceSlotLineageId: crypto.randomUUID(),
+    });
 
     const preview = await getSnapshotRestorePreview(
       db,
@@ -3808,7 +3814,7 @@ describe("verified off-database snapshots", () => {
       preview.tables.find(
         ({ table }) => table === "progression_job_input_sessions"
       )
-    ).toMatchObject({ updated: 1 });
+    ).toMatchObject({ updated: 1, removed: 1, current: 2, snapshot: 1 });
 
     const failed = await restoreDataSnapshot(
       db,
@@ -3861,6 +3867,9 @@ describe("verified off-database snapshots", () => {
         where: eq(progressionJobs.id, job.id),
       })
     ).toMatchObject({ status: "pending", attempts: 0, completedAt: null });
+    expect(await db.query.progressionJobInputSessions.findMany({
+      where: eq(progressionJobInputSessions.jobId, job.id),
+    })).toHaveLength(1);
     expect(
       await db.query.recommendations.findFirst({
         where: eq(recommendations.id, recommendation.id),
@@ -4913,6 +4922,43 @@ describe("verified off-database snapshots", () => {
     expect(metadata.failureReason).toContain("checksum");
   }, 30_000);
 
+  it("labels a new safety copy without changing its recorded reason", async () => {
+    const result = await createAutomaticSafetySnapshot(
+      db, userId, "pre_ai_history_archive", "Before cleanup", { store, keyring }
+    );
+    if (!result.ok) throw new Error(result.reason);
+    const [row] = await listDataSnapshots(db, userId);
+    expect(row).toMatchObject({
+      id: result.snapshotId,
+      reason: "pre_ai_history_archive",
+      name: expect.stringContaining("Before clearing AI history"),
+    });
+  }, 30_000);
+
+  it("keeps storage failures and historical error text off recovery surfaces", async () => {
+    const marker = "private-test-provider-path";
+    store.put = async () => {
+      throw new Error("storage failed", { cause: new Error(marker) });
+    };
+    const result = await createDataSnapshot(
+      db,
+      userId,
+      { name: "Interrupted", reason: "manual" },
+      { store, keyring, appVersion: "test" }
+    );
+    expect(result).toMatchObject({ ok: false, code: "snapshot_verification_failed" });
+    expect(JSON.stringify(result)).not.toContain(marker);
+    const [row] = await db.select().from(dataSnapshots).where(eq(dataSnapshots.userId, userId));
+    expect(row.status).toBe("failed");
+    expect(row.failureReason).not.toContain(marker);
+
+    await db.update(dataSnapshots).set({ failureReason: marker }).where(eq(dataSnapshots.id, row.id));
+    const [listed] = await listDataSnapshots(db, userId);
+    expect(listed.status).toBe("failed");
+    expect(listed).not.toHaveProperty("failureReason");
+    expect(listed).not.toHaveProperty("deletionFailureReason");
+  }, 30_000);
+
   it("previews and fully restores the exact snapshot while preserving recovery records", async () => {
     const activated = await activateProgramAtomically(db, {
       userId,
@@ -5184,7 +5230,9 @@ describe("verified off-database snapshots", () => {
       { store, keyring, appVersion: "test", failAfterTable: "completed_sets" }
     );
     expect(failed).toMatchObject({ ok: false });
-    expect(failed.ok ? "" : failed.reason).toContain("Injected restore failure");
+    expect(failed.ok ? "" : failed.reason).toContain("couldn’t confirm the restore");
+    expect(JSON.stringify(failed)).not.toContain("Injected restore failure");
+    expect(failed).toMatchObject({ safetySnapshotId: expect.any(String) });
     expect(
       await db.query.completedSets.findFirst({ where: eq(completedSets.id, setId) })
     ).toMatchObject({ weight: 405, reps: 1 });

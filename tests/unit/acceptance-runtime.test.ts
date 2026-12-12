@@ -5,6 +5,7 @@ import {
   isPhase0StartDisposableAcceptanceRuntime,
   isPhase1FoundationDisposableAcceptanceRuntime,
   isStage6DisposableAcceptanceRuntime,
+  workoutRehearsalLoginHint,
 } from "@/lib/acceptance-runtime";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -22,6 +23,20 @@ function configureDisposableAcceptanceRuntime() {
 }
 
 describe("disposable acceptance runtime", () => {
+  it("only prefills the fixed synthetic email in the disposable workout rehearsal", () => {
+    configureDisposableAcceptanceRuntime();
+    vi.stubEnv("STAGE6_SIMULATION_FIXTURE", "1");
+    vi.stubEnv("ALLOWED_EMAILS", "owner@example.com");
+    expect(workoutRehearsalLoginHint()).toBeUndefined();
+    vi.stubEnv("WORKOUT_REHEARSAL_FIXTURE", "1");
+    expect(workoutRehearsalLoginHint()).toBe("owner@example.com");
+    vi.stubEnv("ALLOWED_EMAILS", "second@example.com");
+    expect(workoutRehearsalLoginHint()).toBeUndefined();
+    vi.stubEnv("ALLOWED_EMAILS", "owner@example.com");
+    vi.stubEnv("PGLITE_DIR", "");
+    expect(workoutRehearsalLoginHint()).toBeUndefined();
+  });
+
   it("requires every local-only acceptance guard", () => {
     const requiredGuards = [
       "E2E_DEV_LOGIN",

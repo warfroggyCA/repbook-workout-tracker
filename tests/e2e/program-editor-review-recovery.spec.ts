@@ -1,8 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
   installNextDevelopmentRefreshControl,
+  waitForHydratedReactHandler,
   waitForHydratedServerAction,
 } from "../helpers/react-readiness";
+import {
+  isCorrelatedWebKitRscPrefetchCancellation,
+  observeNextRscPrefetches,
+} from "../helpers/webkit-rsc-prefetch-errors";
 
 async function signIn(page: Page) {
   await installNextDevelopmentRefreshControl(page);
@@ -28,34 +33,43 @@ async function expectNoHorizontalOverflow(page: Page) {
 }
 
 test("opens the preserved draft and expires a pre-Phase-2 review on desktop and mobile", async ({
+  browserName,
   page,
-}) => {
+}, testInfo) => {
   const errors: string[] = [];
-  const isExpectedWebKitPrefetchRefusal = (text: string) =>
-    text.includes("127.0.0.1:3100/") &&
-    text.includes("?_rsc=") &&
-    text.includes("due to access control checks.");
-  page.on("pageerror", (error) => {
-    if (!isExpectedWebKitPrefetchRefusal(error.message)) {
-      errors.push(error.message);
-    }
-  });
+  const prefetches = observeNextRscPrefetches(page, browserName);
+  page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     const text = message.text();
-    if (
-      message.type() === "error" &&
-      !text.startsWith("Failed to load resource:") &&
-      !isExpectedWebKitPrefetchRefusal(text)
-    ) {
+    if (message.type() === "error" && !text.startsWith("Failed to load resource:")) {
       errors.push(text);
     }
   });
 
   await signIn(page);
-  await page.goto("/program/edit");
+  // Keep the app shell mounted while Today is prefetching its navigation links.
+  // Only the two recovery checks below need to replace the document.
+  const program = page.getByRole("navigation").getByRole("link", { name: "Program", exact: true });
+  await waitForHydratedReactHandler(program);
+  await program.click();
+  const edit = page.getByRole("button", { name: "Edit this day", exact: true });
+  await waitForHydratedReactHandler(edit);
+  await edit.click();
   await expect(page.getByRole("heading", { name: /^Edit / })).toBeVisible();
   const name = page.getByLabel("Program name");
-  await name.fill("PROGRAM-001 preserved owner draft");
+  // The two projects share an owner. Prove that each saves its own edit
+  // before injecting the old review, even if another browser left a draft.
+  const draftName = `PROGRAM-001 preserved owner draft (${testInfo.project.name})`;
+  await expect(name).not.toHaveValue(draftName);
+  const [save] = await Promise.all([
+    page.waitForResponse(response =>
+      response.request().method() === "PUT" &&
+      new URL(response.url()).pathname === "/api/program/draft",
+    ),
+    name.fill(draftName),
+  ]);
+  expect(save.ok()).toBe(true);
+  expect(await save.json()).toMatchObject({ status: "saved" });
   await expect(page.getByRole("status")).toContainText("All changes saved");
 
   await page.route("**/api/program/draft", async (route) => {
@@ -95,7 +109,7 @@ test("opens the preserved draft and expires a pre-Phase-2 review on desktop and 
   await page.reload();
 
   await expect(page.getByRole("heading", { name: /^Edit / })).toBeVisible();
-  await expect(name).toHaveValue("PROGRAM-001 preserved owner draft");
+  await expect(name).toHaveValue(draftName);
   await expect(
     page.getByText("Fresh review required", { exact: true }),
   ).toBeVisible();
@@ -129,8 +143,9 @@ test("opens the preserved draft and expires a pre-Phase-2 review on desktop and 
     page.getByRole("button", { name: "Publish future Program", exact: true }),
   ).toBeEnabled();
   await page.reload();
-  await expect(page.getByLabel("Program name")).toHaveValue(
-    "PROGRAM-001 preserved owner draft",
-  );
-  expect(errors).toEqual([]);
+  await expect(name).toHaveValue(draftName);
+  await prefetches.settle();
+  expect(errors.filter(message =>
+    !isCorrelatedWebKitRscPrefetchCancellation(message, browserName, prefetches.observedUrls),
+  )).toEqual([]);
 });

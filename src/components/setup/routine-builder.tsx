@@ -80,7 +80,7 @@ function routineExerciseForSave(
     repMin: exercise.repMin,
     repMax: exercise.repMax,
     targetLoad: exercise.targetLoad,
-    targetLoadUnit: exercise.targetLoadUnit,
+    targetLoadUnit: exercise.targetLoad == null ? null : exercise.targetLoadUnit,
     restSec: exercise.restSec,
     supersetGroup: exercise.supersetGroup,
     notes: exercise.notes,
@@ -518,8 +518,8 @@ export function RoutineBuilder({
     <Tabs value={activeTab} onValueChange={setActiveTab}>
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
-          Build your week around the equipment you own. Loads are in {unit};
-          leave load empty for bodyweight or band work.
+          New loads use {unit}. Saved loads keep their units. Leave the load
+          empty for bodyweight or band work.
         </p>
         <TabsList className="h-10 w-full rounded-xl bg-muted p-1 sm:w-auto">
           <TabsTrigger value="manual" className="flex-1 px-4 sm:flex-none">
@@ -825,14 +825,14 @@ export function RoutineBuilder({
                                 </span>
                               </label>
                               <label className="text-xs font-medium text-muted-foreground">
-                                Load ({unit})
+                                Load ({exercise.targetLoadUnit ?? unit})
                                 <SmallNumber
                                   value={exercise.targetLoad}
                                   width="mt-1 w-full"
                                   onChange={(value) =>
                                     updateExercise(selectedDayIndex, exerciseIndex, {
                                       targetLoad: value,
-                                      targetLoadUnit: value == null ? null : unit,
+                                      targetLoadUnit: exercise.targetLoadUnit ?? unit,
                                     })
                                   }
                                 />

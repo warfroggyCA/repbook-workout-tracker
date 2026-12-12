@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { neon } from "@neondatabase/serverless";
 import { readMigrationFiles } from "drizzle-orm/migrator";
+import { checkedJournal, migrationBatch, prefixGuard } from "./lib/migration-journal.mjs";
 
 const CONFIRMATION = "production-hardening-123e1a0";
 const databaseUrl = process.env.DATABASE_URL?.trim();
@@ -24,119 +25,50 @@ const journalPath = new URL(
   import.meta.url
 );
 const journalFile = JSON.parse(await readFile(journalPath, "utf8"));
-const tagsByMillis = new Map(
-  journalFile.entries.map((entry) => [Number(entry.when), entry.tag])
+const journal = checkedJournal(
+  journalFile.entries,
+  readMigrationFiles({ migrationsFolder })
 );
-const millisByTag = new Map(
-  journalFile.entries.map((entry) => [entry.tag, Number(entry.when)])
-);
-const migrations = readMigrationFiles({ migrationsFolder });
-const expectedCurrentMillis = millisByTag.get(expectedCurrentTag);
-if (!expectedCurrentMillis) {
+const start = journal.findIndex(({ tag }) => tag === expectedCurrentTag);
+if (start === -1) {
   throw new Error(`Unknown expected migration tag ${expectedCurrentTag}.`);
 }
-if (migrations.some((migration) => !tagsByMillis.has(migration.folderMillis))) {
-  throw new Error("Every migration file must have one journal tag.");
-}
-const latestMigrationMillis = Math.max(
-  ...migrations.map((migration) => migration.folderMillis)
-);
-const targetMillis = targetTag
-  ? millisByTag.get(targetTag)
-  : latestMigrationMillis;
-if (!targetMillis) {
+const target = targetTag
+  ? journal.findIndex(({ tag }) => tag === targetTag)
+  : journal.length - 1;
+if (target === -1) {
   throw new Error(`Unknown target migration tag ${targetTag}.`);
 }
-if (targetMillis < expectedCurrentMillis) {
+if (target < start) {
   throw new Error("TARGET_MIGRATION cannot be older than EXPECTED_CURRENT_MIGRATION.");
 }
 
-const sql = neon(databaseUrl);
-await sql.transaction((tx) => [
-  tx.query("CREATE SCHEMA IF NOT EXISTS drizzle"),
-  tx.query(`
-    CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
-      id SERIAL PRIMARY KEY,
-      hash text NOT NULL,
-      created_at bigint
-    )
-  `),
-]);
-
-const [starting] = await sql`
-  SELECT count(*)::int AS rows, max(created_at)::bigint::text AS newest
-  FROM drizzle.__drizzle_migrations
-`;
-const startingMillis = starting.newest == null ? null : Number(starting.newest);
-if (startingMillis !== expectedCurrentMillis) {
-  throw new Error(
-    `Expected ${expectedCurrentTag}, found ${
-      startingMillis == null
-        ? "an empty migration journal"
-        : tagsByMillis.get(startingMillis) ?? startingMillis
-    }.`
-  );
-}
-
-let previousMillis = startingMillis;
-for (const migration of migrations) {
-  if (migration.folderMillis <= startingMillis) continue;
-  if (migration.folderMillis > targetMillis) break;
-  const tag = tagsByMillis.get(migration.folderMillis);
-  const expectedPrevious = previousMillis ?? -1;
-  const guard = `
-    DO $$
-    DECLARE current_migration bigint;
-    BEGIN
-      SELECT max(created_at) INTO current_migration
-      FROM drizzle.__drizzle_migrations;
-      IF COALESCE(current_migration, -1) <> ${expectedPrevious} THEN
-        RAISE EXCEPTION 'Migration journal changed while rollout was running.';
-      END IF;
-    END $$
-  `;
-  try {
+let stage = "initial journal check";
+try {
+  const sql = neon(databaseUrl);
+  await sql.query(prefixGuard(journal, start));
+  for (let index = start + 1; index <= target; index++) {
+    stage = journal[index].tag;
     await sql.transaction(
-      (tx) => [
-        tx.query("LOCK TABLE drizzle.__drizzle_migrations IN EXCLUSIVE MODE"),
-        tx.query(guard),
-        ...migration.sql
-          .filter((statement) => statement.trim().length > 0)
-          .map((statement) => tx.query(statement)),
-        tx.query(
-          `INSERT INTO drizzle.__drizzle_migrations (hash, created_at)
-           VALUES ($1, $2)`,
-          [migration.hash, migration.folderMillis]
-        ),
-      ],
+      (tx) => migrationBatch(tx, journal, index),
       { isolationLevel: "Serializable" }
     );
-  } catch (error) {
-    process.stderr.write(
-      `Migration ${tag} failed; that migration transaction was rolled back.\n`
-    );
-    throw error;
+    process.stdout.write(`Applied ${stage}.\n`);
   }
-  previousMillis = migration.folderMillis;
-  process.stdout.write(`Applied ${tag}.\n`);
-}
 
-const [finished] = await sql`
-  SELECT count(*)::int AS rows, max(created_at)::bigint::text AS newest
-  FROM drizzle.__drizzle_migrations
-`;
-const newestMillis = finished.newest == null ? null : Number(finished.newest);
-if (newestMillis !== targetMillis) {
-  throw new Error(
-    `Expected rollout to stop at ${tagsByMillis.get(targetMillis)}, found ${
-      newestMillis == null ? "an empty migration journal" : tagsByMillis.get(newestMillis) ?? newestMillis
-    }.`
+  stage = "final journal check";
+  await sql.query(prefixGuard(journal, target));
+  process.stdout.write(
+    `${JSON.stringify({
+      journalRows: target + 1,
+      newestTag: journal[target].tag,
+      targetTag: journal[target].tag,
+    })}\n`
   );
+} catch {
+  // A dropped response can leave commit status unknown. Never print driver details.
+  process.stderr.write(
+    `Could not confirm ${stage}. Check the complete migration journal before retrying.\n`
+  );
+  process.exitCode = 1;
 }
-process.stdout.write(
-  `${JSON.stringify({
-    journalRows: finished.rows,
-    newestTag: newestMillis == null ? null : tagsByMillis.get(newestMillis),
-    targetTag: tagsByMillis.get(targetMillis),
-  })}\n`
-);

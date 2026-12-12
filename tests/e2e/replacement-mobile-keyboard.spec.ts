@@ -221,7 +221,7 @@ test("keeps unrestricted replacement truthful and reachable through mobile keybo
   // value was the non-finite string "NaN". Repbook must keep the last valid
   // athlete-entered load instead of turning that implementation detail into a
   // visible or loggable value.
-  await weight.evaluate((element) => {
+  const dispatchInvalidLoad = (paste = false) => weight.evaluate((element, fromPaste) => {
     const input = element as HTMLInputElement;
     const valueSetter = Object.getOwnPropertyDescriptor(
       HTMLInputElement.prototype,
@@ -229,9 +229,33 @@ test("keeps unrestricted replacement truthful and reachable through mobile keybo
     )?.set;
     if (!valueSetter) throw new Error("HTML input value setter is unavailable");
     valueSetter.call(input, "NaN");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+    input.dispatchEvent(fromPaste
+      ? new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: "NaN" })
+      : new Event("input", { bubbles: true }));
+  }, paste);
+  await reps.focus();
+  await dispatchInvalidLoad();
   await expect(weight).toHaveValue("77");
+
+  // Genuine text edits must stay visible and block logging until corrected.
+  const commit = card.getByTestId("active-set-commit-form").first();
+  const correctInvalidLoad = async () => {
+    await expect(weight).toHaveValue("NaN");
+    await expect(weight).toHaveAttribute("aria-invalid", "true");
+    await expect(commit).toHaveAttribute("data-log-disabled", "true");
+    await weight.fill("77");
+    await expect(weight).not.toHaveAttribute("aria-invalid", "true");
+    await expect(commit).toHaveAttribute("data-log-disabled", "false");
+  };
+  await weight.focus();
+  await dispatchInvalidLoad();
+  await correctInvalidLoad();
+  await reps.focus();
+  await dispatchInvalidLoad(true);
+  await correctInvalidLoad();
+  await weight.selectText();
+  await page.keyboard.insertText("NaN");
+  await correctInvalidLoad();
 
   const setOptions = card.locator("details", { hasText: "Set options" });
   const setOptionsSummary = setOptions.locator(":scope > summary");

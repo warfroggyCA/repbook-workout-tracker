@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
+import { archiveWorkoutRecord, restoreArchiveOperation } from "@/services/archive";
+import { switchActiveProgram } from "@/services/program-library";
 import {
   completedSets,
   exercisePrescriptions,
@@ -41,6 +43,124 @@ describe("Program lineage in Today and last performance", () => {
   }, 30_000);
 
   afterEach(async () => database.close());
+
+  async function createRotationProgram(status: "active" | "inactive", firstLineage: string = crypto.randomUUID()) {
+    return database.db.transaction(async (tx) => {
+      const [program] = await tx.insert(programs).values({
+        userId, name: `Rotation ${status}`, status: "archived", archivedAt: new Date(),
+      }).returning();
+      const [version] = await tx.insert(programVersions).values({
+        programId: program.id, name: program.name,
+      }).returning();
+      const days = await tx.insert(workoutTemplates).values([
+        { programVersionId: version.id, name: "A", orderIdx: 0, lineageId: firstLineage },
+        { programVersionId: version.id, name: "B", orderIdx: 1 },
+        { programVersionId: version.id, name: "C", orderIdx: 2 },
+      ]).returning();
+      await tx.update(programs).set({ status, currentVersionId: version.id, archivedAt: null })
+        .where(eq(programs.id, program.id));
+      return { programId: program.id, versionId: version.id, days };
+    });
+  }
+
+  function completedOn(localDate: string, templateId: string | null) {
+    return {
+      userId, templateId, localDate, timezone: "UTC", status: "completed" as const,
+      startedAt: new Date(`${localDate}T12:00:00Z`),
+      finishedAt: new Date(`${localDate}T13:00:00Z`),
+    };
+  }
+
+  it("keeps each current day across long Quick Log runs, Program switches and other owners", async () => {
+    const { db, client } = database;
+    const first = await createRotationProgram("active");
+    const [a, b, c] = first.days;
+    const other = await createRotationProgram("inactive", a.lineageId);
+    const [stranger] = await db.insert(users).values({ email: "another-lifter@example.com" }).returning();
+    await db.insert(workoutSessions).values([
+      completedOn("2026-07-01", a.id),
+      { ...completedOn("2026-07-02", null), sourceProgramId: first.programId,
+        sourceProgramVersionId: first.versionId, sourceDayLineageId: b.lineageId },
+    ]);
+    const switchTo = async (from: string, to: string) => {
+      expect(await switchActiveProgram(db, userId, {
+        expectedActiveProgramId: from, targetProgramId: to, requestId: crypto.randomUUID(),
+      })).toMatchObject({ outcome: "switched" });
+    };
+    await switchTo(first.programId, other.programId);
+    await db.insert(workoutSessions).values(completedOn("2026-07-03", other.days[0].id));
+    const read = () => getTodayData(db, userId, "UTC", new Date("2026-07-10T14:00:00Z"));
+    expect((await read())?.nextTemplate?.template.id).toBe(other.days[1].id);
+    await switchTo(other.programId, first.programId);
+    await db.insert(workoutSessions).values([
+      completedOn("2026-06-20", a.id),
+      // Conflicting frozen and physical links can count toward the training
+      // gap but must not become evidence of a completed Program day.
+      { ...completedOn("2026-07-04", c.id), sourceProgramId: other.programId,
+        sourceProgramVersionId: other.versionId, sourceDayLineageId: a.lineageId },
+      { ...completedOn("2026-07-05", null), sourceProgramId: first.programId,
+        sourceProgramVersionId: other.versionId, sourceDayLineageId: c.lineageId },
+    ]);
+    expect((await read())?.daysSinceLastSession).toBe(5);
+    await client.query(`
+      INSERT INTO workout_sessions (user_id, status, started_at, finished_at, timezone, local_date)
+      SELECT $1, 'completed', t, t + interval '1 minute', 'UTC', '2026-07-08'
+      FROM generate_series('2026-07-08T00:00:00Z'::timestamptz,
+        '2026-07-08T23:58:00Z'::timestamptz, interval '1 minute') AS t
+    `, [userId]);
+    await db.insert(workoutSessions).values([
+      { ...completedOn("2026-07-09", c.id), userId: stranger.id },
+      { ...completedOn("2026-07-09", c.id), status: "abandoned" },
+    ]);
+    await client.exec("ANALYZE workout_sessions");
+    const statements = vi.spyOn(client, "query");
+    const today = await read();
+    const lookup = statements.mock.calls.find(([statement]) => statement.includes("latest_training"));
+    statements.mockRestore();
+    if (!lookup) throw new Error("Today rotation read missing.");
+    const [statement, parameters] = lookup;
+    const projected = await client.query(statement, parameters);
+    // Over 1,400 Quick Logs and multiple Program versions return only two days.
+    expect(projected.rows).toHaveLength(2);
+    const explained = await client.query(`EXPLAIN (ANALYZE, BUFFERS) ${statement}`, parameters);
+    const plan = (explained.rows as Array<Record<string, unknown>>)
+      .map((row) => String(row["QUERY PLAN"] ?? row["query plan"] ?? ""))
+      .join("\n");
+    expect(plan).toContain("Limit");
+    expect(plan).toContain("Unique");
+    if (process.env.PRINT_PERFORMANCE_EVIDENCE === "1") {
+      process.stdout.write(`${JSON.stringify({ rotationPlan: plan })}\n`);
+    }
+    expect(today?.daysSinceLastSession).toBe(2);
+    expect(today?.lastDoneByTemplateId).toEqual({ [a.id]: "2026-07-01", [b.id]: "2026-07-02" });
+    expect(today?.nextTemplate?.template.id).toBe(c.id);
+    expect(today?.nextTemplateReason).toEqual({
+      kind: "after_completed_program_day", previousTemplateName: "B", previousLocalDate: "2026-07-02",
+    });
+  });
+
+  it("breaks equal start times by ID for both the training gap and rotation across Archive and Undo", async () => {
+    const { db } = database;
+    const { days: [a, b, c] } = await createRotationProgram("active");
+    const time = { startedAt: new Date("2026-07-05T00:20:00Z"), finishedAt: new Date("2026-07-05T00:50:00Z") };
+    const laterId = "e1000000-0000-4000-8000-000000000001";
+    await db.insert(workoutSessions).values([
+      { ...completedOn("2026-07-05", a.id), ...time, id: "11000000-0000-4000-8000-000000000001" },
+      { ...completedOn("2026-07-04", b.id), ...time, timezone: "America/Toronto", id: laterId },
+    ]);
+    const read = () => getTodayData(db, userId, "UTC", new Date("2026-07-06T13:00:00Z"));
+    const before = await read();
+    expect(before?.nextTemplate?.template.id).toBe(c.id);
+    expect(before?.daysSinceLastSession).toBe(2);
+    const archived = await archiveWorkoutRecord(db, userId, laterId);
+    if (!archived.ok) throw new Error(archived.reason);
+    const after = await read();
+    expect(after?.nextTemplate?.template.id).toBe(b.id);
+    expect(after?.daysSinceLastSession).toBe(1);
+    expect(after?.lastDoneByTemplateId).toEqual({ [a.id]: "2026-07-05" });
+    expect(await restoreArchiveOperation(db, userId, archived.operationId)).toMatchObject({ ok: true });
+    expect(await read()).toEqual(before);
+  });
 
   it("keeps renamed and reordered days and duplicate exercise slots separate while replacements reset", async () => {
     const [exercise] = await database.db
@@ -449,7 +569,8 @@ describe("Program lineage in Today and last performance", () => {
       "America/Toronto"
     );
     const today = pageData.today;
-    expect(statementSpy).toHaveBeenCalledTimes(
+    expect(statementSpy).toHaveBeenCalledTimes(6);
+    expect(statementSpy.mock.calls.length).toBeLessThanOrEqual(
       budgets.finalBudgets.todayPage.maxQueries
     );
     statementSpy.mockRestore();
@@ -483,7 +604,8 @@ describe("Program lineage in Today and last performance", () => {
     });
     const todayStatementSpy = vi.spyOn(database.client, "query");
     await getTodayData(database.db, userId, "America/Toronto");
-    expect(todayStatementSpy).toHaveBeenCalledTimes(
+    expect(todayStatementSpy).toHaveBeenCalledTimes(5);
+    expect(todayStatementSpy.mock.calls.length).toBeLessThanOrEqual(
       budgets.finalBudgets.todayData.maxQueries
     );
     todayStatementSpy.mockRestore();
@@ -574,6 +696,8 @@ describe("Program lineage in Today and last performance", () => {
     let programId = "";
     let firstVersionId = "";
     let completedDayId = "";
+    let retainedDayId = "";
+    const retainedLineage = crypto.randomUUID();
     await database.db.transaction(async (tx) => {
       const [program] = await tx
         .insert(programs)
@@ -600,6 +724,10 @@ describe("Program lineage in Today and last performance", () => {
         })
         .returning({ id: workoutTemplates.id });
       completedDayId = completedDay.id;
+      const [retained] = await tx.insert(workoutTemplates).values({
+        programVersionId: firstVersionId, lineageId: retainedLineage, name: "Retained", orderIdx: 1,
+      }).returning();
+      retainedDayId = retained.id;
       await tx
         .update(programs)
         .set({
@@ -637,12 +765,15 @@ describe("Program lineage in Today and last performance", () => {
         .insert(workoutTemplates)
         .values({
           programVersionId: version.id,
-          lineageId: crypto.randomUUID(),
+          lineageId: retainedLineage,
           name: "New First Day",
           orderIdx: 0,
         })
         .returning({ id: workoutTemplates.id });
       currentDayId = currentDay.id;
+      await tx.insert(workoutTemplates).values({
+        programVersionId: version.id, name: "Second Day", orderIdx: 1,
+      });
       await tx
         .update(programs)
         .set({ currentVersionId: version.id })
@@ -652,6 +783,13 @@ describe("Program lineage in Today and last performance", () => {
     const today = await getTodayData(database.db, userId, "America/Toronto");
     expect(today?.nextTemplate?.template.id).toBe(currentDayId);
     expect(today?.nextTemplateReason).toEqual({ kind: "program_changed" });
+    await database.db.insert(workoutSessions).values(completedOn("2026-07-10", retainedDayId));
+    const resumed = await getTodayData(database.db, userId, "America/Toronto");
+    expect(resumed?.lastDoneByTemplateId).toEqual({ [currentDayId]: "2026-07-10" });
+    expect(resumed?.nextTemplate?.template.name).toBe("Second Day");
+    expect(resumed?.nextTemplateReason).toEqual({
+      kind: "after_completed_program_day", previousTemplateName: "New First Day", previousLocalDate: "2026-07-10",
+    });
   });
 
   it("uses durable source-day lineage when a historical physical template reference is absent", async () => {

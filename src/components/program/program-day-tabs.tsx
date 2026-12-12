@@ -56,6 +56,28 @@ export function ProgramDayTabs({
 }) {
   const ownsHistory = pathname === "/program";
   const refs = useRef<Array<HTMLAnchorElement | null>>([]);
+  const strip = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!ownsHistory) return;
+    const viewport = strip.current;
+    const tab = refs.current[days.findIndex((day) => day.lineageId === activeId)];
+    if (!viewport || !tab) return;
+    // Reveal deep links and history selections horizontally. Scrolling the
+    // whole page on initial load would push the Program actions out of view.
+    const revealTab = () => {
+      const bounds = viewport.getBoundingClientRect();
+      const active = tab.getBoundingClientRect();
+      if (active.left < bounds.left) viewport.scrollLeft += active.left - bounds.left;
+      else if (active.right > bounds.right) viewport.scrollLeft += active.right - bounds.right;
+    };
+    revealTab();
+    const observer = new ResizeObserver(revealTab);
+    observer.observe(viewport);
+    observer.observe(tab);
+    return () => observer.disconnect();
+  }, [activeId, days, ownsHistory]);
+
   useEffect(() => {
     if (!onSelect) return;
 
@@ -94,7 +116,7 @@ export function ProgramDayTabs({
   }, [days, onSelect, ownsHistory, pathname]);
 
   return (
-    <nav aria-label={label} className="overflow-x-auto pb-1">
+    <nav ref={strip} aria-label={label} className="overflow-x-auto pb-1">
       <div role="tablist" aria-label={label} aria-orientation="horizontal" className="flex min-w-max gap-2">
         {days.map((day, index) => {
           const href = `${pathname}?day=${encodeURIComponent(day.lineageId)}`;
@@ -103,10 +125,13 @@ export function ProgramDayTabs({
             key={day.lineageId}
             ref={(node) => { refs.current[index] = node; }}
             role="tab"
+            id={ownsHistory ? `program-day-tab-${day.lineageId}` : undefined}
+            aria-controls={ownsHistory ? "program-day-panel" : undefined}
             aria-selected={activeId === day.lineageId}
             tabIndex={activeId === day.lineageId ? 0 : -1}
             className={cn(
               "min-h-11 rounded-lg border px-4 py-2 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              ownsHistory && "flex max-w-[min(15rem,70vw)] items-center justify-center px-3 focus-visible:ring-inset",
               activeId === day.lineageId ? "border-primary bg-primary text-primary-foreground" : "bg-card",
             )}
             href={href}
@@ -141,6 +166,11 @@ export function ProgramDayTabs({
             }}
             onKeyDown={(event) => {
               let target = index;
+              if (ownsHistory && event.key === " ") {
+                event.preventDefault();
+                event.currentTarget.click();
+                return;
+              }
               if (event.key === "ArrowRight") target = (index + 1) % days.length;
               else if (event.key === "ArrowLeft") target = (index - 1 + days.length) % days.length;
               else if (event.key === "Home") target = 0;
@@ -151,7 +181,9 @@ export function ProgramDayTabs({
             }}
           >
             {compact ? (
-              <>{formatCompactProgramDayLabel(day.name, index)}</>
+              <span className={ownsHistory ? "truncate" : undefined}>
+                {formatCompactProgramDayLabel(day.name, index)}
+              </span>
             ) : (
               <>
                 <span className="sm:hidden">

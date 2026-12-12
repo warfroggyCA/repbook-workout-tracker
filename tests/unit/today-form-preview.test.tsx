@@ -53,11 +53,38 @@ describe("Today planned exercise form entry", () => {
     expect(html).toContain('aria-label="View Incline Dumbbell Curl form"');
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("3 × 8–12");
+    expect(html).toContain("3 working sets");
     expect(html).toContain(`data-day-muscle-summary="lineage-${preview ?? "Day 1"}"`);
     expect(html).toContain("Biceps: 3 direct sets");
     expect(html).toContain(`/program/muscles?day=lineage-${preview ? "Day+2" : "Day+1"}`);
     expect(html).not.toContain("<video");
     expect(html).toContain(preview ? "Planned exercises" : "Preview planned exercises");
+  });
+
+  it.each(["resistance", "rest", "cardio", "recovery"])("shows the future %s date before action", async kind => {
+    today.schedule = { nextEvent: {
+      kind, phaseName: "Base", currentLocalDate: "2026-09-11", intentSnapshot: { kind: "rest" },
+    } } as TodayData["schedule"];
+    if (kind !== "resistance") today.nextTemplate = null;
+    const html = renderToStaticMarkup(await TodayPage({ searchParams: Promise.resolve({}) }));
+    expect(html).toContain('dateTime="2026-09-11"');
+    expect(html).toContain("tomorrow");
+  });
+
+  it.each([true, false])("offers the next cycle only for verified completion (%s)", async (complete) => {
+    today.nextTemplate = null;
+    today.schedule = { nextEvent: null, complete } as TodayData["schedule"];
+    const html = renderToStaticMarkup(await TodayPage({ searchParams: Promise.resolve({}) }));
+    expect(html).toContain('href="/program/schedule"');
+    expect(html).toContain(complete ? "Plan next cycle" : "View schedule");
+    if (!complete) expect(html).not.toContain("Plan next cycle");
+  });
+
+  it("does not present a partial set count as the whole plan", async () => {
+    today.nextTemplate!.slots[0].prescription = null;
+    const html = renderToStaticMarkup(await TodayPage({ searchParams: Promise.resolve({}) }));
+    expect(html).not.toContain("working sets");
+    expect(html).toContain("Target unavailable");
   });
 
   it.each([null, "different-exercise"])("keeps the ordinary icon for missing or stale metadata (%s)", async (descriptorId) => {

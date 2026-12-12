@@ -30,9 +30,10 @@ export function PillGroup<T extends string>({
         <button
           key={opt}
           type="button"
+          aria-pressed={selected.includes(opt)}
           onClick={() => onToggle(opt)}
           className={cn(
-            "rounded-full border px-3 py-1.5 text-sm transition-shadow",
+            "min-h-11 rounded-full border px-3 py-1.5 text-sm transition-shadow",
             selected.includes(opt)
               ? "border-primary bg-primary text-primary-foreground"
               : "bg-background text-foreground"
@@ -156,6 +157,8 @@ export function ProfileForm({
       <Field label={`Session length: ${sessionLength} min`}>
         <input
           type="range"
+          aria-label="Session length"
+          aria-valuetext={`${sessionLength} minutes`}
           min={15}
           max={120}
           step={5}
@@ -167,6 +170,7 @@ export function ProfileForm({
       <Field label={`Workouts per week: ${frequency}`}>
         <input
           type="range"
+          aria-label="Workouts per week"
           min={1}
           max={7}
           value={frequency}

@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { endDeviceSession, watchDeviceSession } from "@/lib/device-session";
 import {
   OCCURRENCE_MUTATION_OUTBOX_MAX_AUTO_ATTEMPTS,
+  OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY,
+  reviewUnreadableOccurrenceMutationOutbox,
   OCCURRENCE_MUTATION_OUTBOX_MAX_DISPLAY_LABEL_LENGTH,
   enqueueOccurrenceMutationOutboxEntry,
   markOccurrenceMutationNeedsAttention,
@@ -51,6 +54,117 @@ function mutation(
 }
 
 describe("occurrence mutation device queue", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("never offers whole-queue discard when any owner is unknown or different", () => {
+    const storage = new MemoryStorage();
+    const key = OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY;
+    vi.stubGlobal("window", { localStorage: storage, dispatchEvent: vi.fn() });
+    vi.stubGlobal("navigator", { locks: { request: vi.fn() } });
+    const { ownerId } = mutation(1);
+    const other = "20000000-0000-4000-8000-000000000002";
+    expect(enqueueOccurrenceMutationOutboxEntry(storage, mutation(1)).ok).toBe(true);
+    const valid = readOccurrenceMutationOutbox(storage).entries[0];
+    const invalid = { ...valid, expectedRevision: -1 };
+    const foreign = { ...valid, ownerId: other };
+    for (const raw of [
+      "{",
+      JSON.stringify({ version: 2, entries: [invalid] }),
+      JSON.stringify({ version: 1, entries: [valid, null] }),
+      JSON.stringify({ version: 1, entries: [valid, { ...invalid, ownerId: undefined }] }),
+      JSON.stringify({ version: 1, entries: [invalid, foreign] }),
+      JSON.stringify({ version: 1, entries: [valid, { ...invalid, ownerId: other }] }),
+      JSON.stringify({ version: 1, entries: [valid, foreign] }),
+      `{"version":1,"entries":[{"ownerId":"${other}","ownerId":"${ownerId}"}]}`,
+    ]) {
+      storage.setItem(key, raw);
+      expect(parseOccurrenceMutationOutbox(raw).error).toBeTruthy();
+      expect(reviewUnreadableOccurrenceMutationOutbox(ownerId)).toBeNull();
+      expect(reviewUnreadableOccurrenceMutationOutbox(other)).toBeNull();
+      expect(storage.getItem(key)).toBe(raw);
+    }
+    const damaged = JSON.stringify({ version: 1, entries: [valid, invalid] });
+    storage.setItem(key, damaged);
+    expect(reviewUnreadableOccurrenceMutationOutbox(other)).toBeNull();
+    expect(reviewUnreadableOccurrenceMutationOutbox(ownerId)?.count).toBe(2);
+    expect(storage.getItem(key)).toBe(damaged);
+  });
+
+  it("blocks replacement by a mixed-owner queue or a cancelled review while waiting for the lock", async () => {
+    const storage = new MemoryStorage();
+    const key = OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY;
+    vi.stubGlobal("window", { localStorage: storage, dispatchEvent: vi.fn() });
+    const request = vi.fn((_key, _options, task) => task());
+    vi.stubGlobal("navigator", { locks: { request } });
+    expect(enqueueOccurrenceMutationOutboxEntry(storage, mutation(1)).ok).toBe(true);
+    const valid = readOccurrenceMutationOutbox(storage).entries[0];
+    const duplicate = JSON.stringify({ version: 1, entries: [valid, valid] });
+    const mixed = JSON.stringify({ version: 1, entries: [
+      valid, { ...valid, ownerId: "20000000-0000-4000-8000-000000000002" },
+    ] });
+    storage.setItem(key, duplicate);
+    const review = reviewUnreadableOccurrenceMutationOutbox(valid.ownerId)!;
+    const controller = new AbortController();
+    request.mockImplementationOnce((_name, _options, task) => {
+      controller.abort();
+      return task();
+    });
+    expect(await review.discard(controller.signal)).toBe(false);
+    expect(storage.getItem(key)).toBe(duplicate);
+    request.mockImplementationOnce((_name, _options, task) => {
+      storage.setItem(key, mixed);
+      return task();
+    });
+    expect(await review.discard()).toBe(false);
+    expect(storage.getItem(key)).toBe(mixed);
+  });
+
+  it("rechecks the exact unreadable copy under lock before discarding", async () => {
+    const storage = new MemoryStorage();
+    const key = OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY;
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
+    vi.stubGlobal("document", new EventTarget());
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const stop = watchDeviceSession(10, vi.fn());
+    const request = vi.fn((_key, _options, task) => task());
+    vi.stubGlobal("navigator", { locks: { request } });
+    const { ownerId } = mutation(1);
+    const damaged = (index: number) => JSON.stringify({ version: 1, entries: [mutation(index)] });
+    expect(reviewUnreadableOccurrenceMutationOutbox(ownerId)).toBeNull();
+    storage.setItem(key, damaged(1));
+    const review = reviewUnreadableOccurrenceMutationOutbox(ownerId)!;
+    storage.setItem(key, damaged(2));
+    expect(await review.discard()).toBe(false);
+    expect(storage.getItem(key)).toBe(damaged(2));
+    const second = reviewUnreadableOccurrenceMutationOutbox(ownerId)!;
+    request.mockImplementationOnce((_name, _options, task) => {
+      storage.removeItem(key);
+      expect(enqueueOccurrenceMutationOutboxEntry(storage, mutation(1)).ok).toBe(true);
+      return task();
+    });
+    expect(await second.discard()).toBe(false);
+    expect(readOccurrenceMutationOutbox(storage).entries).toHaveLength(1);
+    expect(reviewUnreadableOccurrenceMutationOutbox(ownerId)).toBeNull();
+    storage.setItem(key, damaged(3));
+    const last = reviewUnreadableOccurrenceMutationOutbox(ownerId)!;
+    vi.spyOn(storage, "getItem").mockImplementationOnce(() => { throw new Error("denied"); });
+    expect(await last.discard()).toBe(false);
+    expect(storage.getItem(key)).toBe(damaged(3));
+    expect(await last.discard()).toBe(true);
+    expect(storage.getItem(key)).toBeNull();
+    expect(await last.discard()).toBe(false);
+    storage.setItem(key, damaged(4));
+    const stale = reviewUnreadableOccurrenceMutationOutbox(ownerId)!;
+    request.mockImplementationOnce((_name, _options, task) => {
+      endDeviceSession(10);
+      return task();
+    });
+    expect(await stale.discard()).toBe(false);
+    stop();
+    vi.stubGlobal("navigator", {});
+    expect(reviewUnreadableOccurrenceMutationOutbox(ownerId)).toBeNull();
+    expect(storage.getItem(key)).toBe(damaged(4));
+  });
   it("persists a validated mutation under one stable client identity", () => {
     const storage = new MemoryStorage();
     const input = mutation(1);

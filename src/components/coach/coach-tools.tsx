@@ -6,6 +6,7 @@ import {
   type ReactNode,
   type FormEvent,
 } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { askCoach, generateTrainingReview } from "@/app/actions/coaching";
 import { Button } from "@/components/ui/button";
@@ -95,7 +96,7 @@ export function CoachTools({
           <p className="text-sm text-muted-foreground">
             {hasTrainingData
               ? "Get a summary of your recent training when you want one."
-              : "Your recorded workouts will give Coach something to review."}
+              : "Finish a workout to give Coach something to review."}
           </p>
         )}
         <Button
@@ -110,6 +111,15 @@ export function CoachTools({
               ? "Update summary"
               : "Create summary"}
         </Button>
+        {(!hasTrainingData || !aiAvailable) && (
+          <Link
+            className="flex min-h-11 w-fit items-center text-sm font-medium text-primary underline-offset-4 hover:underline"
+            href={hasTrainingData ? "/history" : "/today"}
+            prefetch={false}
+          >
+            {hasTrainingData ? "View training history" : "Go to Today"}
+          </Link>
+        )}
         {message("review")}
         {!aiAvailable && (
           <p className="text-sm text-muted-foreground">

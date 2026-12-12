@@ -1,3 +1,6 @@
+import { canReviewQuarantinedCopy } from "@/lib/outbox-quarantine";
+import { captureDeviceSession, changedDeviceSession } from "@/lib/device-session";
+
 export const LIVE_COACH_OUTBOX_STORAGE_KEY =
   "workout-tracker:live-coach-outbox:v1";
 export const LIVE_COACH_OUTBOX_LOCK_NAME =
@@ -442,14 +445,16 @@ export function removeLiveCoachOutboxEntryForOwner(
 export function discardLiveCoachOutboxQuarantinedEntry(
   storage: LiveCoachOutboxStorage,
   quarantineKey: string,
-  expectedRaw: unknown
+  expectedRaw: unknown,
+  ownerId: string,
 ): MutationResult {
   const current = readLiveCoachOutbox(storage);
   if (current.error) return { ok: false, reason: current.error };
   const selected = current.quarantined.find(
     (entry) => entry.quarantineKey === quarantineKey
   );
-  if (!selected || !hasSameRawValue(selected.raw, expectedRaw)) {
+  if (!selected || !canReviewQuarantinedCopy(selected.raw, ownerId) ||
+      !hasSameRawValue(selected.raw, expectedRaw)) {
     return {
       ok: false,
       reason:
@@ -592,6 +597,12 @@ export function retryLiveCoachMessage(clientKey: string) {
   );
 }
 
+export function retryLiveCoachMessageUnlocked(clientKey: string) {
+  return runUnlockedBrowserMutation((storage) =>
+    retryLiveCoachOutboxEntry(storage, clientKey)
+  );
+}
+
 export function removeLiveCoachMessage(clientKey: string) {
   return runBrowserMutation((storage) =>
     removeLiveCoachOutboxEntry(storage, clientKey)
@@ -612,29 +623,34 @@ export function removeLiveCoachMessageUnlocked(clientKey: string) {
 
 export function discardLiveCoachQuarantinedMessage(
   quarantineKey: string,
-  expectedRaw: unknown
+  expectedRaw: unknown,
+  ownerId: string,
 ) {
-  return runBrowserMutation((storage) =>
+  const stillCurrent = captureDeviceSession();
+  return runBrowserMutation((storage) => !stillCurrent() ? changedDeviceSession :
     discardLiveCoachOutboxQuarantinedEntry(
       storage,
       quarantineKey,
-      expectedRaw
+      expectedRaw,
+      ownerId,
     )
   );
 }
 
+const STORAGE_UNAVAILABLE: LiveCoachOutboxSnapshot = {
+  ...EMPTY_SNAPSHOT,
+  error: "This browser would not open the Coach outbox.",
+};
+
 export function getLiveCoachOutboxSnapshot(): LiveCoachOutboxSnapshot {
+  if (typeof window === "undefined") return EMPTY_SNAPSHOT;
   const storage = browserStorage();
-  if (!storage) return EMPTY_SNAPSHOT;
+  if (!storage) return STORAGE_UNAVAILABLE;
   let raw: string | null;
   try {
     raw = storage.getItem(LIVE_COACH_OUTBOX_STORAGE_KEY);
   } catch {
-    return {
-      entries: [],
-      quarantined: [],
-      error: "This browser would not open the Coach outbox.",
-    };
+    return STORAGE_UNAVAILABLE;
   }
   if (raw === cachedRaw) return cachedSnapshot;
   cachedRaw = raw;

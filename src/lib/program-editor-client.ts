@@ -171,6 +171,19 @@ const historyEntrySchema = z.object({
   isCurrent: z.boolean(),
 });
 
+const publicationReceipt = z.object({
+  status: z.literal("published"),
+  version: z.object({ id: z.string().uuid(), versionNo: z.number().int().positive() }),
+});
+
+export function parseProgramPublication(value: unknown) {
+  const receipt = publicationReceipt.safeParse(value);
+  if (!receipt.success) {
+    throw new Error("Publication could not be confirmed. Check your Program before editing.");
+  }
+  return receipt.data.version;
+}
+
 export function parseProgramReviewResponse(value: unknown): ProgramReview {
   if (!value || typeof value !== "object") {
     throw new Error("Review was not returned.");

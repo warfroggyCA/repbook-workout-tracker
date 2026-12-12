@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "expectedSuiteCount": 45,
+  "expectedSuiteCount": 46,
   "groups": [
     {
       "name": "baseline-history",
@@ -34,7 +34,8 @@
         "test:e2e:compact-timer",
         "test:e2e:superset-prep",
         "test:e2e:active-workout-add-exercise",
-        "test:e2e:workout-feedback"
+        "test:e2e:workout-feedback",
+        "test:e2e:workout-rehearsal"
       ]
     },
     {

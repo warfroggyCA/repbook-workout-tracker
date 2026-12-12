@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { BA_WORKOUT_EMAIL } from "../fixtures/ba-workout-contract";
@@ -32,9 +32,24 @@ async function chooseAppSize(page: Page, name: RegExp) {
   const option = page.getByRole("radio", { name });
   if ((await option.getAttribute("aria-checked")) !== "true") {
     await waitForHydratedReactHandler(option);
+    // A Server Action stream can be cancelled after the result was read.
+    // Correlate the exact response and verify persistence on a fresh document.
+    const saved = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === "/settings" &&
+      Boolean(response.request().headers()["next-action"]),
+      { timeout: 20_000 },
+    );
     await option.click();
     await expect(page.getByText("Saved to your profile.", { exact: true })).toBeVisible();
+    const response = await saved;
+    expect(response.ok()).toBe(true);
+    await page.reload();
+    await waitForHydratedReactHandler(option);
+    await expect(option).toHaveAttribute("aria-checked", "true");
+    return response.request();
   }
+  return null;
 }
 
 async function assertLayout(page: Page) {
@@ -61,7 +76,12 @@ async function openComposer(page: Page) {
       name: "More workout actions",
       exact: true,
     });
-    if (await workoutMore.count() > 0) {
+    const programMore = page.getByRole("button", { name: "More Program actions", exact: true });
+    if (await programMore.count() > 0) {
+      await waitForHydratedReactHandler(programMore);
+      await programMore.click();
+      trigger = page.getByRole("menuitem", { name: "Add note", exact: true });
+    } else if (await workoutMore.count() > 0) {
       await workoutMore.click();
       trigger = page.getByRole("button", {
         name: "Add workout note",
@@ -86,6 +106,8 @@ test("keeps contextual observations explicit, durable, private when chosen, and 
   context,
 }) => {
   const unexpected: string[] = [];
+  const verifiedSizeSaves = new Set<Request>();
+  const cancelledSizeSaves: Request[] = [];
   let offlineExpected = false;
   page.on("console", (message) => {
     if (message.type() === "error" && !offlineExpected) unexpected.push(`console: ${message.text()}`);
@@ -106,6 +128,12 @@ test("keeps contextual observations explicit, durable, private when chosen, and 
     const url = new URL(request.url());
     const reason = request.failure()?.errorText ?? "unknown";
     if (offlineExpected && /INTERNET_DISCONNECTED|cancelled/i.test(reason)) return;
+    if (url.pathname === "/settings" && request.method() === "POST" &&
+        !request.isNavigationRequest() && request.headers()["next-action"] &&
+        /^(net::ERR_ABORTED|cancelled)$/.test(reason)) {
+      cancelledSizeSaves.push(request);
+      return;
+    }
     const expectedRscCancellation =
       request.method() === "GET" &&
       !request.isNavigationRequest() &&
@@ -139,7 +167,8 @@ test("keeps contextual observations explicit, durable, private when chosen, and 
     { name: /Extra large 145%/, key: "extra-large" },
   ];
   for (const size of sizes) {
-    await chooseAppSize(page, size.name);
+    const saved = await chooseAppSize(page, size.name);
+    if (saved) verifiedSizeSaves.add(saved);
     await page.goto("/program");
     await openComposer(page);
     await expect(page.locator("html")).toHaveAttribute("data-font-size", size.key);
@@ -182,7 +211,8 @@ test("keeps contextual observations explicit, durable, private when chosen, and 
 
   offlineExpected = true;
   await context.setOffline(true);
-  await page.getByRole("button", { name: "Save note", exact: true }).click();
+  await expect(page.getByLabel("Your observation")).toHaveValue("Shoulder felt stable after the longer warm-up.");
+  await page.getByRole("button", { name: "Save note", exact: true }).click({ timeout: 20_000 });
   await expect(page.getByText("Note waiting to save", { exact: true })).toBeVisible();
   await expect(page).toHaveURL(workoutPath);
   await expect(workoutHeading).toBeVisible();
@@ -289,6 +319,9 @@ test("keeps contextual observations explicit, durable, private when chosen, and 
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Discard draft", exact: true }).click();
 
+  for (const request of cancelledSizeSaves) {
+    expect(verifiedSizeSaves.has(request), "Unconfirmed Settings request was cancelled").toBe(true);
+  }
   expect(unexpected).toEqual([]);
   await writeFile(
     resolve(evidenceDirectory, "browser-observations.json"),
@@ -315,12 +348,14 @@ test("requires a second explicit review before simulated text becomes a real not
   await saveSimulatedNote.click();
   await expect(page.getByRole("button", { name: "Review as real training note" }).first()).toBeVisible();
   page.once("dialog", (dialog) => dialog.accept());
+  const simulationDocument = await page.evaluate(() => performance.timeOrigin);
   await page.getByRole("button", { name: "Review as real training note" }).first().click();
   await expect(page).toHaveURL(/\/today\?contextualNote=simulation$/);
   await expect(page.getByRole("heading", { name: "Add a training note" })).toBeVisible();
   await expect(page.getByLabel("Your observation")).toHaveValue(
     "Rehearsal text awaiting deliberate real-world review.",
   );
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(simulationDocument);
   await expect(page.getByText("Simulation remains separate", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Close · keep draft", exact: true }).click();
   page.once("dialog", (dialog) => dialog.accept());

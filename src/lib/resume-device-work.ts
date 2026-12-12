@@ -5,7 +5,8 @@ import type { WorkoutSetOutboxSnapshot } from "@/lib/workout-set-outbox";
 /**
  * Recorded workout work that this device may still hold for one session:
  * logged sets and workout changes (skips, restores, warm-up completions and
- * other occurrence changes). Equipment choices, contextual notes and Live
+ * other occurrence changes). A separate Finish copy may require review
+ * even if both queues are empty. Equipment choices, contextual notes and Live
  * Coach messages are not recorded work and are deliberately not read here.
  *
  * Unreadable evidence is never counted as "nothing waiting". A quarantined
@@ -13,6 +14,7 @@ import type { WorkoutSetOutboxSnapshot } from "@/lib/workout-set-outbox";
  * treated as possibly belonging to this workout.
  */
 export type SessionDeviceWork = {
+  hasFinishCopy: boolean;
   savingSets: number;
   attentionSets: number;
   savingChanges: number;
@@ -26,6 +28,7 @@ export type SessionDeviceWork = {
 };
 
 export const NO_SESSION_DEVICE_WORK: SessionDeviceWork = {
+  hasFinishCopy: false,
   savingSets: 0,
   attentionSets: 0,
   savingChanges: 0,
@@ -44,6 +47,7 @@ export const UNAVAILABLE_SESSION_DEVICE_WORK: SessionDeviceWork = {
 export function summarizeSessionDeviceWork(input: {
   ownerId: string;
   sessionId: string;
+  hasFinishCopy: boolean;
   sets: Pick<WorkoutSetOutboxSnapshot, "entries" | "quarantined" | "error">;
   changes: Pick<OccurrenceMutationOutboxSnapshot, "entries" | "error">;
 }): SessionDeviceWork {
@@ -56,6 +60,7 @@ export function summarizeSessionDeviceWork(input: {
   const attention = (entry: { status: string }) =>
     entry.status === "needs_attention";
   return {
+    hasFinishCopy: input.hasFinishCopy,
     savingSets: scoped.setCopies.filter((entry) => !attention(entry)).length,
     attentionSets: scoped.setCopies.filter(attention).length,
     savingChanges: scoped.occurrenceCopies.filter((entry) => !attention(entry))
@@ -80,6 +85,7 @@ export function sessionDeviceWorkIsUnknown(work: SessionDeviceWork) {
 /** True only when every recorded-work queue was read and holds nothing. */
 export function sessionDeviceWorkIsClear(work: SessionDeviceWork) {
   return (
+    !work.hasFinishCopy &&
     !sessionDeviceWorkIsUnknown(work) &&
     work.savingSets +
       work.attentionSets +
@@ -115,6 +121,11 @@ export function describeSessionDeviceWork(
   const attention = countLabel(work.attentionSets, work.attentionChanges);
   const saving = countLabel(work.savingSets, work.savingChanges);
 
+  const pending = [
+    attention ? `${attention} need${work.attentionSets + work.attentionChanges === 1 ? "s" : ""} attention.` : null,
+    saving ? `${saving} still saving.` : null,
+  ].filter(Boolean);
+
   if (sessionDeviceWorkIsUnknown(work)) {
     const reasons: string[] = [];
     if (work.storageUnavailable) {
@@ -136,8 +147,8 @@ export function describeSessionDeviceWork(
       }
     }
     const known = [
-      attention ? `${attention} need${work.attentionSets + work.attentionChanges === 1 ? "s" : ""} attention.` : null,
-      saving ? `${saving} still saving.` : null,
+      work.hasFinishCopy ? "Review your finish details." : null,
+      ...pending,
     ].filter(Boolean);
     return {
       state: "unknown",
@@ -147,6 +158,16 @@ export function describeSessionDeviceWork(
         ...known,
         "Resume to review before relying on this workout's saved position.",
       ].join(" "),
+    };
+  }
+  if (work.hasFinishCopy) {
+    return {
+      state: "attention",
+      title: "Review your finish details",
+      detail: [
+        ...pending,
+        "Resume to check the copy on this device before you continue.",
+      ].filter(Boolean).join(" "),
     };
   }
   if (attention) {

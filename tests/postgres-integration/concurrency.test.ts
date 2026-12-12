@@ -1,6 +1,23 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { checkedJournal, migrationBatch, prefixGuard } from "../../scripts/lib/migration-journal.mjs";
+import { parse } from "csv-parse/sync";
+import {
+  createPermanentDeleteGrant,
+  getPermanentDeletePreview,
+  permanentlyDeleteArchiveOperation,
+  PERMANENT_DELETE_CONFIRMATION,
+} from "@/services/permanent-delete";
+import { getSnapshotRestorePreview, restoreDataSnapshot } from "@/services/snapshot-restore";
+import { createDataSnapshot } from "@/services/snapshots";
+import { MemorySnapshotObjectStore } from "@/services/snapshot-store";
+import { withConsistentRead } from "@/db/transaction";
+import { buildSetsCsv } from "@/services/export";
+import { buildLlmTrainingSource } from "@/services/llm-training-source";
 import { Pool, type PoolClient } from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
+import { drizzle, NodePgSession } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { and, eq, sql } from "drizzle-orm";
 import * as schema from "@/db/schema";
@@ -28,6 +45,7 @@ import {
   workoutTemplateExercises,
   workoutTemplates,
 } from "@/db/schema";
+import { archiveAIHistory, getAIHistoryArchivePreview } from "@/services/ai-privacy";
 import { bootstrapUserAccount } from "@/services/account-bootstrap";
 import { acquireExpensiveOperation } from "@/services/expensive-operations";
 import { activateProgramAtomically } from "@/services/program-activation";
@@ -48,7 +66,9 @@ import {
   claimProgressionJob,
   processProgressionJob,
 } from "@/services/progression-jobs";
-import { updateSetWithVersion } from "@/services/record-versions";
+import { normalizeActivityInput } from "@/services/activities";
+import { createActivityWithAudit, getEditableActivity } from "@/services/activity-writes";
+import { updateActivityWithVersion, updateSetWithVersion } from "@/services/record-versions";
 import {
   createLiveCoachRetry,
   markLiveCoachResponseFailed,
@@ -85,9 +105,28 @@ import {
 } from "@/lib/program-document";
 import {
   adjustScheduledProgramEvent,
+  getProgramScheduleEditorState,
   publishProgramSchedule,
 } from "@/services/program-schedules";
 import { switchActiveProgram } from "@/services/program-library";
+import type { Db } from "@/db";
+import {
+  archiveActivityRecord,
+  archiveCompletedSetRecord,
+  archiveAllManualActivityRecords,
+  archiveSampleHistoryRecords,
+  archiveWorkoutRecord,
+  getBulkActivityArchivePreview,
+  getSampleHistoryArchivePreview,
+  restoreArchiveOperation,
+} from "@/services/archive";
+import { createContextualNote } from "@/services/contextual-notes";
+import { acquireHistoryRevisionLock } from "@/services/history-revision-lock";
+import {
+  insertWorkoutTestData,
+  TEST_DATA_EXERCISE_NAMES,
+  TEST_DATA_PREFIX,
+} from "@/services/workout-test-data";
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error("TEST_DATABASE_URL is required for PostgreSQL integration tests.");
@@ -784,6 +823,56 @@ async function releaseWhenContended(
   }
 }
 
+// Every contender uses a separate pool connection. Commit any staged change
+// only after the requests have begun waiting with the older statement snapshot.
+async function contendForHistory<T>(
+  userId: string,
+  requests: Array<() => Promise<T>>,
+  stage?: (tx: Db) => Promise<void>,
+) {
+  const pending: Promise<T>[] = [];
+  try {
+    await db.transaction(async (tx) => {
+      await acquireHistoryRevisionLock(tx, userId);
+      const [{ pid }] = resultRows<{ pid: number }>(
+        await tx.execute(sql`SELECT pg_backend_pid() AS pid`),
+      );
+      await stage?.(tx);
+      for (const request of requests) pending.push(request());
+      // Observe failures immediately, even if a contender fails before locking.
+      await Promise.race([
+        waitForLockWaiters(pid, requests.length),
+        ...pending.map(async (request) => {
+          await request;
+          throw new Error("A history write finished before the owner lock was released.");
+        }),
+      ]);
+    });
+  } catch (error) {
+    await Promise.allSettled(pending);
+    throw error;
+  }
+  return Promise.all(pending);
+}
+
+async function manualArchiveFixture() {
+  const [{ id: userId }] = await db.insert(users).values({
+    email: `archive-${crypto.randomUUID()}@example.com`,
+  }).returning();
+  const activities = await db.insert(schema.healthActivities).values(
+    [1, 2].map((day) => ({
+      userId,
+      activityType: "walk",
+      title: `Walk ${day}`,
+      startedAt: new Date(Date.UTC(2026, 6, day, 12)),
+      timezone: "America/Toronto",
+      durationSeconds: 1230,
+      fingerprint: `manual-archive-${day}`,
+    })),
+  ).returning();
+  return { userId, activities };
+}
+
 function expectRetryablePostgresRace(error: unknown) {
   let current = error;
   let code: string | null = null;
@@ -856,8 +945,86 @@ async function accountTupleMetadata(userId: string) {
   return row;
 }
 
+// Rehearse the production batch during setup so every test (including a
+// filtered run) still starts on the latest schema of the disposable database.
+async function rehearseScopeGuardUpgrade() {
+  const migrationsFolder = "./src/db/migrations";
+  const { entries } = JSON.parse(await readFile(migrationsFolder + "/meta/_journal.json", "utf8"));
+  const migrations = readMigrationFiles({ migrationsFolder });
+  const journal = checkedJournal(entries, migrations);
+  const index = entries.findIndex(({ tag }: { tag: string }) => tag === "0088_permanent_delete_scope_guard");
+  if (index < 1) throw new Error("Scope guard migration missing.");
+  const dialect = new PgDialect();
+  await dialect.migrate(migrations.slice(0, index), new NodePgSession(pool, dialect, undefined), { migrationsFolder });
+  const batch = migrationBatch({
+    query: (statement: string, params?: unknown[]) => ({ statement, params }),
+  }, journal, index);
+  const client = await pool.connect();
+  try {
+    const state = async () => (await client.query<{
+      preview: string | null;
+      removal: string | null;
+      old_preview: string | null;
+      old_removal: string | null;
+      journal: Array<[number, string, string]>;
+    }>(`
+      SELECT
+        pg_get_functiondef(to_regprocedure('public.permanent_delete_archive_preview(uuid,uuid)')) AS preview,
+        pg_get_functiondef(to_regprocedure('public.permanently_delete_archive_operation(uuid,uuid,text,text,uuid,text)')) AS removal,
+        pg_get_functiondef(to_regprocedure('public.permanent_delete_archive_preview_without_scope_guard(uuid,uuid)')) AS old_preview,
+        pg_get_functiondef(to_regprocedure('public.permanently_delete_archive_operation_without_bound_copy(uuid,uuid,text,text,uuid,text)')) AS old_removal,
+        (SELECT jsonb_agg(jsonb_build_array(id, created_at::text, hash) ORDER BY id)
+         FROM drizzle.__drizzle_migrations) AS journal
+    `)).rows[0];
+    const apply = async (fault?: "different-schema" | "after-ddl") => {
+      await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      try {
+        if (fault === "different-schema") await client.query("SET LOCAL search_path TO drizzle, public");
+        for (const { statement, params } of batch) {
+          if (fault === "after-ddl" && statement.startsWith("INSERT INTO drizzle.__drizzle_migrations")) {
+            // Both renames and both replacement functions must already be visible.
+            expect(await state()).toMatchObject({
+              preview: expect.stringContaining("scopeDigest"),
+              removal: expect.stringContaining("pre_permanent_delete"),
+            });
+            await client.query("SELECT 1/0");
+          }
+          await client.query(statement, params);
+        }
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    };
+    await client.query(prefixGuard(journal, index - 1));
+    const before = await state();
+    await expect(apply("different-schema")).rejects.toThrow("public schema");
+    expect(await state()).toEqual(before);
+    await expect(apply("after-ddl")).rejects.toMatchObject({ code: "22012" });
+    const rolledBack = await state();
+    await apply();
+    await client.query(prefixGuard(journal, index));
+    const committed = await state();
+    await expect(apply()).rejects.toThrow("reviewed prefix");
+    return { before, rolledBack, committed, afterDuplicate: await state() };
+  } finally {
+    client.release();
+  }
+}
+
 describe.sequential("real PostgreSQL parallel invariants", () => {
+  let scopeGuard: Awaited<ReturnType<typeof rehearseScopeGuardUpgrade>>;
+  let overlappingQueries = false;
+  function checkDriverWarning(warning: Error) {
+    if (warning.name === "DeprecationWarning" &&
+        warning.message.startsWith("Calling client.query() when the client is already executing")) {
+      overlappingQueries = true;
+    }
+  }
+
   beforeAll(async () => {
+    process.on("warning", checkDriverWarning);
     const [{ serverVersionNum }] = resultRows<{ serverVersionNum: number }>(
       await db.execute(sql`
         SELECT current_setting('server_version_num')::int AS "serverVersionNum"
@@ -878,10 +1045,242 @@ describe.sequential("real PostgreSQL parallel invariants", () => {
     if (Number(count) !== 0) {
       throw new Error("The PostgreSQL integration database was not empty.");
     }
+    scopeGuard = await rehearseScopeGuardUpgrade();
     await migrate(db, { migrationsFolder: "./src/db/migrations" });
   });
 
-  afterAll(async () => pool.end());
+  afterAll(async () => {
+    try {
+      await pool.end();
+      expect(overlappingQueries, "Overlapping queries on one PostgreSQL client").toBe(false);
+    } finally {
+      process.off("warning", checkDriverWarning);
+    }
+  });
+
+  it("rolls back both deletion functions and the journal, upgrades once and refuses a duplicate", () => {
+    const { before, rolledBack, committed, afterDuplicate } = scopeGuard;
+    expect(before).toMatchObject({
+      preview: expect.any(String), removal: expect.any(String), old_preview: null, old_removal: null,
+    });
+    expect(rolledBack).toEqual(before);
+    expect(committed).toMatchObject({
+      preview: expect.stringContaining("scopeDigest"),
+      removal: expect.stringContaining("pre_permanent_delete"),
+      old_preview: expect.any(String), old_removal: expect.any(String),
+    });
+    expect(committed.journal).toHaveLength(before.journal.length + 1);
+    expect(afterDuplicate).toEqual(committed);
+  });
+
+  it("rolls back the whole restore if evidence for a removed workout cannot be kept", async () => {
+    const { userId, templateId } = await createProgramFixture("Retained workout");
+    const storage = {
+      store: new MemorySnapshotObjectStore(),
+      keyring: { currentVersion: "v1", resolve: () => Buffer.alloc(32, 9) },
+    };
+    const copy = await createDataSnapshot(db, userId, { name: "Earlier", reason: "manual" }, storage);
+    if (!copy.ok) throw new Error(copy.reason);
+    const { sessionId } = await startWorkoutSession(db, userId, templateId);
+    await expect(completeWorkoutSession(db, { id: userId, coachingPrefs }, {
+      sessionId, completionReason: "user_choice",
+    })).resolves.toMatchObject({ outcome: "completed" });
+    const preview = await getSnapshotRestorePreview(db, userId, copy.snapshotId, "history", storage);
+    const apply = () => restoreDataSnapshot(db, userId, {
+      snapshotId: copy.snapshotId, scope: "history", previewFingerprint: preview.fingerprint,
+      confirmation: "RESTORE",
+    }, storage);
+    const state = async () => resultRows(await db.execute(sql`
+      SELECT
+        (SELECT count(*)::int FROM workout_sessions WHERE id = ${sessionId}::uuid) AS workouts,
+        count(*) FILTER (WHERE action = 'session.complete')::int AS finishes,
+        count(*) FILTER (WHERE action = 'snapshot.restore')::int AS restores,
+        count(*) FILTER (WHERE action = 'snapshot.retained_workout_evidence')::int AS retained
+      FROM audit_logs WHERE user_id = ${userId}::uuid
+    `))[0];
+
+    // The integration suite requires a fresh, disposable database. Reject only
+    // the companion receipt to exercise failure after the restore function.
+    await pool.query(`ALTER TABLE audit_logs ADD CONSTRAINT reject_retention_test
+      CHECK (action <> 'snapshot.retained_workout_evidence') NOT VALID`);
+    try {
+      expect(await apply()).toMatchObject({ ok: false });
+      expect(await state()).toEqual({ workouts: 1, finishes: 1, restores: 0, retained: 0 });
+    } finally {
+      await pool.query("ALTER TABLE audit_logs DROP CONSTRAINT reject_retention_test");
+    }
+    const restored = await apply();
+    if (!restored.ok) throw new Error(restored.reason);
+    expect(await state()).toEqual({ workouts: 0, finishes: 1, restores: 1, retained: 1 });
+    const reverse = await getSnapshotRestorePreview(db, userId, restored.safetySnapshotId, "history", storage);
+    const recovered = await restoreDataSnapshot(db, userId, {
+      snapshotId: restored.safetySnapshotId, scope: "history", previewFingerprint: reverse.fingerprint,
+      confirmation: "RESTORE",
+    }, storage);
+    expect(recovered).toMatchObject({ ok: true });
+    expect(await state()).toEqual({ workouts: 1, finishes: 1, restores: 2, retained: 1 });
+  });
+
+  it("rechecks permanent deletion after another connection commits a conflicting Coach reference", async () => {
+    const { userId, activities } = await manualArchiveFixture();
+    const activityId = activities[0].id;
+    const archive = await archiveActivityRecord(db, userId, activityId);
+    if (!archive.ok) throw new Error(archive.reason);
+    const { operationId } = archive;
+    const grant = await createPermanentDeleteGrant(db, userId, operationId, "dev-login", new Date());
+    if (!grant.ok) throw new Error(grant.reason);
+    const copy = await createDataSnapshot(db, userId, {
+      name: "Archive protection", reason: "pre_permanent_delete", sourceOperationId: operationId,
+    }, {
+      store: new MemorySnapshotObjectStore(),
+      keyring: { currentVersion: "v1", resolve: () => Buffer.alloc(32, 8) },
+    });
+    if (!copy.ok) throw new Error(copy.reason);
+    const [result] = await contendForHistory(userId, [
+      () => permanentlyDeleteArchiveOperation(
+        db, userId, operationId, grant.token, PERMANENT_DELETE_CONFIRMATION, copy.snapshotId,
+      ),
+    ], async (tx) => {
+      await tx.insert(coachingInsights).values({
+        userId, kind: "qa", contentMd: "An independent answer",
+        dataDigest: { question: `What does this reference mean? ${activityId}` },
+      });
+    });
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("Linked Archive records changed") });
+    expect((await getPermanentDeletePreview(db, userId, operationId))?.blockers)
+      .toContainEqual(expect.objectContaining({ key: "unconfirmed_archive_links" }));
+    expect(await db.query.healthActivities.findFirst({
+      where: eq(schema.healthActivities.id, activityId),
+    })).toMatchObject({ archiveOperationId: operationId });
+    expect(await db.query.coachingInsights.findMany({
+      where: eq(coachingInsights.userId, userId),
+    })).toHaveLength(1);
+    expect(await db.query.permanentDeleteGrants.findFirst({
+      where: eq(schema.permanentDeleteGrants.operationId, operationId),
+    })).toMatchObject({ consumedAt: null });
+  });
+
+  it("keeps set values and their correction tier together across an export race", async () => {
+    const fixture = await createProgramFixture("Export correction");
+    const jobId = await createProgressionJob(fixture);
+    const [set] = await db
+      .select({ id: completedSets.id })
+      .from(completedSets)
+      .innerJoin(sessionExercises, eq(sessionExercises.id, completedSets.sessionExerciseId))
+      .innerJoin(progressionJobs, eq(progressionJobs.sessionId, sessionExercises.sessionId))
+      .where(eq(progressionJobs.id, jobId));
+    const current = {
+      weight: 100, weightUnit: "lb" as const, reps: 8, distanceKm: null,
+      durationSeconds: null, rpe: null, note: null,
+    };
+    const during = await buildSetsCsv(db, fixture.userId, null, async () => {
+      // A second connection commits between the set read and record-version read.
+      const correction = await updateSetWithVersion(
+        db, fixture.userId, set.id, { ...current, reps: 9 }, "set.completed_correction",
+        {
+          expected: current,
+          expectedHistoryRevision: 0,
+          clientMutationId: crypto.randomUUID(),
+          correctionEvidence: {
+            category: "measurement_entry", reasonNote: null, source: "workout_history",
+          },
+        },
+      );
+      expect(correction).toMatchObject({ ok: true, changed: true });
+    });
+    const after = await buildSetsCsv(db, fixture.userId, null, async () => {
+      expect(await archiveCompletedSetRecord(db, fixture.userId, set.id)).toMatchObject({ ok: true });
+    });
+    const rows = (csv: string) => parse(csv, { columns: true, skip_empty_lines: true });
+    expect(rows(during)).toMatchObject([{
+      completed_set_id: set.id, reps: "8", history_revision: "0", exercise_evidence_tier: "native",
+    }]);
+    expect(rows(after)).toMatchObject([{
+      completed_set_id: set.id, reps: "9", history_revision: "1", exercise_evidence_tier: "corrected",
+    }]);
+    const next = rows(await buildSetsCsv(db, fixture.userId, null));
+    expect(next).not.toContainEqual(expect.objectContaining({ completed_set_id: set.id }));
+  });
+
+  it("freezes report context even when a note edit leaves the evidence revision unchanged", async () => {
+    const { id, userId } = await sampleArchiveFixture();
+    const now = new Date("2026-07-02T12:00:00Z");
+    const during = await withConsistentRead(db, (tx) =>
+      buildLlmTrainingSource(tx, userId, now, {
+        afterStartingEvidenceRead: async () => {
+          await db.update(schema.sessionNotes).set({ text: "Later" })
+            .where(eq(schema.sessionNotes.sessionId, id));
+        },
+      }),
+    );
+    const after = await buildLlmTrainingSource(db, userId, now);
+    expect(during.evidenceRevision).toBe(after.evidenceRevision);
+    expect(during.workoutSessions[0].sessionNotes).toMatchObject([{ text: "Original" }]);
+    expect(after.workoutSessions[0].sessionNotes).toMatchObject([{ text: "Later" }]);
+  });
+
+  it("serializes activity retries and accepts just one of two independently reviewed edits", async () => {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `activity-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    const values = normalizeActivityInput({
+      activityType: "walk", title: "Park walk", startedAtISO: "2025-11-02T06:30:00.000Z",
+      timezone: "America/Toronto", durationSeconds: 1223, intensity: null,
+      distanceValue: 1.25, distanceUnit: "mi", elevationValue: 100, elevationUnit: "ft",
+      averageHeartRateBpm: null, energyKcal: null, notes: null,
+    });
+    const key = crypto.randomUUID();
+    const attempts = await Promise.all(Array.from({ length: 8 }, () =>
+      createActivityWithAudit(db, userId, values, key)));
+    const created = attempts[0];
+    if (!created.ok) throw new Error(created.reason);
+    for (const result of attempts) expect(result).toEqual(created);
+    const review = await getEditableActivity(db, userId, created.id);
+    if (!review) throw new Error("Missing review");
+    const edits = ["Lake", "Trail"].map((title) => ({
+      values: { ...values, title },
+      command: { expectedRevision: review.revision, clientMutationId: crypto.randomUUID() },
+    }));
+    const submit = (edit: typeof edits[number]) =>
+      updateActivityWithVersion(db, userId, created.id, edit.values, edit.command);
+    const results = await Promise.all(edits.map(submit));
+    const winner = results.findIndex((r) => r.ok);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results[1 - winner]).toMatchObject({
+      ok: false, conflict: { values: { title: edits[winner].values.title } },
+    });
+    expect(await submit(edits[winner])).toEqual(results[winner]);
+    const current = await getEditableActivity(db, userId, created.id);
+    expect(current?.values).toEqual({ ...review.values, title: edits[winner].values.title });
+    expect(await db.query.recordVersions.findMany({
+      where: eq(schema.recordVersions.userId, userId),
+    })).toMatchObject([{ changedFields: ["title"] }]);
+    expect(await db.query.auditLogs.findMany({
+      where: eq(schema.auditLogs.userId, userId),
+    })).toHaveLength(2);
+  });
+
+  it("rolls back the losing activity if one save key races with a different payload", async () => {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `activity-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    const key = crypto.randomUUID();
+    const results = await Promise.all([600, 900].map((durationSeconds) =>
+      createActivityWithAudit(db, userId, normalizeActivityInput({
+        activityType: "run", title: null, startedAtISO: "2025-06-02T10:00:00.000Z",
+        timezone: "UTC", durationSeconds, intensity: null,
+        distanceValue: null, distanceUnit: "km", elevationValue: null, elevationUnit: "m",
+        averageHeartRateBpm: null, energyKcal: null, notes: null,
+      }), key)));
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.find((r) => !r.ok)).toMatchObject({ reason: expect.stringContaining("different details") });
+    expect(await db.query.healthActivities.findMany({
+      where: eq(schema.healthActivities.userId, userId),
+    })).toHaveLength(1);
+    expect(await db.query.auditLogs.findMany({
+      where: eq(schema.auditLogs.userId, userId),
+    })).toHaveLength(1);
+  });
 
   it("enforces the History timing, revision, uniqueness, and owner constraints", async () => {
     const owner = await createProgramFixture("history constraint owner");
@@ -2995,6 +3394,49 @@ describe.sequential("real PostgreSQL parallel invariants", () => {
     expect(after).toHaveLength(before.length + 1);
   });
 
+  it.each(["initial evaluation", "re-evaluation"])("locks the Program before the owner evidence row during %s", async (mode) => {
+    const fixture = await createProgramFixture("progression lock order", {
+      comparableBarbell: true,
+    });
+    const jobId = await createProgressionJob(fixture);
+    const pendingForJob = () => db.select({ id: recommendations.id })
+      .from(recommendations)
+      .where(and(
+        eq(recommendations.progressionJobId, jobId),
+        eq(recommendations.status, "pending"),
+      ));
+    let priorId: string | undefined;
+    if (mode === "re-evaluation") {
+      await expect(processProgressionJob(db, jobId)).resolves.toMatchObject({
+        status: "completed",
+      });
+      const [prior] = await pendingForJob();
+      expect(prior).toBeDefined();
+      priorId = prior.id;
+      await db.update(progressionJobs)
+        .set({ status: "pending", completedAt: null, attempts: 0 })
+        .where(eq(progressionJobs.id, jobId));
+    }
+    const lock = await lockProgram(fixture.programId);
+    const progression = processProgressionJob(db, jobId);
+    try {
+      await waitForLockWaiters(lock.backendPid, 1);
+      // Publication already owns the Program when its evidence trigger runs.
+      // A blocked recommendation must still leave that trigger free to write.
+      const owner = await pool.query(
+        "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE NOWAIT",
+        [fixture.userId],
+      );
+      expect(owner.rowCount).toBe(1);
+    } finally {
+      await releaseProgramLock(lock);
+      await expect(progression).resolves.toMatchObject({ status: "completed" });
+    }
+    const pending = await pendingForJob();
+    expect(pending).toHaveLength(1);
+    if (priorId) expect(pending[0].id).toBe(priorId);
+  });
+
   it("serializes progression recommendation insertion against publication", async () => {
     const fixture = await createProgramFixture(
       "progression publication race",
@@ -3003,24 +3445,10 @@ describe.sequential("real PostgreSQL parallel invariants", () => {
     const progressionJobId = await createProgressionJob(fixture);
     const draft = await prepareReviewedDraft(fixture, "edited during progression");
     const programLock = await lockProgram(fixture.programId);
-    let releaseEvaluation!: () => void;
-    let evaluationReached!: () => void;
-    const reached = new Promise<void>((resolve) => {
-      evaluationReached = resolve;
-    });
-    const release = new Promise<void>((resolve) => {
-      releaseEvaluation = resolve;
-    });
-    const progression = processProgressionJob(db, progressionJobId, {
-      evaluate: async (...args) => {
-        evaluationReached();
-        await release;
-        return evaluateSessionProgression(...args);
-      },
-    });
-    await reached;
+    // Both writers now contend before evaluation. Require both to be waiting
+    // on the held Program row before releasing either one.
+    const progression = processProgressionJob(db, progressionJobId);
     const publication = publishReviewedDraft(draft, fixture.userId);
-    releaseEvaluation();
     await releaseWhenContended(programLock, [progression, publication], 2);
     const [progressed, published] = await Promise.all([progression, publication]);
     let finalProgressionStatus = progressed.status;
@@ -3847,6 +4275,100 @@ describe.sequential("real PostgreSQL parallel invariants", () => {
     }
   }, 60_000);
 
+  async function resolvedCycle(fixture: Awaited<ReturnType<typeof createScheduleRaceFixture>>) {
+    await db.update(userProfiles).set({ timezone: "America/Toronto" })
+      .where(eq(userProfiles.userId, fixture.userId));
+    await db.update(schema.scheduledProgramEvents)
+      .set({ status: "skipped", revision: 1, resolvedAt: new Date() })
+      .where(eq(schema.scheduledProgramEvents.scheduleVersionId, fixture.scheduleVersionId));
+    const state = await getProgramScheduleEditorState(db, fixture.userId, fixture.programId);
+    if (!state?.canStartNextCycle) throw new Error("Expected settled cycle.");
+    return {
+      mode: "append" as const, programId: fixture.programId, sourceProgramVersionId: fixture.versionId,
+      expectedCurrentScheduleVersionId: fixture.scheduleVersionId,
+      expectedOwnerRevision: state.expectedOwnerRevision,
+      timezone: "America/Toronto", reviewedTimezone: "America/Toronto",
+      requestId: crypto.randomUUID(),
+      document: {
+        ...scheduleRaceDocument(fixture.routineLineageId, "New cycle"),
+        startsOn: "2099-01-05", targetEndsOn: "2099-01-11",
+      },
+    };
+  }
+
+  it("serializes next cycle with stale Start, adjustment and duplicate publication", async () => {
+    const fixture = await createScheduleRaceFixture("Next cycle");
+    const input = await resolvedCycle(fixture);
+    const held = await lockProgramSchedule(fixture.scheduleId);
+    const append = publishProgramSchedule(db, fixture.userId, input);
+    await waitForLockWaiters(held.backendPid, 1).catch(async (error) => {
+      await releaseProgramLock(held);
+      await Promise.allSettled([append]);
+      throw error;
+    });
+    const duplicate = publishProgramSchedule(db, fixture.userId, input);
+    const start = startWorkoutSession(db, fixture.userId, fixture.templateId, undefined, {
+      timezone: input.timezone, startRequestKey: crypto.randomUUID(),
+      scheduledStart: {
+        scheduledProgramEventId: fixture.event.id,
+        expectedEventRevision: fixture.event.revision,
+        programScheduleVersionId: fixture.scheduleVersionId,
+        programScheduleVersionHash: fixture.scheduleVersionHash,
+      },
+    });
+    const adjust = adjustScheduledProgramEvent(db, fixture.userId, {
+      eventId: fixture.event.id, expectedRevision: fixture.event.revision,
+      requestId: crypto.randomUUID(), adjustment: { kind: "skip" },
+    });
+    const operations = [append, duplicate, start, adjust] as const;
+    const results = Promise.allSettled(operations);
+    await releaseWhenContended(held, [...operations], 4);
+    const [saved, repeated, started, adjusted] = await results;
+    expect(saved).toMatchObject({ status: "fulfilled", value: { outcome: "published" } });
+    expect(repeated).toMatchObject({ status: "fulfilled", value: { outcome: "replayed" } });
+    expect(started).not.toMatchObject({ status: "fulfilled", value: { outcome: "created" } });
+    expect(adjusted).toMatchObject({ status: "fulfilled", value: { outcome: "conflict" } });
+    expect(await publishProgramSchedule(db, fixture.userId, input)).toMatchObject({ outcome: "replayed", versionNo: 2 });
+    expect(await db.query.workoutSessions.findMany({ where: eq(workoutSessions.userId, fixture.userId) })).toHaveLength(0);
+    const events = await db.query.scheduledProgramEvents.findMany({
+      where: eq(schema.scheduledProgramEvents.scheduleId, fixture.scheduleId),
+    });
+    expect(events).toHaveLength(14);
+    expect(events.filter((row) => row.status === "skipped" && row.revision === 1)).toHaveLength(7);
+  }, 60_000);
+
+  it("allows only one winner between next cycle and Program switch", async () => {
+    const fixture = await createScheduleRaceFixture("Cycle switch");
+    const other = await activateProgramAtomically(db, {
+      userId: fixture.userId, loadUnit: "lb", programName: "Other Program",
+      days: [{ name: "Other day", exercises: [{
+        exerciseId: fixture.exerciseId, sets: 1, repMin: 6, repMax: 8, targetLoad: 100,
+        restSec: 90, supersetKey: null, notes: null,
+      }] }],
+      changeSummary: "Create switch target", auditAction: "program.activate",
+      auditSummary: "Create switch target", expectedCurrentProgramVersionId: fixture.versionId,
+      destination: "create_new_active",
+    });
+    if (!other.ok) throw new Error(other.reason);
+    expect(await switchActiveProgram(db, fixture.userId, {
+      targetProgramId: fixture.programId, expectedActiveProgramId: other.programId,
+      requestId: crypto.randomUUID(),
+    })).toMatchObject({ outcome: "switched" });
+    const input = await resolvedCycle(fixture);
+    const held = await lockUserProfile(fixture.userId);
+    const append = publishProgramSchedule(db, fixture.userId, input);
+    const switched = switchActiveProgram(db, fixture.userId, {
+      targetProgramId: other.programId, expectedActiveProgramId: fixture.programId,
+      requestId: crypto.randomUUID(),
+    });
+    await releaseWhenContended(held, [append, switched], 2);
+    const [a, b] = await Promise.all([append, switched]);
+    expect(Number(a.outcome === "published") + Number(b.outcome === "switched")).toBe(1);
+    expect(await db.query.programScheduleVersions.findMany({
+      where: eq(schema.programScheduleVersions.scheduleId, fixture.scheduleId),
+    })).toHaveLength(a.outcome === "published" ? 2 : 1);
+  }, 60_000);
+
   it("serializes schedule replacement against scheduled workout Start", async () => {
     const fixture = await createScheduleRaceFixture("schedule Start race");
     const held = await lockProgramSchedule(fixture.scheduleId);
@@ -4034,4 +4556,370 @@ describe.sequential("real PostgreSQL parallel invariants", () => {
       ]));
     }
   }, 60_000);
+
+  it.each(["single", "bulk"])(
+    "gives manual activities only one archive owner in a %s versus bulk race",
+    async (mode) => {
+      const { userId, activities } = await manualArchiveFixture();
+      const preview = await getBulkActivityArchivePreview(db, userId);
+      expect(preview.activities).toBe(2);
+      const bulk = () => archiveAllManualActivityRecords(db, userId, preview);
+      const single = () => archiveActivityRecord(db, userId, activities[0].id);
+      const [first, second] = await contendForHistory(userId, [
+        mode === "single" ? single : bulk, bulk,
+      ]);
+      expect(Number(first.ok) + Number(second.ok)).toBe(1);
+      const winner = first.ok ? first : second;
+      if (!winner.ok) throw new Error(winner.reason);
+      const singleWon = mode === "single" && first.ok;
+      const ids = singleWon ? [activities[0].id] : activities.map((row) => row.id).sort();
+      const action = singleWon ? "activity.archive" : "activity_history.archive";
+      expect(winner.counts.activities).toBe(ids.length);
+      expect(await db.query.archiveOperations.findMany({
+        where: eq(schema.archiveOperations.userId, userId),
+      })).toMatchObject([{ id: winner.operationId, action, status: "active" }]);
+      expect(await db.query.auditLogs.findMany({
+        where: eq(schema.auditLogs.userId, userId),
+      })).toMatchObject([{ action }]);
+      const members = await db.query.archiveOperationRecords.findMany({
+        where: eq(schema.archiveOperationRecords.operationId, winner.operationId),
+      });
+      expect(members.filter((row) => row.entityType === "health_activity")
+        .map((row) => row.entityId).sort()).toEqual(ids);
+      const rows = await db.query.healthActivities.findMany({
+        where: eq(schema.healthActivities.userId, userId),
+      });
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.archiveOperationId).toBe(ids.includes(row.id) ? winner.operationId : null);
+        expect(row.archivedAt !== null).toBe(ids.includes(row.id));
+      }
+      expect((await restoreArchiveOperation(db, userId, winner.operationId)).ok).toBe(true);
+      // Undo restores the original names and dates but cannot renew a spent preview.
+      expect((await bulk()).ok).toBe(false);
+      expect((await getBulkActivityArchivePreview(db, userId)).activities).toBe(2);
+    },
+  );
+
+  it.each(["edit", "restore"])(
+    "rejects a waiting manual archive if a concurrent %s commits first",
+    async (change) => {
+      const { userId, activities } = await manualArchiveFixture();
+      const earlier = await archiveActivityRecord(db, userId, activities[1].id);
+      if (!earlier.ok) throw new Error(earlier.reason);
+      const preview = await getBulkActivityArchivePreview(db, userId);
+      expect(preview.activities).toBe(1);
+      const [result] = await contendForHistory(userId, [
+        () => archiveAllManualActivityRecords(db, userId, preview),
+      ], async (tx) => {
+        if (change === "restore") {
+          const restored = await restoreArchiveOperation(tx, userId, earlier.operationId);
+          if (!restored.ok) throw new Error(restored.reason);
+        } else {
+          await tx.update(schema.healthActivities).set({ title: "Corrected walk" })
+            .where(eq(schema.healthActivities.id, activities[0].id));
+        }
+      });
+      expect(result.ok).toBe(false);
+      const current = await getBulkActivityArchivePreview(db, userId);
+      expect(current.activities).toBe(change === "restore" ? 2 : 1);
+      expect(current.fingerprint).not.toBe(preview.fingerprint);
+      expect(await db.query.archiveOperations.findMany({
+        where: eq(schema.archiveOperations.userId, userId),
+      })).toMatchObject([{
+        id: earlier.operationId,
+        status: change === "restore" ? "restored" : "active",
+      }]);
+      expect(await db.query.auditLogs.findMany({
+        where: and(eq(schema.auditLogs.userId, userId),
+          eq(schema.auditLogs.action, "activity_history.archive")),
+      })).toHaveLength(0);
+    },
+  );
+
+  it("loads one complete sample batch and archives it once under duplicate submissions", async () => {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `sample-load-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    await db.insert(exercises).values(TEST_DATA_EXERCISE_NAMES.map((name) => ({
+      name,
+      movementPattern: "squat" as const,
+      primaryMuscles: ["quadriceps"],
+    }))).onConflictDoNothing();
+    const load = () => insertWorkoutTestData(
+      db, userId, "lb", "America/Toronto", new Date(2026, 6, 12, 12),
+    );
+    const loads = await contendForHistory(userId, [load, load]);
+    expect(loads.sort((a, b) => a - b)).toEqual([0, 36]);
+    const preview = await getSampleHistoryArchivePreview(db, userId);
+    expect(preview).toMatchObject({
+      workouts: 36, exerciseOccurrences: 144, fatigueLogs: 35, painLogs: 2,
+    });
+    expect(preview.sets).toBeGreaterThan(350);
+    expect(preview.sessionOccurrences).toBe(preview.sets);
+    const archive = () => archiveSampleHistoryRecords(db, userId, preview);
+    const results = await contendForHistory(userId, [archive, archive]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    const winner = results.find((result) => result.ok);
+    if (!winner?.ok) throw new Error("Missing sample archive.");
+    expect(await db.query.archiveOperations.findMany({
+      where: eq(schema.archiveOperations.userId, userId),
+    })).toMatchObject([{ id: winner.operationId, action: "sample_history.archive" }]);
+    const audit = await db.query.auditLogs.findMany({
+      where: eq(schema.auditLogs.userId, userId),
+    });
+    expect(audit.map((row) => row.action).sort()).toEqual([
+      "history.test_data.load", "sample_history.archive",
+    ]);
+    const rows = await db.query.workoutSessions.findMany({
+      where: eq(workoutSessions.userId, userId),
+    });
+    expect(rows).toHaveLength(36);
+    for (const row of rows) {
+      expect(row.source).toBe("repbook_sample_v1");
+      expect(row.sourceWorkoutKey).toBe(`repbook-sample-v1:${row.id}`);
+      expect(row.archiveOperationId).toBe(winner.operationId);
+    }
+    const members = await db.query.archiveOperationRecords.findMany({
+      where: eq(schema.archiveOperationRecords.operationId, winner.operationId),
+    });
+    expect(members.filter((row) => row.entityType === "workout_session")
+      .map((row) => row.entityId).sort()).toEqual(rows.map((row) => row.id).sort());
+    expect(members.filter((row) => row.entityType === "completed_set")).toHaveLength(preview.sets);
+  });
+
+  async function sampleArchiveFixture() {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `sample-note-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    const id = crypto.randomUUID();
+    await db.insert(workoutSessions).values({
+      id, userId,
+      templateName: `${TEST_DATA_PREFIX}Test routine`,
+      source: "repbook_sample_v1",
+      sourceWorkoutKey: `repbook-sample-v1:${id}`,
+      status: "completed",
+      startedAt: new Date("2026-07-01T14:00:00Z"),
+      finishedAt: new Date("2026-07-01T15:00:00Z"),
+      timezone: "America/Toronto",
+      localDate: "2026-07-01",
+    });
+    await db.insert(schema.sessionNotes).values({ sessionId: id, text: "Original" });
+    const preview = await getSampleHistoryArchivePreview(db, userId);
+    expect(preview).toMatchObject({ workouts: 1, notes: 1 });
+    return { id, userId, preview };
+  }
+
+  it.each(["bulk", "single"])(
+    "keeps the first %s archive and its Undo when a single workout archive is waiting",
+    async (first) => {
+      const { id, userId, preview } = await sampleArchiveFixture();
+      const [waiting] = await contendForHistory(userId, [
+        () => archiveWorkoutRecord(db, userId, id),
+      ], async (tx) => {
+        const winner = first === "bulk"
+          ? await archiveSampleHistoryRecords(tx, userId, preview)
+          : await archiveWorkoutRecord(tx, userId, id);
+        if (!winner.ok) throw new Error(winner.reason);
+      });
+      expect(waiting.ok).toBe(false);
+      const action = first === "bulk" ? "sample_history.archive" : "workout.archive";
+      const operations = await db.query.archiveOperations.findMany({
+        where: eq(schema.archiveOperations.userId, userId),
+      });
+      expect(operations).toMatchObject([{ action, status: "active" }]);
+      const operationId = operations[0].id;
+      expect(await db.query.auditLogs.findMany({
+        where: eq(schema.auditLogs.userId, userId),
+      })).toMatchObject([{ action }]);
+      expect(await db.query.archiveOperationRecords.findMany({
+        where: and(
+          eq(schema.archiveOperationRecords.userId, userId),
+          eq(schema.archiveOperationRecords.entityType, "workout_session"),
+          eq(schema.archiveOperationRecords.entityId, id),
+        ),
+      })).toMatchObject([{ operationId }]);
+      const workout = () => db.query.workoutSessions.findFirst({
+        where: eq(workoutSessions.id, id),
+      });
+      expect(await workout()).toMatchObject({ archiveOperationId: operationId });
+      expect((await restoreArchiveOperation(db, userId, operationId)).ok).toBe(true);
+      expect(await workout()).toMatchObject({ archiveOperationId: null, archivedAt: null });
+      expect(await getSampleHistoryArchivePreview(db, userId)).toMatchObject({ workouts: 1, notes: 1 });
+    },
+  );
+
+  function workoutNote(sessionId: string) {
+    return {
+      clientKey: crypto.randomUUID(),
+      attachmentKind: "workout",
+      sessionId,
+      inputMode: "typed",
+      recordedAt: "2026-07-01T14:30:00.000Z",
+      body: "Delayed workout observation",
+      capturedContext: { schemaVersion: 1, destination: "workout" },
+    } as const;
+  }
+
+  it("includes a set note committed while its archive is waiting for History", async () => {
+    const fixture = await createProgramFixture("set note before archive");
+    const userId = fixture.userId;
+    const { sessionId } = await startWorkoutSession(db, userId, fixture.templateId, 45);
+    const [exercise] = await db.select().from(sessionExercises).where(eq(sessionExercises.sessionId, sessionId));
+    const set = await logWorkoutSet(db, userId, {
+      sessionExerciseId: exercise.id, setNo: 1, weight: 100, weightUnit: "lb",
+      reps: 8, rpe: null, clientKey: crypto.randomUUID(), loadEntryMeaning: "legacy_unknown",
+    });
+    if (set.outcome !== "saved") throw new Error("Missing set.");
+    const [occurrence] = await db.select().from(sessionOccurrences)
+      .where(eq(sessionOccurrences.completedSetId, set.setId));
+    const [archived] = await contendForHistory(userId, [
+      () => archiveCompletedSetRecord(db, userId, set.setId),
+    ], async (tx) => {
+      const note = await createContextualNote(tx, userId, {
+        ...workoutNote(sessionId), attachmentKind: "set", sessionExerciseId: exercise.id,
+        occurrenceId: occurrence.id, completedSetId: set.setId,
+      });
+      if (note.outcome !== "saved") throw new Error("Missing note.");
+    });
+    if (!archived.ok) throw new Error(archived.reason);
+    expect(archived.counts.contextualNotes).toBe(1);
+    const saved = () => db.query.contextualNotes.findFirst({
+      where: eq(schema.contextualNotes.userId, userId),
+    });
+    expect(await saved()).toMatchObject({ archiveOperationId: archived.operationId });
+    expect((await restoreArchiveOperation(db, userId, archived.operationId)).ok).toBe(true);
+    expect(await saved()).toMatchObject({ archivedAt: null, archiveOperationId: null });
+  });
+
+  it("keeps a waiting note out of an archived workout but acknowledges a prior delivery", async () => {
+    const { id, userId } = await sampleArchiveFixture();
+    const saved = workoutNote(id);
+    const delayed = workoutNote(id);
+    const first = await createContextualNote(db, userId, saved);
+    if (first.outcome !== "saved") throw new Error("Missing contextual note.");
+    const preview = await getSampleHistoryArchivePreview(db, userId);
+    expect(preview.contextualNotes).toBe(1);
+    const [late, retry] = await contendForHistory(userId, [
+      () => createContextualNote(db, userId, delayed),
+      () => createContextualNote(db, userId, saved),
+    ], async (tx) => {
+      const winner = await archiveSampleHistoryRecords(tx, userId, preview);
+      if (!winner.ok) throw new Error(winner.reason);
+    });
+    expect(late).toEqual({ outcome: "not_found" });
+    expect(retry).toMatchObject({
+      outcome: "replayed", note: { id: first.note.id, archivedAt: expect.any(String) },
+    });
+    expect(await db.query.contextualNoteRevisions.findMany({
+      where: eq(schema.contextualNoteRevisions.userId, userId),
+    })).toMatchObject([{ noteId: first.note.id, revision: 1 }]);
+  });
+
+  it("rejects the older sample archive preview when a new workout note commits first", async () => {
+    const { id, userId, preview } = await sampleArchiveFixture();
+    const input = workoutNote(id);
+    const [stale] = await contendForHistory(userId, [
+      () => archiveSampleHistoryRecords(db, userId, preview),
+    ], async (tx) => {
+      const result = await createContextualNote(tx, userId, input);
+      if (result.outcome !== "saved") throw new Error("Missing contextual note.");
+    });
+    expect(stale.ok).toBe(false);
+    expect(await db.query.archiveOperations.findMany({
+      where: eq(schema.archiveOperations.userId, userId),
+    })).toHaveLength(0);
+    expect(await getSampleHistoryArchivePreview(db, userId)).toMatchObject({
+      workouts: 1, contextualNotes: 1,
+    });
+    expect(await createContextualNote(db, userId, input)).toMatchObject({
+      outcome: "replayed", note: { sessionId: id, archivedAt: null },
+    });
+  });
+
+  it("checks linked sample evidence again after the history lock even if counts match", async () => {
+    const { id, userId, preview } = await sampleArchiveFixture();
+    const [stale] = await contendForHistory(userId, [
+      () => archiveSampleHistoryRecords(db, userId, preview),
+    ], async (tx) => {
+      await tx.update(schema.sessionNotes).set({ text: "Corrected" })
+        .where(eq(schema.sessionNotes.sessionId, id));
+    });
+    expect(stale.ok).toBe(false);
+    expect(await db.query.archiveOperations.findMany({
+      where: eq(schema.archiveOperations.userId, userId),
+    })).toHaveLength(0);
+    expect(await db.query.sessionNotes.findMany({
+      where: eq(schema.sessionNotes.sessionId, id),
+    })).toMatchObject([{ text: "Corrected", archivedAt: null }]);
+    const fresh = await getSampleHistoryArchivePreview(db, userId);
+    expect(fresh).toMatchObject({ workouts: 1, notes: 1 });
+    expect(fresh.membershipDigest).not.toBe(preview.membershipDigest);
+    expect((await archiveSampleHistoryRecords(db, userId, fresh)).ok).toBe(true);
+  });
+
+  it("rechecks changed AI inputs after waiting and allows only one cleanup to commit", async () => {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `cleanup-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    await db.insert(coachingInsights).values({
+      userId, kind: "qa", contentMd: "Saved answer", dataDigest: { question: "Question" },
+    });
+    await db.insert(schema.aiParsingEvents).values({
+      userId, scope: "log", task: "log_parse", rawInput: "Initial draft",
+    });
+    const preview = await getAIHistoryArchivePreview(db, userId);
+    const [stale] = await contendForHistory(userId, [
+      () => archiveAIHistory(db, userId, preview),
+    ], async (tx) => {
+      await tx.update(schema.aiParsingEvents).set({ rawInput: "Revised draft" })
+        .where(eq(schema.aiParsingEvents.userId, userId));
+    });
+    expect(stale.ok).toBe(false);
+    const current = await getAIHistoryArchivePreview(db, userId);
+    expect(current).toMatchObject({ coachingInsights: 1, parsingInputs: 1 });
+    expect(current.membershipDigest).not.toBe(preview.membershipDigest);
+    const clear = () => archiveAIHistory(db, userId, current);
+    const results = await contendForHistory(userId, [clear, clear]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(await db.$count(schema.archiveOperations, eq(schema.archiveOperations.userId, userId))).toBe(1);
+    expect(await db.$count(schema.auditLogs, eq(schema.auditLogs.userId, userId))).toBe(1);
+    expect(await getAIHistoryArchivePreview(db, userId)).toMatchObject({
+      coachingInsights: 0, parsingInputs: 0,
+    });
+  });
+
+  it("refuses waiting replays and retries when Coach cleanup commits first", async () => {
+    const [{ id: userId }] = await db.insert(users).values({
+      email: `live-cleanup-${crypto.randomUUID()}@example.com`,
+    }).returning();
+    const [{ id: sessionId }] = await db.insert(workoutSessions).values({
+      userId, status: "in_progress", startedAt: new Date("2026-08-01T12:00:00Z"),
+      timezone: "UTC", localDate: "2026-08-01",
+    }).returning();
+    const input = {
+      sessionId, clientKey: crypto.randomUUID(), content: "How was that set?",
+      messageKind: "question" as const, inputMode: "text" as const,
+    };
+    const turn = await startLiveCoachTurn(db, userId, input);
+    await markLiveCoachResponseFailed(db, userId, turn.pendingResponse!.id, "Interrupted.");
+    const preview = await getAIHistoryArchivePreview(db, userId);
+    const [replay, retry] = await contendForHistory(userId, [
+      () => startLiveCoachTurn(db, userId, input).then(() => "unexpected", String),
+      () => createLiveCoachRetry(db, userId, turn.userMessage.id).then(() => "unexpected", String),
+    ], async (tx) => {
+      const winner = await archiveAIHistory(tx, userId, preview);
+      if (!winner.ok || !winner.operationId) throw new Error("Coach archive failed.");
+    });
+    expect(replay).toContain("could not be matched");
+    expect(retry).toContain("unavailable");
+    const archived = await db.select().from(coachingInsights).where(eq(coachingInsights.userId, userId));
+    expect(archived).toHaveLength(2);
+    const operationId = archived[0].archiveOperationId!;
+    expect(archived[1].archiveOperationId).toBe(operationId);
+    expect((await restoreArchiveOperation(db, userId, operationId)).ok).toBe(true);
+    expect(await createLiveCoachRetry(db, userId, turn.userMessage.id)).toMatchObject({
+      replyToId: turn.userMessage.id, responseStatus: "pending",
+    });
+  });
 });

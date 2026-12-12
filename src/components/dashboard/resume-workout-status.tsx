@@ -2,6 +2,7 @@
 
 import { useCallback, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
+import { finishRecoveryKeys } from "@/lib/workout-finish-recovery";
 import { AlertCircle, ArrowUpFromLine } from "lucide-react";
 import {
   getWorkoutSetOutboxSnapshot,
@@ -36,6 +37,7 @@ export function readSessionDeviceWork(
   sessionId: string,
   readers: {
     storageAvailable: () => boolean;
+    getItem: (key: string) => string | null;
     sets: typeof getWorkoutSetOutboxSnapshot;
     changes: typeof getOccurrenceMutationOutboxSnapshot;
   } = {
@@ -46,17 +48,20 @@ export function readSessionDeviceWork(
         return false;
       }
     },
+    getItem: (key) => window.localStorage.getItem(key),
     sets: getWorkoutSetOutboxSnapshot,
     changes: getOccurrenceMutationOutboxSnapshot,
   },
 ): SessionDeviceWork {
   try {
-    // The queue readers return an empty snapshot when storage is refused;
-    // that must read as unknown here, never as nothing waiting.
+    // An unavailable device cannot establish that the queues are clear.
     if (!readers.storageAvailable()) return UNAVAILABLE_SESSION_DEVICE_WORK;
     return summarizeSessionDeviceWork({
       ownerId,
       sessionId,
+      // Presence alone is enough to withhold the position. Do not expose
+      // notes, reasons or fatigue in the snapshot, even for damaged copies.
+      hasFinishCopy: finishRecoveryKeys(ownerId, sessionId).some((key) => readers.getItem(key) != null),
       sets: readers.sets(),
       changes: readers.changes(),
     });
@@ -93,7 +98,13 @@ export function ResumeWorkoutStatus({
         router.refresh();
       }
     };
+    const finishKeys = finishRecoveryKeys(ownerId, sessionId);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || finishKeys.includes(event.key)) onChange();
+    };
+    window.addEventListener("storage", onStorage);
     const unsubscribers = [
+      () => window.removeEventListener("storage", onStorage),
       subscribeToWorkoutSetOutbox(onChange),
       subscribeToOccurrenceMutationOutbox(onChange),
     ];
@@ -120,7 +131,9 @@ export function ResumeWorkoutStatus({
         className={
           alert
             ? "ui-state px-3 py-2 text-sm"
-            : "rounded-lg bg-muted/60 px-3 py-2 text-sm"
+            : clear
+              ? "text-xs leading-snug"
+              : "rounded-lg bg-muted/60 px-3 py-2 text-sm"
         }
         data-ui-state={alert ? "attention" : undefined}
       >
@@ -149,10 +162,11 @@ export function ResumeWorkoutStatus({
       {clear && invalidatedVersion !== positionVersion && upNext && (
         <div
           data-testid="resume-up-next"
-          className="flex flex-col gap-0.5 border-t pt-2"
+          className="flex flex-col gap-0.5 border-t pt-1 sm:pt-2"
         >
-          <p className="ui-metadata">Up next</p>
-          <p className="font-semibold leading-snug">{upNext.title}</p>
+          <p className="text-balance text-sm font-semibold leading-snug [overflow-wrap:anywhere]">
+            <span className="ui-metadata">Up next · </span>{upNext.title}
+          </p>
           {upNext.detail && (
             <p className="text-sm text-muted-foreground">{upNext.detail}</p>
           )}

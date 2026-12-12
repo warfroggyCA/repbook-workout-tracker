@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { resultRows } from "@/db/result";
+import { withDbTransaction } from "@/db/transaction";
 import {
   contextualNoteCreateInputSchema,
   contextualNoteEditInputSchema,
@@ -12,6 +13,7 @@ import {
   type ContextualNoteCapturedContext,
   type ParsedContextualNoteCreateInput,
 } from "@/lib/contextual-note-contract";
+import { acquireHistoryRevisionLock } from "@/services/history-revision-lock";
 import { canonicalJson } from "@/services/snapshot-crypto";
 
 export type ContextualNoteRecord = {
@@ -129,42 +131,65 @@ export async function createContextualNote(
   rawInput: ContextualNoteCreateInput,
 ): Promise<ContextualNoteMutationResult> {
   const input = contextualNoteCreateInputSchema.parse(rawInput);
+  if (!("sessionId" in input)) return insertOrReplayNote(db, userId, input);
+
+  // A delayed device submission must see any archive committed while waiting.
+  // Take the same owner lock as archive before reading the attachment.
+  return withDbTransaction(db, async (tx) => {
+    await acquireHistoryRevisionLock(tx, userId);
+    return insertOrReplayNote(tx, userId, input);
+  });
+}
+
+async function insertOrReplayNote(
+  db: Db,
+  userId: string,
+  input: ParsedContextualNoteCreateInput,
+): Promise<ContextualNoteMutationResult> {
   const anchor = anchors(input);
   const hash = createHashFor(input);
   const noteId = randomUUID();
   const revisionId = randomUUID();
   const contextJson = JSON.stringify(input.capturedContext);
 
+  // Availability gates only new inserts. A committed key is still a receipt
+  // after archive, and changed payloads for that key must still conflict.
   const row = resultRows(await db.execute(sql`
     WITH existing AS MATERIALIZED (
       SELECT * FROM contextual_notes
       WHERE user_id = ${userId}::uuid AND client_key = ${input.clientKey}::uuid
+    ), active_session AS MATERIALIZED (
+      SELECT id FROM workout_sessions
+      WHERE id = ${anchor.sessionId}::uuid AND user_id = ${userId}::uuid
+        AND archived_at IS NULL
+      FOR SHARE
+    ), active_occurrence AS MATERIALIZED (
+      SELECT occurrence.session_exercise_id, occurrence.completed_set_id
+      FROM session_occurrences occurrence
+      JOIN active_session session ON session.id = occurrence.session_id
+      WHERE occurrence.id = ${anchor.occurrenceId}::uuid
+        AND (occurrence.completed_set_id IS NULL OR EXISTS (
+          SELECT 1 FROM completed_sets completed
+          WHERE completed.id = occurrence.completed_set_id
+            AND completed.session_exercise_id = occurrence.session_exercise_id
+            AND completed.archived_at IS NULL
+        ))
     ), valid_attachment AS MATERIALIZED (
       SELECT 1 AS valid WHERE
         (${input.attachmentKind} = 'general')
-        OR (${input.attachmentKind} = 'workout' AND EXISTS (
-          SELECT 1 FROM workout_sessions session WHERE session.id = ${anchor.sessionId}::uuid AND session.user_id = ${userId}::uuid
-        ))
+        OR (${input.attachmentKind} = 'workout' AND EXISTS (SELECT 1 FROM active_session))
         OR (${input.attachmentKind} IN ('exercise', 'set', 'rest') AND EXISTS (
-          SELECT 1 FROM session_exercises exercise JOIN workout_sessions session ON session.id = exercise.session_id
-          WHERE exercise.id = ${anchor.sessionExerciseId}::uuid AND exercise.session_id = ${anchor.sessionId}::uuid AND session.user_id = ${userId}::uuid
+          SELECT 1 FROM session_exercises exercise JOIN active_session session ON session.id = exercise.session_id
+          WHERE exercise.id = ${anchor.sessionExerciseId}::uuid
         ) AND (${input.attachmentKind} = 'exercise' OR EXISTS (
-          SELECT 1 FROM session_occurrences occurrence
-          WHERE occurrence.id = ${anchor.occurrenceId}::uuid AND occurrence.session_id = ${anchor.sessionId}::uuid
-            AND occurrence.session_exercise_id = ${anchor.sessionExerciseId}::uuid
+          SELECT 1 FROM active_occurrence occurrence
+          WHERE occurrence.session_exercise_id = ${anchor.sessionExerciseId}::uuid
             AND (
               (${input.attachmentKind} = 'set' AND ${anchor.completedSetId}::uuid IS NULL)
-              OR (${input.attachmentKind} IN ('set', 'rest') AND ${anchor.completedSetId}::uuid IS NOT NULL AND EXISTS (
-                SELECT 1 FROM completed_sets completed WHERE completed.id = ${anchor.completedSetId}::uuid
-                  AND completed.session_exercise_id = ${anchor.sessionExerciseId}::uuid
-                  AND occurrence.completed_set_id = completed.id
-              ))
+              OR occurrence.completed_set_id = ${anchor.completedSetId}::uuid
             )
         )))
-        OR (${input.attachmentKind} = 'occurrence' AND EXISTS (
-          SELECT 1 FROM session_occurrences occurrence JOIN workout_sessions session ON session.id = occurrence.session_id
-          WHERE occurrence.id = ${anchor.occurrenceId}::uuid AND occurrence.session_id = ${anchor.sessionId}::uuid AND session.user_id = ${userId}::uuid
-        ))
+        OR (${input.attachmentKind} = 'occurrence' AND EXISTS (SELECT 1 FROM active_occurrence))
         OR (${input.attachmentKind} IN ('program', 'program_day', 'program_item') AND EXISTS (
           SELECT 1 FROM program_versions version JOIN programs program ON program.id = version.program_id
           WHERE program.id = ${anchor.programId}::uuid AND program.user_id = ${userId}::uuid AND version.id = ${anchor.programVersionId}::uuid

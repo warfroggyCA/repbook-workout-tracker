@@ -92,7 +92,8 @@ export async function openNativeDetails(details: Locator) {
   await expect(summary).toBeVisible();
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    await summary.scrollIntoViewIfNeeded();
+    // A server refresh may replace the summary between a separate scroll
+    // and click. Locator.click scrolls and re-resolves detached elements.
     await summary.click();
     try {
       await expect(details).toHaveAttribute("open", "", { timeout: 2_000 });

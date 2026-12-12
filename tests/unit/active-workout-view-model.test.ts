@@ -6,8 +6,13 @@ import type {
   SessionExerciseGroupData,
   SessionOccurrenceData,
 } from "@/components/session/types";
-import { projectActiveWorkoutViewModel } from "@/lib/active-workout-view-model";
+import {
+  indexExerciseOccurrences,
+  nextExerciseActions,
+  projectActiveWorkoutViewModel,
+} from "@/lib/active-workout-view-model";
 import { projectSessionGuidance } from "@/lib/session-guidance";
+import { workoutHashTarget, workoutRecoveryDestination } from "@/lib/workout-recovery";
 
 function loggedSet(
   id: string,
@@ -103,6 +108,41 @@ function occurrence(
   };
 }
 
+describe("workout recovery links", () => {
+  it("ignores malformed fragments without interpreting them as selectors", () => {
+    for (const hash of ["", "#", "#%", "#%E0%A4%A", "#%00", "#exercise-%23bad", "#exercise-" + "x".repeat(520)]) {
+      expect(workoutHashTarget(hash)).toBeNull();
+    }
+    expect(workoutHashTarget("#exercise-%70ress")).toBe("exercise-press");
+  });
+
+  it("resolves exact pending actions only, including preparation and locally retained work", () => {
+    const exercises = [exercise("press")];
+    const session = [
+      occurrence("two", "press", 3),
+      occurrence("prep", "press", 1, { kind: "exercise_warmup" }),
+      occurrence("one", "press", 2),
+      occurrence("day", null, 0, { kind: "day_warmup" }),
+    ];
+    const resolve = (id: string, retained: string[] = []) =>
+      workoutRecoveryDestination(id, exercises, session, new Set(retained));
+    expect(resolve("exercise-press")).toEqual({ kind: "exercise", exerciseId: "press" });
+    expect(resolve("exercise-stale")).toBeNull();
+    expect(resolve("warmup-occurrence-day")).toEqual({ kind: "warmup", exerciseId: null });
+    expect(resolve("warmup-occurrence-prep")).toBeNull();
+    session[3].outcome = "completed";
+    expect(resolve("warmup-occurrence-prep")).toEqual({ kind: "warmup", exerciseId: "press" });
+    session[1].outcome = "skipped";
+    expect(resolve("warmup-occurrence-prep")).toBeNull();
+    expect(resolve("set-entry-press-two")).toBeNull();
+    expect(resolve("set-entry-wrong-one")).toBeNull();
+    expect(resolve("added-set-entry-press-one")).toBeNull();
+    expect(resolve("set-entry-press-one")).toMatchObject({ kind: "set", occurrenceId: "one" });
+    expect(resolve("set-entry-press-one", ["one"])).toBeNull();
+    expect(resolve("set-entry-press-two", ["one"])).toMatchObject({ kind: "set", occurrenceId: "two" });
+  });
+});
+
 function equipmentSetup(
   source: SessionExerciseData,
   label: string,
@@ -168,6 +208,93 @@ function exactComparable(sessionExerciseId: string) {
 const noGroups: SessionExerciseGroupData[] = [];
 
 describe("ActiveWorkoutViewModel", () => {
+  it("orders a 100-set workout without rescanning the ledger for each exercise or sort comparison", () => {
+    const exercises = Array.from({ length: 20 }, (_, orderIdx) =>
+      exercise(`lift-${orderIdx}`, { orderIdx, targetSets: 5 }),
+    );
+    const rows = Array.from({ length: 100 }, (_, sequenceIdx) => {
+      const slot = (Math.floor(sequenceIdx / 5) * 7) % exercises.length;
+      return occurrence(`set-${sequenceIdx}`, exercises[slot].id, sequenceIdx, {
+        kindOrdinal: sequenceIdx % 5,
+      });
+    });
+    const guidance = projectSessionGuidance({
+      exercises,
+      occurrences: rows,
+      exerciseGroups: noGroups,
+      equipmentSetups: {},
+    });
+    // Count source lookups, independent of wall-clock timing or test machine.
+    let associationReads = 0;
+    const occurrences = rows.map((row) => ({
+      ...row,
+      get sessionExerciseId() {
+        associationReads++;
+        return row.sessionExerciseId;
+      },
+    }));
+    const model = projectActiveWorkoutViewModel({ guidance, exercises, occurrences, unit: "lb" });
+    expect(associationReads).toBe(occurrences.length);
+    expect(model.queue.map((slot) => slot.sessionExerciseId)).toEqual(
+      rows.filter((row) => row.kindOrdinal === 0).map((row) => row.sessionExerciseId),
+    );
+    const ledger = indexExerciseOccurrences(occurrences);
+    associationReads = 0;
+    const cached = projectActiveWorkoutViewModel({
+      guidance, exercises, occurrences: ledger, unit: "lb",
+    });
+    expect(associationReads).toBe(0);
+    expect(cached.queue).toEqual(model.queue);
+  });
+
+  it("keeps card order separate from sequence rank, day preparation and empty exercises", () => {
+    const press = exercise("press", { orderIdx: 2 });
+    const row = exercise("row", { orderIdx: 1 });
+    const exercises = [exercise("empty", { orderIdx: 0 }), row, press];
+    const day = occurrence("day", null, 0, { kind: "day_warmup" });
+    const prep = occurrence("prep", "row", 1, { kind: "exercise_warmup" });
+    const first = occurrence("first", "press", 2, { kindOrdinal: 0 });
+    const last = occurrence("last", "press", 4, { kindOrdinal: 1, origin: "ad_hoc" });
+    const rows = [day, prep, last, occurrence("row-one", "row", 3), first];
+    const ledger = indexExerciseOccurrences(rows);
+    const guidance = projectSessionGuidance({
+      exercises, occurrences: rows, exerciseGroups: [], equipmentSetups: {},
+    });
+    const model = projectActiveWorkoutViewModel({
+      guidance, exercises, occurrences: ledger, unit: "lb",
+    });
+    expect(model.queue.map((item) => item.sessionExerciseId)).toEqual(["press", "row", "empty"]);
+    expect(ledger.byExercise.get("press")?.workingOccurrences).toEqual([last, first]);
+    expect(ledger.byExercise.get("row")?.exerciseWarmups).toEqual([prep]);
+    expect(ledger.byExercise.has("empty")).toBe(false);
+    expect(ledger.all[0]).toBe(day);
+    const pending = nextExerciseActions(ledger, new Set());
+    expect(pending.get("row")?.preparation).toBe(prep);
+    expect(pending.get("press")?.loggable).toBeNull();
+    expect(pending.get("row")?.loggable).toBeNull();
+    expect(pending.has("empty")).toBe(false);
+  });
+
+  it("rechecks grouped order on local retention, removal and refreshed evidence", () => {
+    const first = occurrence("one", "press", 0, { groupSnapshotId: "pair", kindOrdinal: 0 });
+    const second = occurrence("two", "row", 1, { groupSnapshotId: "pair", kindOrdinal: 0 });
+    const third = occurrence("three", "press", 2, { groupSnapshotId: "pair", kindOrdinal: 1 });
+    const ledger = indexExerciseOccurrences([first, second, third]);
+    const initial = nextExerciseActions(ledger, new Set());
+    expect(initial.get("press")?.loggable).toBe(first);
+    expect(initial.get("row")?.loggable).toBeNull();
+    const retained = nextExerciseActions(ledger, new Set([first.id]));
+    expect(retained.get("row")?.loggable).toBe(second);
+    expect(retained.get("press")?.pending).toBe(third);
+    expect(retained.get("press")?.loggable).toBeNull();
+    expect(nextExerciseActions(ledger, new Set())).toEqual(initial);
+    const refreshed = indexExerciseOccurrences([
+      { ...first, outcome: "completed" }, { ...second, outcome: "skipped" }, third,
+    ]);
+    expect(nextExerciseActions(refreshed, new Set()).get("press")?.loggable).toBe(third);
+    expect(ledger.all.map((row) => row.outcome)).toEqual(["pending", "pending", "pending"]);
+  });
+
   it("projects the exact active set, target, safe defaults, comparable evidence, and ledger queue order", () => {
     const press = exercise("press", {
       name: "Barbell Press",
@@ -242,7 +369,7 @@ describe("ActiveWorkoutViewModel", () => {
           source: "Program target",
         },
         reps: 10,
-        note: "Brace before pressing",
+        note: "",
       },
       blockingReason: "Complete the exact preparation first.",
     });
@@ -429,6 +556,42 @@ describe("ActiveWorkoutViewModel", () => {
     });
   });
 
+  it.each(["different position", "ambiguous position"])(
+    "keeps comparison and initial weight empty for %s",
+    (scenario) => {
+      const previous = exactComparable("press");
+      const row = { ...previous.sets[0], hasPainOrLimitation: false };
+      const press = exercise("press", {
+        targetLoad: null,
+        targetLoadUnit: null,
+        previousComparable: {
+          ...previous,
+          sets: scenario === "different position"
+            ? [{ ...row, setNo: 2 }]
+            : [row, { ...row, setId: "second-slot", weight: 150 }],
+        },
+      });
+      const occurrences = [occurrence("first", press.id, 0, {
+        plannedLoad: null,
+        plannedLoadUnit: null,
+      })];
+      const guidance = projectSessionGuidance({
+        exercises: [press], exerciseGroups: noGroups, equipmentSetups: {}, occurrences,
+      });
+      const model = projectActiveWorkoutViewModel({
+        guidance,
+        exercises: [press],
+        occurrences,
+        unit: "lb",
+        loadEntryMeaningByExerciseId: { [press.id]: "total_system" },
+      });
+      expect(model.previousComparable).toMatchObject({
+        state: "unavailable", set: null,
+      });
+      expect(model.currentAction?.inputDefaults?.load).toEqual({ status: "unavailable" });
+    },
+  );
+
   it("reports exact comparison unavailability and actionable recovery without inventing evidence", () => {
     const press = exercise("press", {
       targetSets: 3,
@@ -469,6 +632,11 @@ describe("ActiveWorkoutViewModel", () => {
       unreadableRecordedWork: true,
       occurrenceQueueError: true,
       unresolvedExerciseSkip: true,
+      skipRecoveryExerciseId: "skipped-row",
+      failedWorkoutChanges: [
+        { clientKey: "note", label: "Warm-up note", status: "needs_attention" },
+        { clientKey: "pending", label: "Skip", status: "queued" },
+      ],
     });
 
     expect(model.previousComparable).toMatchObject({
@@ -483,10 +651,12 @@ describe("ActiveWorkoutViewModel", () => {
       sessionExerciseId: press.id,
     });
     expect(model.recovery).toEqual([
-      expect.objectContaining({ kind: "failed_set", count: 2 }),
+      expect.objectContaining({ kind: "failed_set", clientKey: "client-one", sessionExerciseId: press.id }),
+      expect.objectContaining({ kind: "failed_set", clientKey: "client-two", sessionExerciseId: press.id }),
+      expect.objectContaining({ kind: "failed_change", clientKey: "note" }),
       expect.objectContaining({ kind: "unreadable_recorded_work" }),
       expect.objectContaining({ kind: "occurrence_queue_error" }),
-      expect.objectContaining({ kind: "unresolved_exercise_skip" }),
+      expect.objectContaining({ kind: "unresolved_exercise_skip", sessionExerciseId: "skipped-row" }),
     ]);
     expect(model.currentAction?.blockingReason).toBe(
       "Resolve the exercise skip before continuing.",
@@ -647,7 +817,8 @@ describe("ActiveWorkoutViewModel", () => {
     });
     expect(currentFirst.recovery[0]).toMatchObject({
       kind: "failed_set",
-      count: 1,
+      clientKey: "failed-client",
+      sessionExerciseId: press.id,
     });
 
     const noCurrentMatch = projectActiveWorkoutViewModel({

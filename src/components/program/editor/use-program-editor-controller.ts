@@ -11,6 +11,9 @@ import {
   appendProgramDocumentDay,
   moveProgramSlotToDay as moveProgramSlotToDayDocument,
   parseProgramReviewResponse,
+  parseProgramPublication,
+  localProgramDraftKey,
+  parseLocalProgramDraft,
   programEditorResponseJson as responseJson,
   programEditorSafeFilePart,
   removeProgramSlotFromDay,
@@ -60,12 +63,14 @@ export function useProgramEditorController({
   const router = useRouter();
   const [activeTab, setActiveTab] = useState("edit");
   const [activeDayId, setActiveDayId] = useState<string | null>(initialDayId);
+  const reviewAction = useRef<"review" | "publish" | null>(null);
   const [reviewing, setReviewing] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [localCoachPrompt, setLocalCoachPrompt] = useState(initialPrompt ?? "");
   const coachPrompt = onPromptChange ? (initialPrompt ?? "") : localCoachPrompt;
+  const coachPromptTooLong = coachPrompt.length > 20_000;
   const setCoachPrompt = (value: string) => {
     if (onPromptChange) onPromptChange(value);
     else setLocalCoachPrompt(value);
@@ -87,6 +92,8 @@ export function useProgramEditorController({
   const [pendingFutureReplacementRequest, setPendingFutureReplacementRequest] =
     useState<ProgramSlotReplacementRequest | null>(initialReplacementRequest);
   const [coachProposal, setCoachProposal] = useState<{
+    baseDocument: ProgramDocumentV3;
+    activeDayId: string | null;
     proposal: ProgramUpdateProposal;
     warnings: string[];
     confidence: number;
@@ -397,7 +404,7 @@ export function useProgramEditorController({
       setCoachMessage("Describe the Program you want first.");
       return;
     }
-    if (proposalRequestRef.current) return;
+    if (coachPromptTooLong || proposalRequestRef.current) return;
     proposalRequestRef.current = true;
     setTextProposal(null);
     setCoachBuilding(true);
@@ -425,6 +432,14 @@ export function useProgramEditorController({
         projectIntentProgramDocumentV2(current),
         activeDayId,
       );
+      const latest = latestCoachRequest.current;
+      if (
+        latest.text !== coachPrompt || latest.mode !== coachMode ||
+        latest.day !== activeDayId || documentRef.current !== current
+      ) {
+        setCoachMessage("Your request or draft changed. Compare again to use the latest version.");
+        return;
+      }
       if (!result.ok) {
         setCoachMessage(result.reason);
         return;
@@ -438,6 +453,8 @@ export function useProgramEditorController({
         candidateProgramName: result.programName,
       });
       setCoachProposal({
+        baseDocument: current,
+        activeDayId,
         proposal,
         warnings: [...result.warnings, ...proposal.warnings],
         confidence: result.confidence,
@@ -523,14 +540,24 @@ export function useProgramEditorController({
     });
   }
 
+  // Autosave can trail an edit. A matching revision alone does not mean
+  // these are still the values that the owner asked us to check.
+  function isCurrentSavedDraft() {
+    return draft && document && status === "saved" && !conflictDraft &&
+      !discarding && !restoringId && draftRef.current?.id === draft.id &&
+      revisionRef.current === revision && documentRef.current === document &&
+      !dirtyRef.current && !pendingMutationRef.current;
+  }
+
   async function requestReview() {
-    if (!draft || !document || dirtyRef.current || pendingMutationRef.current)
-      return;
+    if (!draft || reviewAction.current || !isCurrentSavedDraft()) return;
+    reviewAction.current = "review";
     setReviewing(true);
     setMessage(null);
     try {
       const response = await fetch("/api/program/draft/review", {
         method: "POST",
+        signal: AbortSignal.timeout(30_000),
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           draftId: draft.id,
@@ -540,30 +567,40 @@ export function useProgramEditorController({
       const nextReview = parseProgramReviewResponse(
         await responseJson(response),
       );
+      if (!isCurrentSavedDraft()) return;
+      if (nextReview.reviewedRevision !== revision) {
+        setReview(null);
+        setMessage("The draft changed. Check the current version again.");
+        return;
+      }
       setReview(nextReview);
       setActiveTab("review");
     } catch (error) {
-      setStatus("failed");
+      if (!isCurrentSavedDraft()) return;
       setMessage(
         error instanceof Error ? error.message : "The Program review failed.",
       );
     } finally {
+      reviewAction.current = null;
       setReviewing(false);
     }
   }
 
   async function publish() {
     if (
-      !draft ||
-      !review ||
+      !draft || reviewAction.current || !isCurrentSavedDraft() ||
+      !review || review.changes.length === 0 ||
       review.status !== "publishable" ||
       review.reviewedRevision !== revisionRef.current
     )
       return;
+    reviewAction.current = "publish";
     setPublishing(true);
+    setMessage(null);
     try {
       const response = await fetch("/api/program/draft/publish", {
         method: "POST",
+        signal: AbortSignal.timeout(60_000),
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           draftId: draft.id,
@@ -571,30 +608,40 @@ export function useProgramEditorController({
           reviewHash: review.hash,
         }),
       });
-      const result = (await responseJson(response)) as Record<string, unknown>;
-      const versionNo = Number(
-        result.versionNo ??
-          (result.version && typeof result.version === "object"
-            ? (result.version as { versionNo?: unknown }).versionNo
-            : NaN),
-      );
-      setPublishedVersion(Number.isInteger(versionNo) ? versionNo : 0);
-      removeLocal(draft.id);
-      dirtyRef.current = false;
-      setStatus("saved");
+      const version = parseProgramPublication(await responseJson(response));
+      if (!isCurrentSavedDraft()) {
+        setMessage("The reviewed Program was published. Check your newer draft before continuing.");
+        return;
+      }
+      setPublishedVersion(version.versionNo);
+      // Another tab may already have saved newer edits to the same device key.
+      try {
+        const copy = parseLocalProgramDraft(localStorage.getItem(localProgramDraftKey(ownerId, draft.id)));
+        if (copy?.ownerId === ownerId && copy.draftId === draft.id &&
+            copy.serverRevision === revision &&
+            JSON.stringify(copy.document) === JSON.stringify(document)) {
+          removeLocal(draft.id);
+        }
+      } catch {
+        // The server receipt stands even if device storage is unavailable.
+        setMessage("The Program was published. The copy on this device could not be checked.");
+      }
       setReview(null);
       setComparison(null);
       setInspection(null);
-      void loadDraft(false);
+      await loadDraft(false);
       router.refresh();
     } catch (error) {
-      setStatus("failed");
+      if (!isCurrentSavedDraft()) return;
+      // A failed response is not proof that publication failed. A retry
+      // of this exact review is safe through the server's replay check.
       setMessage(
-        error instanceof Error
+        error instanceof Error && !(error instanceof TypeError) && !(error instanceof DOMException)
           ? error.message
-          : "The future Program was not published.",
+          : "Publication could not be confirmed. Check your Program or retry this review.",
       );
     } finally {
+      reviewAction.current = null;
       setPublishing(false);
     }
   }
@@ -735,7 +782,7 @@ export function useProgramEditorController({
     router, library, editorPath,
     draft, document, revision, pendingMutationId, status, message, conflictDraft,
     review, activeTab, activeDayId, reviewing, publishing, discarding, restoringId,
-    coachPrompt, coachMode, coachBuilding, coachMessage, pairingDayId, pairingSlotIds,
+    coachPrompt, coachPromptTooLong, coachMode, coachBuilding, coachMessage, pairingDayId, pairingSlotIds,
     textProposal, setTextProposal, acceptedTextChanges, setAcceptedTextChanges, applyTextProposal,
     textAnswers, setTextAnswers, appliedInstructionKeys, setAppliedInstructionKeys,
     expandedSlotId, coachProposal, acceptedCoachChanges, confirmDiscard, confirmRestore,

@@ -1,8 +1,8 @@
 "use client";
 
+import { recoverDeviceSave } from "@/lib/device-save-recovery";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { AlertTriangle } from "lucide-react";
 import type { SessionEquipmentSetup } from "./types";
@@ -15,9 +15,7 @@ import {
   getEquipmentSelectionOutboxServerSnapshot,
   getEquipmentSelectionOutboxSnapshot,
   hasPendingEquipmentSelection,
-  retryEquipmentSelection,
   subscribeToEquipmentSelectionOutbox,
-  subscribeToEquipmentSelectionOutboxStatus,
 } from "@/lib/equipment-selection-outbox";
 
 // A saved selection can clear its durable outbox entry just before the
@@ -55,7 +53,6 @@ export function EquipmentSetupPanel({
   onSkipExercise,
   futureProgramReplacement = null,
 }: Props) {
-  const router = useRouter();
   const automaticOption = setup.decisionState === "ready" && setup.options.length === 1
     ? setup.options[0]
     : null;
@@ -103,7 +100,6 @@ export function EquipmentSetupPanel({
 
   async function apply(option: SessionEquipmentSetup["options"][number], provenance: "auto_unique" | "user_selected") {
       setMessage(null);
-      if (option.loadEntryMeaning) onLoadEntryMeaningChange(option.loadEntryMeaning);
       const result = await enqueueEquipmentSelection({
         operation: "select",
         ownerId,
@@ -111,6 +107,7 @@ export function EquipmentSetupPanel({
         sessionExerciseId,
         equipmentItemId: option.equipmentItemId,
         attachmentItemId: option.attachmentItemId,
+        ...(option.cableRevision && { expectedCableRevision: option.cableRevision }),
         expectedCurrentSnapshotId: setup.currentSnapshotId,
         predecessorSelectionClientKey: latestPending?.clientKey ?? null,
         clientKey: createClientUuid(),
@@ -120,11 +117,6 @@ export function EquipmentSetupPanel({
       });
       if (!result.ok) setMessage(result.reason);
   }
-
-  useEffect(() => subscribeToEquipmentSelectionOutboxStatus((event) => {
-    if (event.sessionExerciseId !== sessionExerciseId) return;
-    if (event.type === "saved") router.refresh();
-  }), [router, sessionExerciseId]);
 
   useEffect(() => {
     if (setup.currentSnapshotId != null) {
@@ -162,11 +154,12 @@ export function EquipmentSetupPanel({
   const currentLabel = pendingLabel ?? (setup.currentEquipmentLabel == null
     ? null
     : `${setup.currentEquipmentLabel}${setup.currentAttachmentLabel ? ` · ${setup.currentAttachmentLabel}` : ""}`);
-  const guidance = selectedOption?.guidance ??
-    (loadEntryMeaning === "per_stack" || loadEntryMeaning === "combined_stacks"
+  // Browsing the chooser never changes the instructions for the active set.
+  // A combined load must never fall back to the default per-stack guidance.
+  const guidance = latestPending ? null
+    : loadEntryMeaning === "per_stack" || loadEntryMeaning === "combined_stacks"
       ? setup.currentGuidanceByLoadEntryMeaning[loadEntryMeaning]
-      : null) ??
-    setup.currentGuidance;
+      : setup.currentGuidance;
 
   const compactSettledSetup =
     setup.currentSnapshotId != null &&
@@ -210,7 +203,10 @@ export function EquipmentSetupPanel({
             size="sm"
             className="min-h-11"
             variant="outline"
-            onClick={() => void retryEquipmentSelection(failed.clientKey)}
+            onClick={async () => {
+              const result = await recoverDeviceSave({ kind: "selection", entry: failed }, "retry");
+              setMessage(result.ok ? null : result.reason);
+            }}
           >
             Retry setup
           </Button>
@@ -338,7 +334,11 @@ export function EquipmentSetupPanel({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <p className="font-medium">Equipment setup</p>
-          {currentLabel ? (
+          {!pendingLabel && setup.cableSetupChanged ? (
+            <p className="mt-1 text-amber-700 dark:text-amber-300">
+              The cable setup changed. Choose the equipment again before logging the next set.
+            </p>
+          ) : currentLabel ? (
             <p className="mt-1">
               {pendingLabel ? "Pending " : "Using "}<span className="font-medium">{currentLabel}</span>
               {!pendingLabel && !setup.currentSelectionAvailable && (
@@ -388,7 +388,8 @@ export function EquipmentSetupPanel({
       )}
 
       {guidance && (
-        <p className="mt-3 rounded-lg bg-background px-3 py-2" aria-live="polite">
+        <p className="mt-3 rounded-lg bg-background px-3 py-2 [overflow-wrap:anywhere]" aria-live="polite">
+          {setup.sourceTargetLoad != null && <span className="block font-medium">For the planned weight</span>}
           {guidance}
         </p>
       )}
@@ -402,21 +403,21 @@ export function EquipmentSetupPanel({
           Confirm the only available setup
         </Button>
       )}
-      {setup.loadEntryMeaningChoices.length > 0 && setup.currentSnapshotId && (
+      {!latestPending && setup.loadEntryMeaningChoices.length > 0 && setup.currentSnapshotId && (
         <label className="mt-3 block font-medium">
-          Load entry meaning
+          Weight entry
           <select
-            className="mt-1 min-h-11 w-full rounded-md border bg-background px-3"
+            className="mt-1 min-h-11 w-full min-w-0 rounded-md border bg-background px-3"
             value={loadEntryMeaning}
             onChange={(event) =>
               onLoadEntryMeaningChange(event.target.value as WorkoutSetLoadEntryMeaning)
             }
           >
-            <option value="per_stack">Load shown for each stack</option>
-            <option value="combined_stacks">Combined load across all stacks</option>
+            <option value="per_stack">Weight on each stack</option>
+            <option value="combined_stacks">All stacks combined</option>
           </select>
           <span className="mt-1 block font-normal text-muted-foreground">
-            This label is saved with each set so the number is never reinterpreted later.
+            This choice is saved with each set.
           </span>
         </label>
       )}

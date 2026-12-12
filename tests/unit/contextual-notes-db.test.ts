@@ -5,11 +5,20 @@ import {
   type ContextualNoteCreateInput,
 } from "@/lib/contextual-note-contract";
 import {
+  archiveCompletedSetRecord,
+  archiveWorkoutRecord,
+  restoreArchiveOperation,
+} from "@/services/archive";
+import {
   archiveContextualNote,
   createContextualNote,
   editContextualNote,
   listContextualNotes,
 } from "@/services/contextual-notes";
+import {
+  createPermanentDeleteGrant,
+  getPermanentDeletePreview,
+} from "@/services/permanent-delete";
 import {
   createMigratedTestDatabase,
   type TestDatabase,
@@ -105,6 +114,24 @@ function createInput(
   } as ContextualNoteCreateInput;
 }
 
+function delayedSessionNotes() {
+  const base = {
+    sessionId: ids.session,
+    body: "Observation retained on device",
+    inputMode: "typed" as const,
+    recordedAt: "2026-07-22T16:12:00.000Z",
+    capturedContext: createInput().capturedContext,
+  };
+  return [
+    { ...base, attachmentKind: "workout", clientKey: crypto.randomUUID() },
+    { ...base, attachmentKind: "exercise", clientKey: crypto.randomUUID(), sessionExerciseId: ids.sessionExercise },
+    { ...base, attachmentKind: "occurrence", clientKey: crypto.randomUUID(), occurrenceId: ids.occurrence },
+    createInput({ clientKey: crypto.randomUUID() }),
+    createInput({ clientKey: crypto.randomUUID(), completedSetId: ids.completedSet }),
+    createInput({ clientKey: crypto.randomUUID(), attachmentKind: "rest", completedSetId: ids.completedSet }),
+  ] satisfies ContextualNoteCreateInput[];
+}
+
 describe("contextual note durable service", () => {
   let database: TestDatabase | undefined;
   afterEach(async () => database?.close());
@@ -137,6 +164,103 @@ describe("contextual note durable service", () => {
     `);
     expect(counts.rows[0]).toEqual({ notes: 1, revisions: 1 });
   });
+
+  it("preserves receipts after workout archive and accepts delayed notes only after Undo", async () => {
+    database = await createMigratedTestDatabase();
+    await seed(database);
+    const { db } = database;
+    const original = createInput();
+    const first = await createContextualNote(db, ids.user, original);
+    if (first.outcome !== "saved") throw new Error("Fixture note was not saved.");
+    await db.execute(sql`
+      UPDATE workout_sessions SET status = 'completed', finished_at = '2026-07-22T16:45:00Z'
+      WHERE id = ${ids.session}::uuid
+    `);
+    const archived = await archiveWorkoutRecord(db, ids.user, ids.session);
+    if (!archived.ok) throw new Error(archived.reason);
+    expect(archived.counts.contextualNotes).toBe(1);
+    expect(await createContextualNote(db, ids.user, original)).toMatchObject({
+      outcome: "replayed", note: { id: first.note.id, archivedAt: expect.any(String) },
+    });
+    expect(await createContextualNote(db, ids.user, { ...original, body: "Changed text" }))
+      .toEqual({ outcome: "conflict" });
+    const delayed = delayedSessionNotes();
+    for (const input of delayed) {
+      expect(await createContextualNote(db, ids.user, input)).toEqual({ outcome: "not_found" });
+    }
+    expect(await listContextualNotes(db, ids.user)).toHaveLength(0);
+    expect(await db.query.contextualNoteRevisions.findMany()).toHaveLength(1);
+    expect((await restoreArchiveOperation(db, ids.user, archived.operationId)).ok).toBe(true);
+    for (const input of delayed) {
+      expect(await createContextualNote(db, ids.user, input)).toMatchObject({ outcome: "saved" });
+    }
+    expect(await listContextualNotes(db, ids.user)).toHaveLength(1 + delayed.length);
+  });
+
+  it("checks archived set membership even for an earlier note without a completed set ID", async () => {
+    database = await createMigratedTestDatabase();
+    await seed(database);
+    const { db } = database;
+    const archived = await archiveCompletedSetRecord(db, ids.user, ids.completedSet);
+    if (!archived.ok) throw new Error(archived.reason);
+    for (const input of delayedSessionNotes()) {
+      const result = await createContextualNote(db, ids.user, input);
+      expect(result.outcome).toBe("occurrenceId" in input ? "not_found" : "saved");
+    }
+    expect(await db.query.contextualNoteRevisions.findMany()).toHaveLength(2);
+  });
+
+  it.each(["workout", "set"])(
+    "blocks permanent deletion of a %s with a separately archived observation",
+    async (parent) => {
+      database = await createMigratedTestDatabase();
+      await seed(database);
+      const { db } = database;
+      // The set attachment predates completion and has only the occurrence ID.
+      const created = await createContextualNote(db, ids.user, createInput());
+      if (created.outcome !== "saved") throw new Error("Fixture note was not saved.");
+      const noteId = created.note.id;
+      const edit = {
+        noteId, clientKey: ids.editKey, expectedRevision: 1,
+        body: "Corrected observation.", coachVisible: false, inputMode: "typed" as const,
+      };
+      expect((await editContextualNote(db, ids.user, edit)).outcome).toBe("saved");
+      const revisions = await db.query.contextualNoteRevisions.findMany({
+        orderBy: (row, { asc }) => asc(row.revision),
+      });
+      expect(revisions).toHaveLength(2);
+      const note = await archiveContextualNote(db, ids.user, { noteId, expectedRevision: 2 });
+      if (note.outcome !== "archived") throw new Error("Fixture note was not archived.");
+      await db.execute(sql`
+        UPDATE workout_sessions SET status = 'completed', finished_at = '2026-07-22T16:45:00Z'
+        WHERE id = ${ids.session}::uuid
+      `);
+      const target = parent === "workout"
+        ? await archiveWorkoutRecord(db, ids.user, ids.session)
+        : await archiveCompletedSetRecord(db, ids.user, ids.completedSet);
+      if (!target.ok) throw new Error(target.reason);
+      const preview = await getPermanentDeletePreview(db, ids.user, target.operationId);
+      expect(preview?.blockers).toContainEqual(expect.objectContaining({
+        key: "contextual_note_archive_conflict",
+      }));
+      expect(await createPermanentDeleteGrant(db, ids.user, target.operationId, "dev-login"))
+        .toMatchObject({ ok: false });
+      expect(await db.query.permanentDeleteGrants.findMany()).toHaveLength(0);
+
+      expect((await restoreArchiveOperation(db, ids.user, target.operationId)).ok).toBe(true);
+      expect(await listContextualNotes(db, ids.user)).toEqual([]);
+      expect(await getPermanentDeletePreview(db, ids.user, note.operationId)).toMatchObject({
+        deleteCounts: { contextualNotes: 1, contextualNoteRevisions: 2 }, blockers: [],
+      });
+      expect((await restoreArchiveOperation(db, ids.user, note.operationId)).ok).toBe(true);
+      expect(await listContextualNotes(db, ids.user)).toMatchObject([{
+        id: noteId, body: edit.body, revision: 2, occurrenceId: ids.occurrence, archivedAt: null,
+      }]);
+      expect(await db.query.contextualNoteRevisions.findMany({
+        orderBy: (row, { asc }) => asc(row.revision),
+      })).toEqual(revisions);
+    },
+  );
 
   it("does not reveal or accept foreign and mismatched attachments", async () => {
     database = await createMigratedTestDatabase();

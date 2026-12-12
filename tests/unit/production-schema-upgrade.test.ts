@@ -22,7 +22,7 @@ import {
 } from "../helpers/database";
 
 const PRODUCTION_MIGRATION = "0018_brave_timeslip";
-const LATEST_MIGRATION = "0087_timed_per_side_prescriptions";
+const LATEST_MIGRATION = "0088_permanent_delete_scope_guard";
 
 const previewBoundaries = [
   {

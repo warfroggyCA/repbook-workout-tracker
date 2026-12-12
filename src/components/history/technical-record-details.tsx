@@ -3,14 +3,21 @@
 import { useCallback, useEffect, useRef, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 
+function fragmentTarget(hash: string) {
+  try {
+    return document.getElementById(decodeURIComponent(hash.slice(1)));
+  } catch {
+    // A malformed percent escape in a shared link must not break History.
+    return null;
+  }
+}
+
 export function TechnicalRecordDetails({ children }: { children: ReactNode }) {
   const detailsRef = useRef<HTMLDetailsElement>(null);
   const revealHashTarget = useCallback(() => {
     const details = detailsRef.current;
     if (!details || window.location.hash.length < 2) return;
-    const target = document.getElementById(
-      decodeURIComponent(window.location.hash.slice(1)),
-    );
+    const target = fragmentTarget(window.location.hash);
     if (target === details || (target != null && details.contains(target))) {
       details.open = true;
     }
@@ -24,7 +31,7 @@ export function TechnicalRecordDetails({ children }: { children: ReactNode }) {
           : null;
       const href = anchor?.getAttribute("href");
       if (!href || href.length < 2) return;
-      const target = document.getElementById(decodeURIComponent(href.slice(1)));
+      const target = fragmentTarget(href);
       const details = detailsRef.current;
       if (details && target && details.contains(target)) {
         details.open = true;

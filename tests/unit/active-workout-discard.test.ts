@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { finishRecoveryKeys } from "@/lib/workout-finish-recovery";
 import {
   activeWorkoutDiscardDialogOpenState,
   discardSessionCopiesAndAbandon,
@@ -94,7 +95,65 @@ function seed(storage: MemoryStorage) {
   });
 }
 
+function reviewedCopies(storage: MemoryStorage) {
+  const matches = (item: { ownerId: string; sessionId: string }) =>
+    item.ownerId === ownerId && item.sessionId === sessionId;
+  return {
+    finishCopies: finishRecoveryKeys(ownerId, sessionId).map((key) => storage.getItem(key)),
+    setCopies: readWorkoutSetOutbox(storage).entries.filter(matches),
+    occurrenceCopies: readOccurrenceMutationOutbox(storage).entries.filter(matches),
+  };
+}
+
 describe("active workout destructive exit", () => {
+  it.each(finishRecoveryKeys(ownerId, sessionId))("requires a new review when %s changes, then keeps the copy", async (key) => {
+    const storage = new MemoryStorage();
+    const reviewed = reviewedCopies(storage);
+    const abandon = vi.fn().mockResolvedValue({ ok: true });
+    const input = { storage, ownerId, sessionId, abandon };
+    storage.setItem(key, "synthetic copy");
+    await expect(discardSessionCopiesAndAbandon({ ...input, reviewed })).resolves.toMatchObject({
+      ok: false, reason: expect.stringContaining("changed"),
+    });
+    expect(abandon).not.toHaveBeenCalled();
+    await expect(discardSessionCopiesAndAbandon({
+      ...input, reviewed: reviewedCopies(storage),
+    })).resolves.toEqual({ ok: true });
+    expect(storage.getItem(key)).toBe("synthetic copy");
+  });
+
+  it("keeps the reviewed copies when the sign-in changes during abandon", async () => {
+    const storage = new MemoryStorage();
+    seed(storage);
+    const before = new Map(storage.values);
+    let current = true;
+    const result = await discardSessionCopiesAndAbandon({
+      storage, ownerId, sessionId, reviewed: reviewedCopies(storage),
+      stillCurrent: () => current,
+      abandon: async () => {
+        current = false;
+        return { ok: true };
+      },
+    });
+    expect(result).toMatchObject({ ok: false, ended: true });
+    expect(storage.values).toEqual(before);
+  });
+
+  it("requires a new review if the same set key now has different values", async () => {
+    const storage = new MemoryStorage();
+    seed(storage);
+    const reviewed = reviewedCopies(storage);
+    const replacement = { ...reviewed.setCopies[0], reps: 16 };
+    const changed = JSON.stringify({ version: 4, entries: [replacement] });
+    storage.setItem(WORKOUT_SET_OUTBOX_STORAGE_KEY, changed);
+    const abandon = vi.fn().mockResolvedValue({ ok: true });
+    expect(await discardSessionCopiesAndAbandon({
+      storage, ownerId, sessionId, reviewed, abandon,
+    })).toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
+    expect(abandon).not.toHaveBeenCalled();
+    expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(changed);
+  });
+
   it("keeps a pending destructive dialog open until success or rollback settles", () => {
     expect(activeWorkoutDiscardDialogOpenState({
       currentOpen: true,
@@ -120,6 +179,7 @@ describe("active workout destructive exit", () => {
     const abandon = vi.fn().mockResolvedValue({ ok: true });
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,
@@ -134,7 +194,67 @@ describe("active workout destructive exit", () => {
     });
   });
 
-  it("rolls back a partial local deletion and never abandons", async () => {
+  it("keeps the originals readable on a reload until the server has confirmed discard", async () => {
+    const storage = new MemoryStorage();
+    seed(storage);
+    const original = new Map(storage.values);
+    let during: Map<string, string> | undefined;
+    const result = await discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
+      storage, ownerId, sessionId,
+      abandon: async () => {
+        // A new tab can only recover what is still in durable storage.
+        during = new Map(storage.values);
+        return { ok: true };
+      },
+    });
+    expect(during).toEqual(original);
+    expect(result).toEqual({ ok: true });
+    expect(readWorkoutSetOutbox(storage).entries).toHaveLength(0);
+    expect(readOccurrenceMutationOutbox(storage).entries).toHaveLength(0);
+  });
+
+  it.each([true, false])("preserves another tab's changes during a request that returns %s", async (ok) => {
+    const storage = new MemoryStorage();
+    seed(storage);
+    const originalSets = storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY);
+    const changed = JSON.stringify({ version: 99, futureFields: ["newer device"] });
+    const result = await discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
+      storage, ownerId, sessionId,
+      abandon: async () => {
+        storage.setItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY, changed);
+        return { ok };
+      },
+    });
+    expect(result).toMatchObject({ ok: false });
+    expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toEqual(originalSets);
+    expect(storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY)).toEqual(changed);
+  });
+
+  it("reports confirmed abandonment separately from a cleanup failure and allows a safe retry", async () => {
+    const storage = new MemoryStorage();
+    seed(storage);
+    const before = new Map(storage.values);
+    const result = await discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
+      storage, ownerId, sessionId,
+      abandon: async () => {
+        storage.failOnceForKey = OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY;
+        return { ok: true };
+      },
+    });
+    expect(result).toMatchObject({ ok: false, ended: true });
+    expect(storage.values).toEqual(before);
+    await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
+      storage, ownerId, sessionId, abandon: async () => ({ ok: true }),
+    })).resolves.toEqual({ ok: true });
+    expect(readWorkoutSetOutbox(storage).entries).toHaveLength(0);
+    expect(readOccurrenceMutationOutbox(storage).entries).toHaveLength(0);
+  });
+
+  it("detects a blocked queue write before abandoning", async () => {
     const storage = new MemoryStorage();
     seed(storage);
     const originalSets = storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY);
@@ -145,6 +265,7 @@ describe("active workout destructive exit", () => {
     const abandon = vi.fn().mockResolvedValue({ ok: true });
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,
@@ -177,6 +298,7 @@ describe("active workout destructive exit", () => {
     const abandon = vi.fn().mockResolvedValue({ ok: true });
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,
@@ -195,7 +317,7 @@ describe("active workout destructive exit", () => {
     );
   });
 
-  it("restores both queues when server abandonment fails", async () => {
+  it("retains both queues when server abandonment fails", async () => {
     const storage = new MemoryStorage();
     seed(storage);
     expect(recordWorkoutRestIntentReceipt(storage, {
@@ -213,6 +335,7 @@ describe("active workout destructive exit", () => {
     );
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,
@@ -222,7 +345,7 @@ describe("active workout destructive exit", () => {
     })).resolves.toEqual({
       ok: false,
       reason:
-        "Repbook did not confirm the workout was abandoned. The device copies were restored.",
+        "Repbook could not confirm whether the workout ended. Your device copies were kept. Reload to check the workout.",
     });
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(originalSets);
     expect(storage.getItem(WORKOUT_REST_INTENT_RECEIPTS_STORAGE_KEY)).toBe(
@@ -233,7 +356,7 @@ describe("active workout destructive exit", () => {
     );
   });
 
-  it("restores both queues when the server reports that abandonment was rejected", async () => {
+  it("retains both queues when the server reports that abandonment was rejected", async () => {
     const storage = new MemoryStorage();
     seed(storage);
     const originalSets = storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY);
@@ -242,6 +365,7 @@ describe("active workout destructive exit", () => {
     );
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,
@@ -249,7 +373,7 @@ describe("active workout destructive exit", () => {
     })).resolves.toEqual({
       ok: false,
       reason:
-        "Repbook did not confirm the workout was abandoned. The device copies were restored.",
+        "Repbook could not confirm whether the workout ended. Your device copies were kept. Reload to check the workout.",
     });
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(originalSets);
     expect(storage.getItem(OCCURRENCE_MUTATION_OUTBOX_STORAGE_KEY)).toBe(
@@ -264,6 +388,7 @@ describe("active workout destructive exit", () => {
     const abandon = vi.fn().mockResolvedValue({ ok: true });
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: { setCopies: [], occurrenceCopies: [], finishCopies: [null, null] },
       storage,
       ownerId: "20000000-0000-4000-8000-000000000099",
       sessionId,
@@ -273,7 +398,7 @@ describe("active workout destructive exit", () => {
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(originalSets);
   });
 
-  it("re-reads both queues after confirmation and removes newly queued current-workout copies", async () => {
+  it("re-reads both queues at confirmation and removes only reviewed current-workout copies", async () => {
     const storage = new MemoryStorage();
     seed(storage);
     const foreignOwner = "20000000-0000-4000-8000-000000000099";
@@ -300,6 +425,7 @@ describe("active workout destructive exit", () => {
     ).toMatchObject({ ok: true });
 
     await expect(discardSessionCopiesAndAbandon({
+      reviewed: reviewedCopies(storage),
       storage,
       ownerId,
       sessionId,

@@ -23,5 +23,7 @@ export function FontSizeInitializer({
   profileSize: FontSizeKey;
 }) {
   useLayoutEffect(() => applyProfileFontSize(profileSize), [profileSize]);
-  return null;
+  // Render the signed-in preference before any interactive content. CSS uses it
+  // until the live setting takes over, even when scripts or storage are blocked.
+  return <span hidden data-initial-font-size={profileSize} />;
 }

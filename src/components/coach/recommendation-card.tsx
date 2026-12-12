@@ -184,7 +184,8 @@ export function RecommendationCard({
     <section
       id={`recommendation-${rec.id}`}
       data-ui-surface="selected"
-      className="one-next-decision ui-surface p-3 sm:p-4"
+      tabIndex={-1}
+      className="one-next-decision ui-surface scroll-mt-20 p-3 sm:p-4"
       aria-labelledby={titleId}
     >
       <div className="mb-1 flex flex-wrap items-start justify-between gap-2">

@@ -46,6 +46,18 @@ function renderLens(lens: "progress" | "work-capacity") {
 }
 
 describe("HistoryInsightsWorkspace overview", () => {
+  it("uses recorded load coverage for the weekly chart and its accessibility label", () => {
+    const { report, activityReport } = emptyReports();
+    const week = report.weekly.at(-1)!;
+    week.sessions = 1;
+    week.sets = 2;
+    const missing = renderOverview({ report, activityReport });
+    expect(missing).toContain("2 working sets, weight total unavailable");
+    expect(missing).not.toContain("0 lb weight lifted");
+    week.hasLoadedVolume = true;
+    expect(renderOverview({ report, activityReport })).toContain("2 working sets, 0 lb weight lifted");
+  });
+
   it("describes a lower result as an observation without implying a waiting action", () => {
     const { report, activityReport } = emptyReports();
     report.lenses[0] = { ...report.lenses[0], tone: "watch" };

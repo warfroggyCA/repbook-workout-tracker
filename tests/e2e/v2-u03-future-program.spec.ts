@@ -123,14 +123,15 @@ test("reviews and publishes an exact future-only Program change with a recoverab
     .click();
   await expect(futureRemovalDialog).toHaveCount(0);
   await expect(page).not.toHaveURL(/intent=remove/);
-  await expect(page.getByRole("status")).toContainText(
-    "Synthetic draft save interruption",
-  );
+  // Publishing adds a separate live status above the editor. Keep checking
+  // the same draft status through the failed publish and its retry.
+  const draftStatus = page.locator("main header").getByRole("status");
+  await expect(draftStatus).toContainText("Synthetic draft save interruption");
   await page.unroute("**/api/program/draft");
   await page
     .getByRole("button", { name: "Retry save", exact: true })
     .click();
-  await expect(page.getByRole("status")).toContainText("All changes saved");
+  await expect(draftStatus).toHaveText("All changes saved");
 
   const retainedActiveWorkout = await page.context().newPage();
   await retainedActiveWorkout.goto(activeSessionUrl);
@@ -167,7 +168,7 @@ test("reviews and publishes an exact future-only Program change with a recoverab
 
   const futureName = `Future-only ${Date.now()}`;
   await page.getByLabel("Program name").fill(futureName);
-  await expect(page.getByRole("status")).toContainText("All changes saved");
+  await expect(draftStatus).toHaveText("All changes saved");
 
   const unchangedProgram = await page.context().newPage();
   await unchangedProgram.goto("/program");
@@ -222,7 +223,7 @@ test("reviews and publishes an exact future-only Program change with a recoverab
     });
   });
   await publish.click();
-  await expect(page.getByRole("status")).toContainText("Publication temporarily unavailable");
+  await expect(draftStatus).toHaveText("Publication temporarily unavailable. Try again.");
   await expect(page.getByText("Future Program published", { exact: true })).toHaveCount(0);
 
   await page.unroute("**/api/program/draft/publish");

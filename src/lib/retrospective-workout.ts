@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolveWallTime as resolveRetrospectiveWallTime } from "@/lib/wall-time";
 import {
   isValidIanaTimezone,
   localDateToUtcDate,
@@ -137,81 +138,8 @@ export type RetrospectiveWorkoutInput = z.input<
 >;
 export type RetrospectiveWorkout = z.output<typeof retrospectiveWorkoutSchema>;
 
-export type RetrospectiveWallTimeResolution =
-  | { outcome: "nonexistent" }
-  | { outcome: "unique"; instant: Date }
-  | { outcome: "ambiguous"; earlier: Date; later: Date };
-
-function wallParts(instant: Date, timezone: string) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(instant);
-  return Object.fromEntries(
-    parts
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, part.value]),
-  );
-}
-
-/**
- * Resolve a reviewed local wall time without guessing across DST transitions.
- * The bounded scan covers every IANA UTC offset and both sides of an offset
- * transition while retaining exact second precision.
- */
-export function resolveRetrospectiveWallTime(input: {
-  localDate: string;
-  localTime: string;
-  timezone: string;
-}): RetrospectiveWallTimeResolution {
-  localDateToUtcDate(input.localDate);
-  if (!isValidIanaTimezone(input.timezone)) {
-    throw new Error("Choose a valid workout timezone.");
-  }
-  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(input.localTime);
-  if (!match) throw new Error("Choose a valid local time.");
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  const second = Number(match[3] ?? "0");
-  if (hour > 23 || minute > 59 || second > 59) {
-    throw new Error("Choose a valid local time.");
-  }
-  const naive = Date.parse(`${input.localDate}T${match[1]}:${match[2]}:${String(second).padStart(2, "0")}.000Z`);
-  const wanted = {
-    year: input.localDate.slice(0, 4),
-    month: input.localDate.slice(5, 7),
-    day: input.localDate.slice(8, 10),
-    hour: match[1],
-    minute: match[2],
-    second: String(second).padStart(2, "0"),
-  };
-  const matches: Date[] = [];
-  for (let offsetMinutes = -14 * 60; offsetMinutes <= 14 * 60; offsetMinutes += 15) {
-    const candidate = new Date(naive - offsetMinutes * 60_000);
-    const parts = wallParts(candidate, input.timezone);
-    if (
-      parts.year === wanted.year &&
-      parts.month === wanted.month &&
-      parts.day === wanted.day &&
-      parts.hour === wanted.hour &&
-      parts.minute === wanted.minute &&
-      parts.second === wanted.second
-    ) {
-      matches.push(candidate);
-    }
-  }
-  const unique = [...new Map(matches.map((date) => [date.getTime(), date])).values()]
-    .sort((left, right) => left.getTime() - right.getTime());
-  if (unique.length === 0) return { outcome: "nonexistent" };
-  if (unique.length === 1) return { outcome: "unique", instant: unique[0] };
-  return { outcome: "ambiguous", earlier: unique[0], later: unique.at(-1)! };
-}
+export { resolveRetrospectiveWallTime };
+export type { WallTimeResolution as RetrospectiveWallTimeResolution } from "@/lib/wall-time";
 
 export function normalizeRetrospectiveWorkout(
   input: RetrospectiveWorkoutInput,

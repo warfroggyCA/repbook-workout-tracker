@@ -853,7 +853,8 @@ describe("workout set device queue", () => {
       discardQuarantinedWorkoutSetOutboxEntry(
         storage,
         "entries:0",
-        firstCorrupt
+        firstCorrupt,
+        setInput(1).ownerId,
       )
     ).toMatchObject({ ok: true });
     const snapshot = readWorkoutSetOutbox(storage);
@@ -892,7 +893,8 @@ describe("workout set device queue", () => {
       discardQuarantinedWorkoutSetOutboxEntry(
         storage,
         snapshot.quarantined[0].quarantineKey,
-        snapshot.quarantined[0].raw
+        snapshot.quarantined[0].raw,
+        setInput(1).ownerId,
       )
     ).toMatchObject({ ok: false, reason: expect.stringContaining("changed") });
     expect(storage.getItem(WORKOUT_SET_OUTBOX_STORAGE_KEY)).toBe(replacementRaw);

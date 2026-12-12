@@ -1,7 +1,10 @@
 "use client";
 
+import { recoverDeviceSave } from "@/lib/device-save-recovery";
+import { toast } from "sonner";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePathname } from "next/navigation";
+import { NoteComposerOpen } from "./composer-state";
 import { LockKeyhole, RotateCcw, Trash2 } from "lucide-react";
 import { LiveCoachDictation } from "@/components/session/live-coach-dictation";
 import { Button } from "@/components/ui/button";
@@ -26,8 +29,6 @@ import {
   getContextualNoteOutboxServerSnapshot,
   getContextualNoteOutboxSnapshot,
   mutateContextualNoteOutboxInBrowser,
-  removeContextualNoteOutboxEntry,
-  retryContextualNoteOutboxEntry,
   subscribeToContextualNoteOutbox,
 } from "@/lib/contextual-note-outbox";
 import { createClientUuid } from "@/lib/client-uuid";
@@ -107,9 +108,9 @@ function payloadForAttachment(input: {
     attachment.kind === "set" &&
     attachment.sessionId &&
     attachment.sessionExerciseId &&
-    attachment.occurrenceId &&
-    attachment.completedSetId
+    attachment.occurrenceId
   ) {
+    // A note can belong to a planned set before that set has a result.
     candidate = {
       ...common,
       attachmentKind: "set",
@@ -122,7 +123,8 @@ function payloadForAttachment(input: {
     attachment.kind === "rest" &&
     attachment.sessionId &&
     attachment.sessionExerciseId &&
-    attachment.occurrenceId
+    attachment.occurrenceId &&
+    attachment.completedSetId
   ) {
     candidate = {
       ...common,
@@ -261,7 +263,6 @@ export function ContextualNoteProvider({
 
   useEffect(() => {
     if (simulationTransferLoaded.current) return;
-    simulationTransferLoaded.current = true;
     const transfer = readContextualNoteSimulationTransfer(window.sessionStorage);
     if (!transfer) return;
     const transferScope = generalContextualNoteScope({
@@ -271,6 +272,7 @@ export function ContextualNoteProvider({
       originatedFromSimulation: true,
     });
     const timer = window.setTimeout(() => {
+      simulationTransferLoaded.current = true;
       setBody(transfer.content);
       setCoachVisible(true);
       beginComposer(transferScope);
@@ -358,16 +360,10 @@ export function ContextualNoteProvider({
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() =>
-                      void mutateContextualNoteOutboxInBrowser(ownerId, (storage) =>
-                        retryContextualNoteOutboxEntry(
-                          storage,
-                          ownerId,
-                          entry.clientKey,
-                          entry.payloadHash,
-                        ),
-                      )
-                    }
+                    onClick={async () => {
+                      const result = await recoverDeviceSave({ kind: "note", entry }, "retry");
+                      if (!result.ok) toast.error(result.reason);
+                    }}
                   >
                     <RotateCcw aria-hidden="true" /> Retry
                   </Button>
@@ -375,16 +371,10 @@ export function ContextualNoteProvider({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!window.confirm("Remove this unsaved device copy? This cannot be undone.")) return;
-                      void mutateContextualNoteOutboxInBrowser(ownerId, (storage) =>
-                        removeContextualNoteOutboxEntry(
-                          storage,
-                          ownerId,
-                          entry.clientKey,
-                          entry.payloadHash,
-                        ),
-                      );
+                      const result = await recoverDeviceSave({ kind: "note", entry }, "discard");
+                      if (!result.ok) toast.error(result.reason);
                     }}
                   >
                     <Trash2 aria-hidden="true" /> Remove
@@ -402,7 +392,7 @@ export function ContextualNoteProvider({
           ) : null}
         </div>
       )}
-      {children}
+      <NoteComposerOpen.Provider value={open}>{children}</NoteComposerOpen.Provider>
 
       <Drawer open={open} onOpenChange={setOpen} showSwipeHandle>
         <DrawerContent className="[--drawer-content-max-height:calc(100dvh-1rem)] [&_[data-slot=drawer-content]]:overflow-hidden [&_button]:min-h-11 [&_textarea]:min-h-24">

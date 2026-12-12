@@ -504,7 +504,7 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                       type="button"
                       className="min-h-11"
                       disabled={
-                        publishing ||
+                        !canReview || reviewing || publishing ||
                         currentReview.status !== "publishable" ||
                         currentReview.changes.length === 0
                       }

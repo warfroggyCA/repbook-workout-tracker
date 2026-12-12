@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { getDb } from "@/db";
+import { BACKUP_DIGEST_HEADER } from "@/lib/backup-download";
+import { sha256Hex } from "@/services/snapshot-crypto";
 import { sensitiveResponse } from "@/lib/http-security";
 import { getRouteUser } from "@/lib/route-auth";
 import {
@@ -39,6 +41,7 @@ export async function GET(
     const { plaintext } = controlled.value;
     return sensitiveResponse(Buffer.from(plaintext), {
       headers: {
+        [BACKUP_DIGEST_HEADER]: sha256Hex(plaintext),
         "Content-Type": "application/json; charset=utf-8",
         "Content-Disposition": `attachment; filename="workout-tracker-snapshot-${parsed.data}.json"`,
       },
