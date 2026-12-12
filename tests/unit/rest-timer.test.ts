@@ -261,6 +261,19 @@ describe("durable rest timer", () => {
       vibration: "unavailable" as const,
       completion: "requested" as const,
     }));
+    const hidden = await deliverMissedRestCompletionCue(
+      storage,
+      { ownerId, sessionId },
+      generationId,
+      cue,
+      () => false,
+    );
+    expect(hidden).toMatchObject({
+      status: "unchanged",
+      cueOwned: false,
+      timer: { completionCueOutcome: { completion: "missed_while_away" } },
+    });
+    expect(cue).not.toHaveBeenCalled();
     const first = await deliverMissedRestCompletionCue(
       storage,
       { ownerId, sessionId },

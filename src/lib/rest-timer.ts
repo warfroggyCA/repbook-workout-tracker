@@ -456,6 +456,7 @@ export function deliverMissedRestCompletionCue(
   identity: RestTimerIdentity,
   expectedGenerationId: string,
   requestCue: () => RestCueOutcome,
+  canDeliver: () => boolean = () => true,
 ): Promise<RestTimerForegroundCompletionResult> {
   return withRestTimerLock(() => {
     let current: RestTimerRestoreResult;
@@ -477,7 +478,9 @@ export function deliverMissedRestCompletionCue(
     if (
       timer.phase !== "ready" ||
       timer.completionContext !== "while_away" ||
-      timer.completionCueOutcome?.completion !== "missed_while_away"
+      timer.completionCueOutcome?.completion !== "missed_while_away" ||
+      // Another tab may have held the lock until this page was hidden again.
+      !canDeliver()
     ) {
       return { status: "unchanged", timer, cueOwned: false } as const;
     }

@@ -39,7 +39,7 @@ type Props = {
   onResolveSkippedExercise?: () => void;
   onRestAdjust: (deltaSec: number) => void;
   onRestSkip: () => void;
-  onRestContinue: () => void;
+  onRestContinue: (() => void) | null;
   onAddNote: () => void;
   onFinish: () => void;
   finishReady?: boolean;
@@ -186,18 +186,22 @@ export function WorkoutStatusBar({
     ? timer?.generationId ?? null
     : null;
   const restConfirmationReadyAt = timerReady ? timer?.readyAt ?? null : null;
+  const completedWhileAway = timer?.completionContext === "while_away";
   useEffect(() => {
     if (
       restConfirmationGenerationId == null ||
-      restConfirmationReadyAt == null
+      restConfirmationReadyAt == null ||
+      onRestContinue == null
     ) return;
-    const remainingDuration = Math.max(
-      0,
-      restConfirmationReadyAt + REST_CONFIRMATION_DURATION_MS - Date.now(),
-    );
+    // A background expiry keeps its original deadline. Give the athlete
+    // the full confirmation window when the page becomes visible again.
+    const remainingDuration = completedWhileAway
+      ? REST_CONFIRMATION_DURATION_MS
+      : Math.max(0, restConfirmationReadyAt + REST_CONFIRMATION_DURATION_MS - Date.now());
     const timeout = window.setTimeout(onRestContinue, remainingDuration);
     return () => window.clearTimeout(timeout);
   }, [
+    completedWhileAway,
     onRestContinue,
     restConfirmationGenerationId,
     restConfirmationReadyAt,
