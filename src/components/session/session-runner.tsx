@@ -3103,10 +3103,16 @@ export function SessionRunner(server: SessionRunnerProps) {
     });
   }, []);
 
-  const ensureRestAudio = useCallback(async (preference: RestAlertPreference) => {
+  const ensureRestAudio = useCallback(async (
+    preference: RestAlertPreference,
+    { verifyProgress = false } = {},
+  ) => {
     if (!requestedRestCueChannels(preference).sound) return;
     const context = audioContextRef.current;
-    const running = await ensureRestAudioProgress(context);
+    // The restored timer and request path distinguish missing support from
+    // a supported device that still needs a user gesture.
+    if (!context) return;
+    const running = await ensureRestAudioProgress(context, { verifyProgress });
     if (audioContextRef.current !== context) return;
     audioCueBlockedRef.current = !running;
     setRestSoundState(running ? "requested" : "blocked");
@@ -3115,7 +3121,7 @@ export function SessionRunner(server: SessionRunnerProps) {
   useEffect(() => {
     const resumeAudio = () => {
       if (document.visibilityState === "visible") {
-        void ensureRestAudio(readRestAlertPreference(window.localStorage));
+        void ensureRestAudio(readRestAlertPreference(window.localStorage), { verifyProgress: true });
       } else {
         cancelRestTonePatterns(audioContextRef.current);
       }
@@ -3137,7 +3143,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     let disposed = false;
     const canDeliver = () => !disposed && document.visibilityState === "visible";
     void (async () => {
-      await ensureRestAudio(preference);
+      await ensureRestAudio(preference, { verifyProgress: true });
       if (!canDeliver()) return;
       const result = await deliverMissedRestCompletionCue(
         window.localStorage,
@@ -3195,7 +3201,7 @@ export function SessionRunner(server: SessionRunnerProps) {
       });
       try {
         if (foreground) {
-          await ensureRestAudio(preference);
+          await ensureRestAudio(preference, { verifyProgress: currentRemainingSec === 0 });
           if (disposed) return;
           if (document.visibilityState !== "visible") {
             await refreshRestTimer();
@@ -3233,7 +3239,9 @@ export function SessionRunner(server: SessionRunnerProps) {
               now,
               fallback,
               () => requestRestCue("complete", preference),
+              () => !disposed && document.visibilityState === "visible",
             );
+            if (disposed) return;
             if (result.status === "completed") {
               setTimer(result.timer);
             } else {
@@ -4000,33 +4008,40 @@ export function SessionRunner(server: SessionRunnerProps) {
     });
   }
 
-  function adjustRest(delta: number) {
+  async function adjustRest(delta: number) {
     if (!timer) return;
+    const tappedAt = Date.now();
     const preference = readRestAlertPreference(window.localStorage);
+    if (delta < 0) {
+      // Join any wake recovery. Only a tap that can finish this rest needs
+      // a fresh sample. The adjustment still uses the original tap time.
+      await ensureRestAudio(preference, {
+        verifyProgress: remainingRestSeconds(timer, tappedAt) <= -delta,
+      });
+      if (!runnerActiveRef.current) return;
+    }
     const fallback = restCueOutcome({
       preference,
       soundRequested: false,
       vibrationRequested: false,
     });
-    void adjustStoredRestTimer(
+    const result = await adjustStoredRestTimer(
       window.localStorage,
       { ownerId: props.ownerId, sessionId: props.sessionId },
       timer.generationId,
       delta,
-      Date.now(),
+      tappedAt,
       fallback,
       () => requestRestCue("complete", preference),
-    ).then(async (result) => {
-      if (
-        (result.status === "updated" || result.status === "completed") &&
-        result.timer
-      ) {
-        setTimer(result.timer);
-        setRestNow(Date.now());
-      } else if (result.status !== "unchanged") {
-        await refreshRestTimer();
-      }
-    });
+      () => runnerActiveRef.current && document.visibilityState === "visible",
+    );
+    if (!runnerActiveRef.current) return;
+    if (result.status === "updated" || result.status === "completed") {
+      setTimer(result.timer);
+      setRestNow(Date.now());
+    } else if (result.status !== "unchanged") {
+      await refreshRestTimer();
+    }
   }
   const contextualNoteScope: ContextualNoteScopeValue = (() => {
     const currentOccurrence = currentActionOccurrence;
@@ -6209,7 +6224,7 @@ export function SessionRunner(server: SessionRunnerProps) {
           onEnableRestSound={() => {
             primeRestCue();
             const preference = readRestAlertPreference(window.localStorage);
-            void ensureRestAudio(preference).then(() => {
+            void ensureRestAudio(preference, { verifyProgress: true }).then(() => {
               if (document.visibilityState === "visible") requestRestCue("10", preference);
             });
           }}

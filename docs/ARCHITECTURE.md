@@ -459,9 +459,10 @@ Rest alerts remain device-local. The ready state is compact and visually
 distinct, while sound and vibration reporting is limited to whether an alert
 was requested, blocked, or unavailable; the application never claims that a
 person heard or felt it.
-The foreground audio check samples the render clock as well as context state.
-A stalled running clock receives one bounded, shared suspend/resume attempt;
-failed recovery remains blocked until progress is observed. Tone nodes have a
+After an interruption, on return and before a completion alert, the app
+checks that the audio clock advances over a fresh interval. Overlapping checks
+share one time budget and one suspend/resume retry outside the timer lock.
+Failed recovery remains blocked until progress is observed. Tone nodes have a
 wall-time expiry and are disconnected when the page hides or a new set-log
 gesture begins, preventing an old queued alarm from playing on later recovery.
 The durable deadline and existing one-completion claim remain authoritative.
@@ -2417,10 +2418,13 @@ future-only Program publication, and historical protection remain authoritative.
 
 Rest sound uses the existing locally generated Web Audio tones. Suspended and
 interrupted contexts share one bounded resume operation, and cue claims wait
-for its result. A resolved resume only counts as usable when the context is
-running. The timer checks visibility and disposal again before consuming a cue;
-durable generation and milestone claims still prevent duplicate completion
-alarms. Blocked sound offers an explicit Enable and test sound gesture.
+for its result. A running context must also show clock progress. Each probe
+allows up to 600 ms for slow audio startup, within a shared 1.5 second budget.
+Natural completion and a reduction through zero check visibility inside the
+lock before claiming a cue. If the page hides during a reduction, the adjusted
+deadline stands. A timer that expired while away records the actual request
+outcome, including blocked, unavailable or visual only. The claim still prevents
+duplicate alarms. Blocked sound offers an explicit Enable and test sound gesture.
 Browser sound requests do not prove physical audibility or background delivery.
 
 Adding an extra set after a completed set starts the configured rest from the

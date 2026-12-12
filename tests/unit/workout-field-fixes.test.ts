@@ -88,6 +88,55 @@ function fakeAudio() {
 
 describe("foreground audio clock recovery", () => {
   afterEach(() => vi.useRealTimers());
+  it.each(["running", "interrupted"])("checks for new progress after wake from %s", async state => {
+    vi.useFakeTimers();
+    const { audio, context } = fakeAudio();
+    await ensureRestAudioProgress(context);
+    // Time advanced before suspension. It now stays stuck even after resume.
+    audio.currentTime = 4;
+    audio.state = state;
+    const first = ensureRestAudioProgress(context, { verifyProgress: true });
+    const overlap = ensureRestAudioProgress(context);
+    await vi.advanceTimersByTimeAsync(610);
+    expect(audio.suspend).toHaveBeenCalledTimes(1);
+    audio.currentTime += 0.03;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await first).toBe(true);
+    expect(await overlap).toBe(true);
+    expect(audio.resume).toHaveBeenCalledTimes(state === "running" ? 1 : 2);
+  });
+  it("accepts a healthy wake without restarting audio and fails closed if repair stalls", async () => {
+    vi.useFakeTimers();
+    const { audio, context } = fakeAudio();
+    const healthy = ensureRestAudioProgress(context, { verifyProgress: true });
+    await vi.advanceTimersByTimeAsync(50);
+    audio.currentTime = 1;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await healthy).toBe(true);
+    expect(audio.suspend).not.toHaveBeenCalled();
+    const stalled = ensureRestAudioProgress(context, { verifyProgress: true });
+    await vi.advanceTimersByTimeAsync(1250);
+    expect(await stalled).toBe(false);
+    expect(await ensureRestAudioProgress(context)).toBe(false);
+    expect(audio.suspend).toHaveBeenCalledTimes(1);
+  });
+  it("allows a delayed render start after resume without suspending healthy audio again", async () => {
+    vi.useFakeTimers();
+    const { audio, context } = fakeAudio();
+    audio.state = "suspended";
+    audio.resume.mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 380));
+      audio.state = "running";
+      audio.currentTime = 0.01;
+    });
+    const result = ensureRestAudioProgress(context, { verifyProgress: true });
+    await vi.advanceTimersByTimeAsync(830);
+    audio.currentTime = 0.06;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await result).toBe(true);
+    expect(audio.suspend).not.toHaveBeenCalled();
+    expect(audio.resume).toHaveBeenCalledTimes(1);
+  });
   it("detects a frozen running clock, resets once, and verifies progress", async () => {
     vi.useFakeTimers();
     const { audio, context } = fakeAudio();
@@ -109,7 +158,7 @@ describe("foreground audio clock recovery", () => {
     await ensureRestAudioProgress(context);
     await vi.advanceTimersByTimeAsync(800);
     const result = ensureRestAudioProgress(context);
-    await vi.advanceTimersByTimeAsync(200);
+    await vi.advanceTimersByTimeAsync(650);
     expect(await result).toBe(false);
     expect(await ensureRestAudioProgress(context)).toBe(false);
     audio.suspend = vi.fn(() => new Promise<void>(() => {}));

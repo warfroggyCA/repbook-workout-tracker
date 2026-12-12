@@ -700,7 +700,10 @@ test("keeps skip and replacement choices explicit through pending completion and
 
 async function installFeedbackAudio(page: Page) {
   await page.addInitScript(() => {
-    const state = { contexts: [] as Array<{ state: string }>, loudTones: 0 };
+    const state = {
+      contexts: [] as Array<{ state: string }>, loudTones: 0,
+      frozen: false, earlyTones: 0, repairs: 0,
+    };
     Object.assign(window, { feedbackAudio: state });
     class Audio {
       private clockState = "running";
@@ -713,6 +716,8 @@ async function installFeedbackAudio(page: Page) {
         this.resumedAt = performance.now();
       }
       get currentTime() {
+        // A new sample since hiding can still be a stopped audio clock.
+        if (state.frozen) return 1234;
         return this.elapsed + (this.state === "running" ? (performance.now() - this.resumedAt) / 1_000 : 0);
       }
       destination = {};
@@ -721,12 +726,22 @@ async function installFeedbackAudio(page: Page) {
         await new Promise((resolve) => setTimeout(resolve, 150));
         this.state = "running";
       }
-      async suspend() { this.state = "suspended"; }
+      async suspend() {
+        this.state = "suspended";
+        if (state.frozen) {
+          state.repairs += 1;
+          state.frozen = false;
+        }
+      }
       async close() { this.state = "closed"; }
       createGain() {
         return { gain: {
           setValueAtTime() {},
-          exponentialRampToValueAtTime(value: number) { if (value > 0.4) state.loudTones += 1; },
+          exponentialRampToValueAtTime(value: number) {
+            if (value <= 0.4) return;
+            state.loudTones += 1;
+            if (state.frozen) state.earlyTones += 1;
+          },
         }, connect() {}, disconnect() {} };
       }
       createOscillator() {
@@ -751,6 +766,7 @@ test("rest that expires in a hidden tab gives one completion on return", async (
   const deadline = await page.evaluate((key) => {
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
     document.dispatchEvent(new Event("visibilitychange"));
+    (window as unknown as { feedbackAudio: { frozen: boolean } }).feedbackAudio.frozen = true;
     // The tab kept running longer than the four-second confirmation window.
     const timer = JSON.parse(localStorage.getItem(key)!);
     timer.endsAt = Date.now() - 10_000;
@@ -778,6 +794,12 @@ test("rest that expires in a hidden tab gives one completion on return", async (
   await expect.poll(tones, { timeout: 3_000 }).toBe(8);
   await expect(rest).toContainText("Rest complete");
   await expect.poll(result).toEqual(["ready", deadline, "requested"]);
+  expect(await page.evaluate((key) => {
+    const { repairs, earlyTones } = (window as unknown as {
+      feedbackAudio: { repairs: number; earlyTones: number };
+    }).feedbackAudio;
+    return { repairs, earlyTones, sound: JSON.parse(localStorage.getItem(key)!).completionCueOutcome.sound };
+  }, timerKey)).toEqual({ repairs: 1, earlyTones: 0, sound: "requested" });
   await wake();
   await expect(rest).toHaveCount(0, { timeout: 6_000 });
   expect(await tones()).toBe(8);
@@ -846,7 +868,10 @@ test("workout feedback: direct RPE, immediate extra-set rest, and interrupted au
   await expect(squat.locator('[data-set-membership="extra"]')).toHaveCount(1);
   expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).endsAt, timerKey)).toBe(retained.endsAt);
   await page.evaluate((key) => {
-    const audio = (window as unknown as { feedbackAudio: { contexts: Array<{ state: string }>; loudTones: number } }).feedbackAudio;
+    const audio = (window as unknown as {
+      feedbackAudio: { contexts: Array<{ state: string }>; loudTones: number; frozen: boolean };
+    }).feedbackAudio;
+    audio.frozen = true;
     for (const context of audio.contexts) context.state = "interrupted";
     audio.loudTones = 0;
     const timer = JSON.parse(localStorage.getItem(key)!);
@@ -858,6 +883,12 @@ test("workout feedback: direct RPE, immediate extra-set rest, and interrupted au
   await expect.poll(() => page.evaluate(() =>
     (window as unknown as { feedbackAudio: { loudTones: number } }).feedbackAudio.loudTones,
   )).toBe(8);
+  expect(await page.evaluate(() => {
+    const { repairs, earlyTones } = (window as unknown as {
+      feedbackAudio: { repairs: number; earlyTones: number };
+    }).feedbackAudio;
+    return [repairs, earlyTones];
+  })).toEqual([1, 0]);
   await page.evaluate(() => {
     window.dispatchEvent(new Event("focus"));
     window.dispatchEvent(new Event("pageshow"));
