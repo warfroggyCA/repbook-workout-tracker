@@ -474,9 +474,14 @@ describe("active-workout disclosure ownership", () => {
       "utf8",
     );
     expect(source).toContain("exerciseDisclosureGenerationRef.current += 1");
-    expect(source.match(
-      /exerciseDisclosureGenerationRef\.current !== disclosureGeneration/g,
-    )).toHaveLength(3);
+    const [actions, form] = source.split("const currentSetFormId =");
+    const cancelled = /exerciseDisclosureGenerationRef\.current !== disclosureGeneration/g;
+    expect(actions.match(cancelled)).toHaveLength(3);
+    // A form that becomes available later must respect the same cancellation.
+    const recovery = form.slice(0, form.indexOf("const completionBlocker ="));
+    expect(recovery).toContain("previousCurrentActionIdRef.current !== currentActionId");
+    expect(recovery).toContain("manuallyScrolledActionRef.current === currentActionId");
+    expect(recovery.match(cancelled)).toHaveLength(1);
     expect(source).toContain(
       'active.dataset.testid === "active-log-set"',
     );
