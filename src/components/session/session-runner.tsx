@@ -1771,6 +1771,52 @@ export function SessionRunner(server: SessionRunnerProps) {
     restingWorkingSetTargetId,
   ]);
   useEffect(() => {
+    if (currentActionKind !== "working_set" || !restTimerHydrated ||
+        previousCurrentActionIdRef.current != null || window.location.hash ||
+        rehearsalOpen || skipRecoveryExerciseId != null || failedSetRecoverySignature) return;
+    const [navigation] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+    if (navigation?.type !== "reload" || new URL(navigation.name).pathname !== location.pathname) return;
+
+    // A reload can move the first field above the sticky title after the
+    // initial reveal. Correct that once, only while the entry owns focus.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stop = () => controller.abort();
+    const watchEntry = (event: FocusEvent) => {
+      const entry = event.target;
+      if (!(entry instanceof HTMLElement) || entry.id !== currentActionTargetId) return;
+      const input = entry.querySelector(".active-set-measures-grid input");
+      if (!input) return;
+      const title = document.querySelector('[data-testid="active-workout-sticky-summary"]');
+      const inset = title?.getBoundingClientRect().height ?? 0;
+      const observer = new IntersectionObserver(([field]) => {
+        if (signal.aborted || field.isIntersecting || field.boundingClientRect.bottom > inset) return;
+        stop();
+        if (document.activeElement === entry && !window.location.hash &&
+            manuallyScrolledActionRef.current !== currentActionId &&
+            input.getBoundingClientRect().bottom <= inset) {
+          revealWorkoutTarget(entry, "auto");
+        }
+      }, { rootMargin: `-${inset}px 0px 0px` });
+      signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+      entry.addEventListener("blur", stop, { signal });
+      observer.observe(input);
+    };
+    document.addEventListener("focusin", watchEntry, { signal, once: true });
+    for (const type of ["pointerdown", "touchstart", "wheel", "keydown", "pagehide", "hashchange"]) {
+      window.addEventListener(type, stop, { signal, capture: true, passive: true });
+    }
+    return stop;
+  }, [
+    currentActionId,
+    currentActionKind,
+    currentActionTargetId,
+    failedSetRecoverySignature,
+    rehearsalOpen,
+    restTimerHydrated,
+    skipRecoveryExerciseId,
+  ]);
+  useEffect(() => {
     if (rehearsalOpen || manuallyScrolledActionRef.current === currentActionId) return;
     const disclosureGeneration = exerciseDisclosureGenerationRef.current;
     const previousActionId = previousCurrentActionIdRef.current;
