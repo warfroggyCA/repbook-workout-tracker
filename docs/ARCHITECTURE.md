@@ -1811,6 +1811,11 @@ in storage until the server confirms abandonment. A rejection, lost response
 or timeout leaves them in place. A timed-out document requires a reload.
 The server distinguishes an idempotent already-abandoned retry from a workout
 completed elsewhere. The latter rejects abandonment and leaves copies intact.
+After a missing or negative reply the dialog retires the original confirmation.
+A link opens that exact workout in a fresh tab to check its current status.
+The authenticated session route shows the active workout or redirects to its
+History entry. The original tab retains its drafts. Checking never resubmits
+the discard or authorizes device cleanup.
 After confirmation, cleanup checks the original bytes again and will not
 overwrite concurrent changes. A write failure attempts to restore only
 unchanged writes from this operation. When cleanup cannot be confirmed, the
