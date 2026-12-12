@@ -272,6 +272,50 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
   await page.reload({ waitUntil: "networkidle" });
   await waitForEquipmentSelectionsToSettle(page);
   await expectComparison(2, 150);
+
+  // Resume without a fragment on a short phone. A smooth form reveal followed
+  // by another scroll can put both inputs above the sticky title in Safari.
+  await page.setViewportSize({ width: 390, height: 664 });
+  await page.goto("/today");
+  await waitForHydratedReactHandler(resume);
+  const reveals = await page.evaluateHandle(() => {
+    const original = window.scrollBy;
+    const calls: { dockReady: boolean; behavior: ScrollBehavior }[] = [];
+    window.scrollBy = new Proxy(original, {
+      apply(target, receiver, args) {
+        if (args[0]?.top && document.querySelector('[data-testid="current-set-entry"]')) {
+          calls.push({
+            dockReady: !!document.getElementById("workout-rest-status"),
+            behavior: args[0].behavior,
+          });
+        }
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    return () => {
+      window.scrollBy = original;
+      return calls;
+    };
+  });
+  await resume.click();
+  await expect(entry).toBeFocused();
+  await expect(dock).toBeVisible();
+  await expectComparison(2, 150);
+  expect(await reveals.evaluate((finish) => finish())).toEqual([
+    { dockReady: true, behavior: "auto" },
+  ]);
+  await reveals.dispose();
+  const visibleInputs = await entry.evaluate((element) => {
+    const top = document.querySelector('[data-testid="active-workout-sticky-summary"]')!.getBoundingClientRect().bottom;
+    const bottom = document.getElementById("workout-rest-status")!.getBoundingClientRect().top;
+    return [...element.querySelectorAll(".active-set-measures-grid input")].map((input) => {
+      const rect = input.getBoundingClientRect();
+      return rect.top >= top - 1 && rect.bottom <= bottom + 1;
+    });
+  });
+  expect(visibleInputs).toEqual([true, true]);
+  await page.setViewportSize(originalViewport);
+
   await page.getByRole("button", { name: "Full workout", exact: true }).click();
   await expectComparison(2, 150);
   await weight.fill("135");
