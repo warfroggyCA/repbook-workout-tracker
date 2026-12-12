@@ -291,6 +291,58 @@ describe("durable rest timer", () => {
     expect(cue).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["blocked", "blocked"],
+    ["unavailable", "unavailable"],
+    ["not_requested", "not_due"],
+  ] as const)("preserves the %s sound outcome without replaying the missed cue", async (sound, completion) => {
+    const storage = new MemoryStorage();
+    const identity = { ownerId, sessionId };
+    await writeRestTimer(storage, createRestTimer({ ...identity, generationId, now: 1_000, seconds: 1 })!);
+    await restoreAndPersistRestTimer(storage, identity, 3_000);
+    const outcome = { sound, vibration: "not_requested", completion } as const;
+    const request = vi.fn(() => outcome);
+    await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    const retry = await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    expect(retry).toMatchObject({
+      status: "unchanged", cueOwned: false, timer: { completionCueOutcome: outcome },
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not claim success or retry when the returning alert throws", async () => {
+    const storage = new MemoryStorage();
+    const identity = { ownerId, sessionId };
+    await writeRestTimer(storage, createRestTimer({ ...identity, generationId, now: 1_000, seconds: 1 })!);
+    await restoreAndPersistRestTimer(storage, identity, 3_000);
+    const request = vi.fn(() => { throw new Error("audio rejected"); });
+    await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    const retry = await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    expect(retry).toMatchObject({
+      status: "unchanged", cueOwned: false,
+      timer: { completionCueOutcome: { completion: "unavailable" } },
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a foreground deadline unclaimed if the page is hidden before the lock is acquired", async () => {
+    const storage = new MemoryStorage();
+    const identity = { ownerId, sessionId };
+    const timer = createRestTimer({ ...identity, generationId, now: 1_000, seconds: 1 })!;
+    await writeRestTimer(storage, timer);
+    const outcome = { sound: "blocked", vibration: "not_requested", completion: "blocked" } as const;
+    const request = vi.fn(() => outcome);
+    const hidden = await completeForegroundRestTimer(
+      storage, identity, generationId, 2_000, outcome, request, () => false,
+    );
+    expect(hidden).toMatchObject({ status: "unchanged", cueOwned: false, timer: { phase: "running" } });
+    expect(request).not.toHaveBeenCalled();
+    await restoreAndPersistRestTimer(storage, identity, 3_000);
+    const resumed = await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    expect(resumed.cueOwned).toBe(true);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects malformed, foreign, and internally inconsistent records", () => {
     expect(restoreRestTimer("not-json", { ownerId, sessionId }, 1_000).status).toBe("invalid");
     expect(restoreRestTimer(JSON.stringify({ version: 1 }), { ownerId, sessionId }, 1_000).status).toBe("invalid");
@@ -707,6 +759,25 @@ describe("durable rest timer", () => {
         },
       },
     });
+  });
+
+  it("keeps a tap through zero and defers the chime if the page hides during recovery", async () => {
+    const storage = new MemoryStorage();
+    const identity = { ownerId, sessionId };
+    await writeRestTimer(storage, createRestTimer({ ...identity, generationId, now: 1_000, seconds: 10 })!);
+    const outcome = { sound: "requested", vibration: "not_requested", completion: "requested" } as const;
+    const request = vi.fn(() => outcome);
+    const result = await adjustStoredRestTimer(
+      storage, identity, generationId, -15, 2_000, outcome, request, () => false,
+    );
+    expect(result).toMatchObject({
+      status: "updated", cueOwned: false,
+      timer: { phase: "ready", endsAt: 2_000, readyAt: 2_000, completionContext: "while_away" },
+    });
+    expect(request).not.toHaveBeenCalled();
+    await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    await deliverMissedRestCompletionCue(storage, identity, generationId, request);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("adjusts through zero without ever storing an expired running timer", async () => {

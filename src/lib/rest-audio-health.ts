@@ -2,54 +2,78 @@ import { cancelRestTonePatterns, resumeRestAudioContext } from "@/lib/rest-alert
 
 const samples = new WeakMap<AudioContext, { audioTime: number; sampledAt: number }>();
 const unhealthy = new WeakSet<AudioContext>();
-const repairs = new WeakMap<AudioContext, Promise<boolean>>();
+const checks = new WeakMap<AudioContext, Promise<boolean>>();
 
-/** Check the render clock as well as state. Some WebKit interruptions leave
- * state=running with a frozen currentTime. No sample proves audibility.
- */
-export async function ensureRestAudioProgress(context: AudioContext | null) {
-  if (!context || context.state === "closed") return false;
-  const pending = repairs.get(context);
-  if (pending) return pending;
-  if (context.state !== "running") {
-    samples.delete(context);
-    cancelRestTonePatterns(context);
-    return resumeRestAudioContext(context);
+async function clockAdvances(context: AudioContext, expired: () => boolean) {
+  // A real resume can report running several hundred milliseconds before
+  // rendering starts. Return on the first advance instead of sleeping for the
+  // full startup allowance or repeatedly restarting a slow output device.
+  const before = context.currentTime;
+  const pollMs = 50;
+  const startupMs = 600;
+  for (let elapsed = 0; elapsed < startupMs; elapsed += pollMs) {
+    await new Promise<void>(resolve => setTimeout(resolve, pollMs));
+    if (expired() || context.state !== "running") return false;
+    if (context.currentTime > before) return true;
   }
+  return false;
+}
+
+/** A clock that moved before the page went to sleep can still be frozen on
+ * return. Verify a fresh interval after resume and before spending the one
+ * completion cue. Ordinary countdown ticks can use the prior sample.
+ */
+export async function ensureRestAudioProgress(
+  context: AudioContext | null,
+  { verifyProgress = false } = {},
+) {
+  if (!context || context.state === "closed") return false;
+  const pending = checks.get(context);
+  if (pending) return pending;
   const now = performance.now();
   const sample = samples.get(context);
-  if (!sample || context.currentTime !== sample.audioTime) {
+  const interrupted = context.state !== "running";
+  const unchanged = sample && context.currentTime === sample.audioTime;
+  const stalled = unchanged && now - sample.sampledAt >= 750;
+  if (!interrupted && !verifyProgress && !stalled) {
+    if (unchanged) return !unhealthy.has(context);
     unhealthy.delete(context);
     samples.set(context, { audioTime: context.currentTime, sampledAt: now });
     return true;
   }
-  if (now - sample.sampledAt < 750) return !unhealthy.has(context);
 
-  unhealthy.add(context);
-  cancelRestTonePatterns(context);
   let expired = false;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const repair = Promise.race([
+  const check = Promise.race([
     (async () => {
+      if (interrupted) {
+        cancelRestTonePatterns(context);
+        if (!await resumeRestAudioContext(context) || expired) return false;
+      }
+      if (interrupted || verifyProgress || !stalled) {
+        if (await clockAdvances(context, () => expired)) return true;
+        if (expired || context.state === "closed") return false;
+      }
+      // Keep the retry and the clock checks inside one shared time budget.
+      cancelRestTonePatterns(context);
       await context.suspend();
       if (expired) return false;
       const resumed = await resumeRestAudioContext(context);
-      if (expired || !resumed) return false;
-      const before = context.currentTime;
-      await new Promise<void>(resolve => setTimeout(resolve, 150));
-      const advancing = !expired && context.state === "running" && context.currentTime > before;
-      if (advancing) unhealthy.delete(context);
-      return advancing;
+      if (!resumed || expired) return false;
+      return clockAdvances(context, () => expired);
     })(),
     new Promise<boolean>(resolve => {
       timeout = setTimeout(() => { expired = true; resolve(false); }, 1500);
     }),
-  ]).catch(() => false).finally(() => {
+  ]).catch(() => false).then(advancing => {
     expired = true;
     clearTimeout(timeout);
+    if (advancing) unhealthy.delete(context);
+    else unhealthy.add(context);
     samples.set(context, { audioTime: context.currentTime, sampledAt: performance.now() });
-    repairs.delete(context);
+    checks.delete(context);
+    return advancing;
   });
-  repairs.set(context, repair);
-  return repair;
+  checks.set(context, check);
+  return check;
 }

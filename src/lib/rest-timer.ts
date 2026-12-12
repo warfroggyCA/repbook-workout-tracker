@@ -307,6 +307,14 @@ export function remainingRestSeconds(timer: DurableRestTimer, now: number) {
     : 0;
 }
 
+function completeWhileAway(timer: DurableRestTimer) {
+  return completeRestTimer(timer, timer.endsAt, "while_away", {
+    sound: "not_requested",
+    vibration: "not_requested",
+    completion: "missed_while_away",
+  });
+}
+
 export function restoreRestTimer(
   raw: string | null,
   identity: RestTimerIdentity,
@@ -318,11 +326,7 @@ export function restoreRestTimer(
   if (value.phase === "running" && now >= value.endsAt) {
     return {
       status: "restored",
-      timer: completeRestTimer(value, value.endsAt, "while_away", {
-        sound: "not_requested",
-        vibration: "not_requested",
-        completion: "missed_while_away",
-      }),
+      timer: completeWhileAway(value),
     };
   }
   return { status: "restored", timer: value };
@@ -491,7 +495,9 @@ export function deliverMissedRestCompletionCue(
       completionCueOutcome: {
         sound: "not_requested",
         vibration: "not_requested",
-        completion: "requested",
+        // Claim before any browser side effect. A throw or failed final write
+        // cannot confirm a request and must not allow another tab to replay it.
+        completion: "unavailable",
       },
     };
     const claim = writeRestTimerCasUnlocked(storage, identity, timer, claimed);
@@ -502,8 +508,8 @@ export function deliverMissedRestCompletionCue(
     let outcome = claimed.completionCueOutcome!;
     try {
       const requested = requestCue();
-      if (isCueOutcome(requested)) {
-        outcome = { ...requested, completion: "requested" };
+      if (isCueOutcome(requested) && requested.completion !== "missed_while_away") {
+        outcome = requested;
       }
     } catch {
       // The durable claim prevents duplicate resume alarms after a failure.
@@ -956,6 +962,7 @@ export function completeForegroundRestTimer(
   now: number,
   fallbackOutcome: RestCueOutcome,
   requestCue: () => RestCueOutcome,
+  canDeliver: () => boolean = () => true,
 ): Promise<RestTimerForegroundCompletionResult> {
   return withRestTimerLock(() => {
     if (
@@ -982,7 +989,8 @@ export function completeForegroundRestTimer(
     if (
       current.timer.phase !== "running" ||
       now < current.timer.endsAt ||
-      current.timer.attemptedMilestones.includes("complete")
+      current.timer.attemptedMilestones.includes("complete") ||
+      !canDeliver()
     ) {
       return {
         status: "unchanged",
@@ -1013,6 +1021,7 @@ export function adjustStoredRestTimer(
   now: number,
   fallbackOutcome: RestCueOutcome,
   requestCompletionCue: () => RestCueOutcome,
+  canDeliver: () => boolean = () => true,
 ): Promise<RestTimerStoredAdjustmentResult> {
   return withRestTimerLock(() => {
     let raw: string | null;
@@ -1037,16 +1046,14 @@ export function adjustStoredRestTimer(
         cueOwned: false,
       } as const;
     }
-    if (adjusted.endsAt > now) {
-      const result = writeRestTimerCasUnlocked(
-        storage,
-        identity,
-        current.timer,
-        adjusted,
-      );
-      return result.status === "updated"
-        ? { ...result, cueOwned: false } as const
-        : { ...result, cueOwned: false } as const;
+    if (adjusted.endsAt > now || !canDeliver()) {
+      // If the page hid during recovery, keep the tap and let the first
+      // visible tab claim its cue. Save the new deadline and phase together.
+      const next = adjusted.endsAt > now
+        ? adjusted
+        : completeWhileAway({ ...current.timer, endsAt: adjusted.endsAt });
+      const result = writeRestTimerCasUnlocked(storage, identity, current.timer, next);
+      return { ...result, cueOwned: false } as const;
     }
     if (!isCueOutcome(fallbackOutcome)) {
       return { status: "invalid", timer: null, cueOwned: false } as const;
