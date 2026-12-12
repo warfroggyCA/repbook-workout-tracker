@@ -466,7 +466,13 @@ test("Resume stays under the pointer while the saved text size loads", async ({ 
     const press = await resume.evaluate(async (target) => {
       // WebKit can defer document.fonts.ready until deferred scripts load.
       const { fontSize, fontWeight, fontFamily } = getComputedStyle(target);
-      await document.fonts.load(`${fontWeight} ${fontSize} ${fontFamily}`, "Resume workout");
+      // Loading the whole stack also requires optional local fallbacks such as Arial.
+      const [primaryFamily] = fontFamily.split(",");
+      const faces = await document.fonts.load(
+        `${fontWeight} ${fontSize} ${primaryFamily}`,
+        "Resume workout",
+      );
+      if (faces.length === 0) throw new Error("Resume did not match the app font.");
       const { x, y, width, height } = target.getBoundingClientRect();
       return { x: x + width / 2, y: y + height / 2, size: getComputedStyle(document.documentElement).fontSize };
     });
@@ -482,6 +488,6 @@ test("Resume stays under the pointer while the saved text size loads", async ({ 
     await expect(page).toHaveURL(href!);
   } finally {
     release();
-    await page.unroute(chunks);
+    await page.unrouteAll({ behavior: "wait" });
   }
 });
