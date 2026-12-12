@@ -3169,6 +3169,40 @@ function SetEffortInput({ draft, setDraft }: {
   </div>;
 }
 
+// WebKit can move the caret after focus during a tap. Select on the
+// first click instead, while keyboard focus can select immediately.
+function MeasureInput({
+  suggested, onFocus, onBlur, ...props
+}: React.ComponentProps<typeof Input> & { suggested: boolean }) {
+  const firstTap = useRef(false);
+  const canReplace = suggested && !props.readOnly;
+  return (
+    <Input
+      {...props}
+      onPointerDown={({ currentTarget }) => {
+        firstTap.current = currentTarget !== currentTarget.ownerDocument.activeElement;
+      }}
+      onPointerCancel={() => { firstTap.current = false; }}
+      onFocus={(event) => {
+        onFocus?.(event);
+        if (canReplace && !firstTap.current) event.currentTarget.select();
+      }}
+      onClick={(event) => {
+        const input = event.currentTarget;
+        if (firstTap.current && canReplace && !event.shiftKey &&
+            input.selectionStart === input.selectionEnd) {
+          input.select();
+        }
+        firstTap.current = false;
+      }}
+      onBlur={(event) => {
+        firstTap.current = false;
+        onBlur?.(event);
+      }}
+    />
+  );
+}
+
 function SetEntry({
   metricType,
   supported,
@@ -3224,10 +3258,13 @@ function SetEntry({
   function measureProps(field: EntryMeasure) {
     const text = draft.entryText?.[field];
     const invalid = visibleError(field) != null;
+    // Steppers also mark the field as edited, with an undefined text buffer.
+    const suggested = draft[field] != null && !Object.hasOwn(draft.entryText ?? {}, field);
     return {
       value: text ?? draft[field] ?? "",
       "aria-invalid": invalid || undefined,
       "aria-describedby": invalid ? `${entryErrorId}-${field}` : undefined,
+      suggested,
       onFocus: () => setEditing(field),
       onBlur: () => setEditing(null),
       onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -3488,7 +3525,7 @@ function SetEntry({
                 <Minus className="size-4" />
               </Button>
               <div className="relative min-w-0 flex-1">
-                <Input
+                <MeasureInput
                   id={weightInputId}
                   readOnly={weightSetup === "checking"}
                   aria-label={weightLabel ?? "Weight"}
@@ -3559,7 +3596,7 @@ function SetEntry({
             <Minus className="size-4" />
           </Button>
           <div className="relative min-w-0 flex-1">
-            <Input
+            <MeasureInput
               aria-label="Reps"
               inputMode="numeric"
               className={cn(
@@ -3605,7 +3642,7 @@ function SetEntry({
               Distance
             </label>
             <div className="relative">
-              <Input
+              <MeasureInput
                 id={distanceInputId}
                 aria-label="Distance in kilometres"
                 inputMode="decimal"
@@ -3624,7 +3661,7 @@ function SetEntry({
               {metricType === "weight_duration_per_side" ? "Seconds per side — both sides completed" : `Duration ${metricType === "distance_duration" ? "(optional)" : ""}`}
             </label>
             <div className="relative">
-              <Input
+              <MeasureInput
                 id={durationInputId}
                 aria-label={metricType === "weight_duration_per_side" ? "Seconds per side — both sides completed" : "Duration in seconds"}
                 inputMode="numeric"

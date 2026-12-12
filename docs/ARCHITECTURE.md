@@ -464,11 +464,15 @@ wall-time expiry and are disconnected when the page hides or a new set-log
 gesture begins, preventing an old queued alarm from playing on later recovery.
 The durable deadline and existing one-completion claim remain authoritative.
 
-Active-set entry keeps weight, reps and common RPE choices direct. Complete
-form/safety notes and previous-performance evidence remain available through
-labelled disclosures; active blocking, pain and save-recovery notices remain
-outside them. Superset membership is labelled once per exercise header and the
-next-exercise line uses the same immutable occurrence projection.
+Active-set entry keeps weight, reps and common RPE choices direct. Focusing a
+suggested measurement selects it for replacement. Later taps can place the
+cursor. Typing or using the step buttons marks that field as edited, so
+returning to it preserves normal cursor placement. Selection alone never
+changes the draft. Complete form/safety notes and previous-performance
+evidence remain available through labelled disclosures. Active blocking,
+pain and save-recovery notices remain outside them. Superset membership is
+labelled once per exercise header and the next-exercise line uses the same
+immutable occurrence projection.
 At enlarged text sizes, revealing the current action prioritizes its measured
 inputs and the fixed Log control; secondary history can require scrolling.
 
