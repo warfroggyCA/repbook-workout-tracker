@@ -1779,7 +1779,9 @@ Sound-enabled foreground timers use a local audible tick at 10 and each
 remaining second, followed by a stronger multi-second finish alarm.
 Visibility changes, page restoration, focus, and active-workout rehydration
 reconcile the absolute deadline immediately. Resume during the final seconds
-does not replay missed ticks; resume after expiry claims at most one final cue.
+does not replay missed ticks. If rest expires while the page is hidden, the
+original deadline stays intact. On return the app shows the four-second
+confirmation and claims at most one completion cue across tabs.
 While a running timer is visible, a feature-detected Screen Wake Lock is
 requested, reacquired after revocation or visibility return, and released on
 completion, cancellation, or unmount. Wake Lock rejection never changes timer

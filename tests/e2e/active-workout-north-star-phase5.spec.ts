@@ -698,7 +698,7 @@ test("keeps skip and replacement choices explicit through pending completion and
   })).toBeVisible();
 });
 
-test("workout feedback: direct RPE, immediate extra-set rest, and interrupted audio recovery", async ({ page }, testInfo) => {
+async function installFeedbackAudio(page: Page) {
   await page.addInitScript(() => {
     const state = { contexts: [] as Array<{ state: string }>, loudTones: 0 };
     Object.assign(window, { feedbackAudio: state });
@@ -735,6 +735,59 @@ test("workout feedback: direct RPE, immediate extra-set rest, and interrupted au
     }
     Object.assign(window, { AudioContext: Audio });
   });
+}
+
+test("rest that expires in a hidden tab gives one completion on return", async ({ page }) => {
+  await installFeedbackAudio(page);
+  await signInAndStartDayA(page);
+  await page.getByTestId("active-log-set").click();
+  await expect(page.locator('[data-set-row-state="saved"]')).toHaveCount(1);
+  const rest = page.getByTestId("rest-cockpit");
+  await expect(rest).toHaveAttribute("data-rest-phase", "running");
+  const timerKey = "workout-tracker:rest-timer:v1";
+  const tones = () => page.evaluate(() =>
+    (window as unknown as { feedbackAudio: { loudTones: number } }).feedbackAudio.loudTones,
+  );
+  const deadline = await page.evaluate((key) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    // The tab kept running longer than the four-second confirmation window.
+    const timer = JSON.parse(localStorage.getItem(key)!);
+    timer.endsAt = Date.now() - 10_000;
+    timer.startedAt = timer.endsAt - timer.totalSec * 1_000;
+    timer.revision += 1;
+    localStorage.setItem(key, JSON.stringify(timer));
+    window.dispatchEvent(new Event("workout-rest-timer-change"));
+    return timer.endsAt;
+  }, timerKey);
+  const result = () => page.evaluate((key) => {
+    const timer = JSON.parse(localStorage.getItem(key)!);
+    return [timer.phase, timer.readyAt, timer.completionCueOutcome?.completion];
+  }, timerKey);
+  await expect.poll(result).toEqual(["ready", deadline, "missed_while_away"]);
+  await expect(rest).toHaveAttribute("data-rest-phase", "ready");
+  expect(await tones()).toBe(0);
+
+  const wake = () => page.evaluate(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await wake();
+  await expect.poll(tones, { timeout: 3_000 }).toBe(8);
+  await expect(rest).toContainText("Rest complete");
+  await expect.poll(result).toEqual(["ready", deadline, "requested"]);
+  await wake();
+  await expect(rest).toHaveCount(0, { timeout: 6_000 });
+  expect(await tones()).toBe(8);
+  expect(await result()).toEqual(["continued", deadline, "requested"]);
+  await expect(page.locator('[data-set-row-state="saved"]')).toHaveCount(1);
+  await discardWorkout(page);
+});
+
+test("workout feedback: direct RPE, immediate extra-set rest, and interrupted audio recovery", async ({ page }, testInfo) => {
+  await installFeedbackAudio(page);
   await signInAndStartDayA(page);
   const name = await currentExerciseName(page);
   const current = page.getByTestId("current-set-entry");

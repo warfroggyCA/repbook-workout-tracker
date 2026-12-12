@@ -662,6 +662,17 @@ function isEditingWorkoutField() {
     document.activeElement.matches("input, textarea, select, [contenteditable='true']");
 }
 
+function subscribeToRestVisibility(listener: () => void) {
+  document.addEventListener("visibilitychange", listener);
+  window.addEventListener("pageshow", listener);
+  window.addEventListener("focus", listener);
+  return () => {
+    document.removeEventListener("visibilitychange", listener);
+    window.removeEventListener("pageshow", listener);
+    window.removeEventListener("focus", listener);
+  };
+}
+
 function subscribeToConnectivity(listener: () => void) {
   window.addEventListener("online", listener);
   window.addEventListener("offline", listener);
@@ -737,6 +748,11 @@ export function SessionRunner(server: SessionRunnerProps) {
     incrementals: equipmentRead.incrementals,
     rehearsalSource: equipmentRead.rehearsalSource,
   } : server;
+  const pageVisible = useSyncExternalStore(
+    subscribeToRestVisibility,
+    () => document.visibilityState === "visible",
+    () => false,
+  );
   const restAlertPreference = useSyncExternalStore(
     subscribeToRestAlertPreference,
     () => readRestAlertPreference(window.localStorage),
@@ -2950,10 +2966,11 @@ export function SessionRunner(server: SessionRunnerProps) {
     void transitionRestTimer(timer.generationId, "end");
   }, [timer, transitionRestTimer]);
 
+  const restGenerationId = timer?.generationId;
   const continueRest = useCallback(() => {
-    if (!timer) return;
-    void transitionRestTimer(timer.generationId, "continue");
-  }, [timer, transitionRestTimer]);
+    if (!restGenerationId) return;
+    void transitionRestTimer(restGenerationId, "continue");
+  }, [restGenerationId, transitionRestTimer]);
 
   const requestRestCue = useCallback((
     milestone: RestCueMilestone,
@@ -3057,14 +3074,7 @@ export function SessionRunner(server: SessionRunnerProps) {
         cancelRestTonePatterns(audioContextRef.current);
       }
     };
-    document.addEventListener("visibilitychange", resumeAudio);
-    window.addEventListener("pageshow", resumeAudio);
-    window.addEventListener("focus", resumeAudio);
-    return () => {
-      document.removeEventListener("visibilitychange", resumeAudio);
-      window.removeEventListener("pageshow", resumeAudio);
-      window.removeEventListener("focus", resumeAudio);
-    };
+    return subscribeToRestVisibility(resumeAudio);
   }, [ensureRestAudio]);
 
   useEffect(() => {
@@ -3073,26 +3083,29 @@ export function SessionRunner(server: SessionRunnerProps) {
       timer.phase !== "ready" ||
       timer.completionContext !== "while_away" ||
       timer.completionCueOutcome?.completion !== "missed_while_away" ||
-      document.visibilityState !== "visible"
+      !pageVisible
     ) {
       return;
     }
     const preference = readRestAlertPreference(window.localStorage);
     let disposed = false;
+    const canDeliver = () => !disposed && document.visibilityState === "visible";
     void (async () => {
       await ensureRestAudio(preference);
-      if (disposed || document.visibilityState !== "visible") return;
+      if (!canDeliver()) return;
       const result = await deliverMissedRestCompletionCue(
         window.localStorage,
         { ownerId: props.ownerId, sessionId: props.sessionId },
         timer.generationId,
         () => requestRestCue("complete", preference),
+        canDeliver,
       );
-      if (result.timer) setTimer(result.timer);
+      if (result.timer && canDeliver()) setTimer(result.timer);
     })();
     return () => { disposed = true; };
   }, [
     ensureRestAudio,
+    pageVisible,
     props.ownerId,
     props.sessionId,
     requestRestCue,
@@ -6259,7 +6272,11 @@ export function SessionRunner(server: SessionRunnerProps) {
           onResolveSkippedExercise={revealSkippedExerciseRecovery}
           onRestAdjust={adjustRest}
           onRestSkip={skipRest}
-          onRestContinue={continueRest}
+          onRestContinue={
+            timer?.completionContext === "while_away" && !pageVisible
+              ? null
+              : continueRest
+          }
           onAddNote={openContextualNoteComposer}
           onFinish={() => setFinishOpen(true)}
           finishReady={guidance.currentAction == null && !finishBlocked}
