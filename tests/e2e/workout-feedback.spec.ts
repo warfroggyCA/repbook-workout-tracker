@@ -309,7 +309,7 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
     { dockReady: true, behavior: "auto" },
   ]);
   await reveals.dispose();
-  const visibleInputs = await entry.evaluate((element) => {
+  const visibleInputs = () => entry.evaluate((element) => {
     const top = document.querySelector('[data-testid="active-workout-sticky-summary"]')!.getBoundingClientRect().bottom;
     const bottom = document.getElementById("workout-rest-status")!.getBoundingClientRect().top;
     return [...element.querySelectorAll(".active-set-measures-grid input")].map((input) => {
@@ -317,7 +317,36 @@ test("shared pulley, inline preparation, corrected sets and manual scrolling", a
       return rect.top >= top - 1 && rect.bottom <= bottom + 1;
     });
   });
-  expect(visibleInputs).toEqual([true, true]);
+  expect(await visibleInputs()).toEqual([true, true]);
+
+  // An unfragmented reload can restore the old page offset after the set
+  // has received focus. Simulate that jump without a touch or a key press.
+  const restoreLowerPosition = () => entry.evaluate((element) => {
+    const inputs = element.querySelectorAll(".active-set-measures-grid input");
+    const sticky = document.querySelector('[data-testid="active-workout-sticky-summary"]')!;
+    const top = inputs[1].getBoundingClientRect().bottom - sticky.getBoundingClientRect().bottom;
+    window.scrollBy({ top, behavior: "instant" });
+    return inputs[0].getBoundingClientRect().bottom <= sticky.getBoundingClientRect().bottom;
+  });
+  await weight.focus();
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(entry).toBeFocused();
+  expect(new URL(page.url()).hash).toBe("");
+  await expectComparison(2, 150);
+  expect(await restoreLowerPosition()).toBe(true);
+  await expect.poll(visibleInputs, { timeout: 3000 }).toEqual([true, true]);
+  await expect(entry).toBeFocused();
+
+  // On a fresh reload a deliberate scroll owns the page, even if the set
+  // still has focus. Give the browser time to deliver its scroll events.
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(entry).toBeFocused();
+  await entry.dispatchEvent("wheel", { deltaY: 300 });
+  expect(await restoreLowerPosition()).toBe(true);
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }));
+  expect(await visibleInputs()).toEqual([false, false]);
   await page.setViewportSize(originalViewport);
 
   await page.getByRole("button", { name: "Full workout", exact: true }).click();

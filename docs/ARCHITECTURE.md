@@ -2510,6 +2510,11 @@ is restored and the status bar is mounted. A newly available set form can
 recover focus for an action already shown. It must not start a competing scroll
 during initial entry or an action change.
 
+On a direct reload without a destination fragment, the focused working set can
+correct its position once if the first field disappears above the sticky title
+after the initial reveal. This correction never moves focus. Changing focus,
+interacting with the page or navigating away ends the check.
+
 Manual touch or wheel scrolling cancels pending automatic reveals for the current
 action. Height-only viewport resize only reveals an actual focused editing control.
 Explicit text-size changes and viewport width changes preserve the focused action.
