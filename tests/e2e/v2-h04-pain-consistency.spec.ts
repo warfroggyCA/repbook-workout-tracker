@@ -21,9 +21,15 @@ async function signIn(page: Page) {
 
 test("keeps pain, no-issue, exception identity, and proposals consistent", async ({
   browserName,
-  page,
+  page: authPage,
 }) => {
-  await signIn(page);
+  await signIn(authPage);
+
+  // Setup prefetches can outlive sign-in on WebKit. As in the History
+  // fixture, observe the workout from its first request on a fresh page.
+  const page = await authPage.context().newPage();
+  await installNextDevelopmentRefreshControl(page);
+  await authPage.close();
   const pageErrors = observeGauntletPageErrors(
     page,
     browserName,
