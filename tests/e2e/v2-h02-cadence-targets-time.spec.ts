@@ -135,7 +135,25 @@ test("keeps calendar cadence and planned-set outcomes separate and trustworthy",
   await expect(page.getByText(/2 working sets/)).toBeVisible();
   await expect(page.getByText("Target comparison unavailable", { exact: true })).toHaveCount(1);
   await expect(page.getByText(/^(At target|Below target|Above target|Target comparison unavailable)$/)).toHaveCount(1);
-  if (narrowMobile) await expectNoHorizontalOverflow(page);
+  if (narrowMobile) {
+    await expectNoHorizontalOverflow(page);
+    // The page can fit while the target badge pushes a set outside its own card.
+    const set = page.locator(`#performed-set-${V2_H02_IDS.unsupportedTargetSet}`);
+    const measurement = set.getByText("100 lb × 8 reps", { exact: true });
+    const comparison = set.getByText("Target comparison unavailable", { exact: true });
+    await expect(measurement).toBeVisible();
+    await expect(comparison).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    expect(await measurement.evaluate((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return range.getClientRects().length;
+    })).toBe(1);
+    expect(await set.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await comparison.evaluate((node) =>
+      node.scrollWidth <= node.clientWidth + 1 && node.scrollHeight <= node.clientHeight + 1,
+    )).toBe(true);
+  }
 
   await page.goto("/coach");
   await applyEnlargedText(page, narrowMobile);
