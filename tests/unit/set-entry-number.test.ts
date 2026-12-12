@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { entryMeasureError, parseEntryMeasure } from "@/lib/set-entry-number";
 
 describe("active set measurements", () => {
+  it.each([
+    ["weight", "2000", "2000,01", "Enter a weight of 2,000 or less."],
+    ["reps", "100", "101", "Enter 100 reps or fewer."],
+    ["distanceKm", "10000", "10000.1", "Enter a distance of 10,000 km or less."],
+    ["durationSeconds", "604800", "604801", "Enter a duration of 604,800 seconds or less."],
+  ] as const)("checks the %s limit without rounding or clamping the edit", (field, limit, over, message) => {
+    expect(parseEntryMeasure(field, limit)).toBe(Number(limit));
+    expect(entryMeasureError(field, limit)).toBeNull();
+    expect(parseEntryMeasure(field, over)).toBeNull();
+    expect(entryMeasureError(field, over)).toBe(message);
+    // A stepper or suggested value may have no text buffer.
+    expect(entryMeasureError(field, undefined, Number(limit))).toBeNull();
+    expect(entryMeasureError(field, undefined, Number(limit) + 1)).toBe(message);
+  });
+
   it.each(["weight", "distanceKm"] as const)("keeps decimal %s edits separate from malformed input", field => {
     expect(parseEntryMeasure(field, "92.5")).toBe(92.5);
     expect(parseEntryMeasure(field, "92,5")).toBe(92.5);
