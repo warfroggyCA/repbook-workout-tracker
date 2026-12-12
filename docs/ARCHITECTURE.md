@@ -2494,6 +2494,11 @@ classification, with the existing ephemeral 24-hour retention and no raw text.
 
 ### Active workout scrolling and shared pulley capability
 
+On Resume, the current action positions the working set once the rest timer
+is restored and the status bar is mounted. A newly available set form can
+recover focus for an action already shown. It must not start a competing scroll
+during initial entry or an action change.
+
 Manual touch or wheel scrolling cancels pending automatic reveals for the current
 action. Height-only viewport resize only reveals an actual focused editing control.
 Explicit text-size changes and viewport width changes preserve the focused action.

@@ -1796,6 +1796,9 @@ export function SessionRunner(server: SessionRunnerProps) {
       previousActionId == null &&
       currentActionSessionExerciseId != null &&
       lastConsumedWorkoutHashRef.current == null;
+    // The rest timer determines both the current action and the height of
+    // its dock. Measure the initial set only once that dock has mounted.
+    if (reconcileInitialCurrentAction && currentActionKind === "working_set" && !restTimerHydrated) return;
     if (
       !reconcileStaleHash &&
       !reconcileInitialCurrentAction &&
@@ -1919,6 +1922,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     currentActionTargetId,
     failedSetRecoverySignature,
     occurrences,
+    restTimerHydrated,
     restingWorkingSetTargetId,
     skipRecoveryExerciseId,
   ]);
@@ -4276,12 +4280,17 @@ export function SessionRunner(server: SessionRunnerProps) {
         )
       : null;
   useEffect(() => {
+    // Only recover focus when a form becomes available for an action
+    // already shown. The action effect owns initial entry and transitions.
     if (
       currentSetFormId == null ||
-      failedSetRecoverySignature !== ""
+      failedSetRecoverySignature !== "" ||
+      previousCurrentActionIdRef.current !== currentActionId ||
+      manuallyScrolledActionRef.current === currentActionId
     ) return;
-    let focusFrame = 0;
-    focusFrame = window.requestAnimationFrame(() => {
+    const disclosureGeneration = exerciseDisclosureGenerationRef.current;
+    const focusFrame = window.requestAnimationFrame(() => {
+      if (exerciseDisclosureGenerationRef.current !== disclosureGeneration) return;
       const active = document.activeElement;
       const transitionOwnsFocus =
         active == null ||
@@ -4307,6 +4316,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     });
     return () => window.cancelAnimationFrame(focusFrame);
   }, [
+    currentActionId,
     currentActionTargetId,
     currentSetFormId,
     failedSetRecoverySignature,
