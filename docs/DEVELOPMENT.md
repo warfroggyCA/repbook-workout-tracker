@@ -1084,6 +1084,14 @@ The PostgreSQL integration suite rejects a companion receipt to prove
 both writes roll back. Test only on an empty, isolated database.
 Check the fallback reader before enabling restore or permanent deletion.
 
+For mixed workout histories, run
+`npx vitest run tests/unit/snapshot-legacy-completion.test.ts tests/unit/snapshots-db.test.ts --maxWorkers=2`.
+Both restore scopes must preserve existing legacy audit entries, including
+those without a remaining workout. Check that modifying an entry, mixing
+it with a versioned receipt or dropping the exact Finish hash blocks recovery.
+After a successful restore, repeat the original Finish and a changed request
+to check that only the original request is recognized as a retry.
+
 ### AI brief and loaded-time recovery checks
 
 Run the focused report/copy, HTTP route, digest integration, and exercise-card
