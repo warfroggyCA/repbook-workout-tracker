@@ -1308,6 +1308,26 @@ describe("verified off-database snapshots", () => {
         completionReason: "time_limit_reached",
         finishCommandHash: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
+      // Earlier writers recorded either no cause or only the original timing.
+      // Neither form proves a versioned Finish, even when the workout survives.
+      const timingOnly = {
+        activeDurationSemanticsVersion: 1,
+        activeDurationBasis: "wall_clock_no_stale_signal",
+        activeDurationSeconds: 1800,
+        wallClockElapsedSeconds: 1800,
+      };
+      const causes = scope === "history" ? [timingOnly, null] : [null, timingOnly];
+      const historical = await db.insert(auditLogs).values(
+        [sessionId, crypto.randomUUID()].map((entityId, index) => ({
+          userId,
+          actorType: "user" as const,
+          action: "session.complete",
+          entityType: "workout_session",
+          entityId,
+          summary: "Completed a previous workout",
+          causeRef: causes[index],
+        })),
+      ).returning();
       const captured = await captureUserSnapshot(
         db,
         userId,
@@ -1315,6 +1335,44 @@ describe("verified off-database snapshots", () => {
         "reporting-finish-receipt",
       );
       expect(() => validateSnapshotPayload(captured, userId)).not.toThrow();
+      for (const cause of [
+        null,
+        timingOnly,
+        { ...timingOnly, finishCommandHash: null },
+      ]) {
+        const stripped = structuredClone(captured);
+        const events = stripped.tables.audit_logs as Array<Record<string, unknown>>;
+        const event = events.find(row => row.id === receipt?.id)!;
+        event.cause_ref = cause;
+        expect(() => validateSnapshotPayload(stripped, userId)).toThrow(/finish-command/);
+      }
+      for (const change of [
+        { entity_id: null },
+        { entity_type: "other" },
+        { id: receipt!.id },
+      ]) {
+        const invalid = structuredClone(captured);
+        const audits = invalid.tables.audit_logs as Array<Record<string, unknown>>;
+        Object.assign(audits.find(row => row.id === historical[1].id)!, change);
+        expect(() => validateSnapshotPayload(invalid, userId)).toThrow(/finish-command/);
+      }
+      const mixed = structuredClone(captured);
+      const events = mixed.tables.audit_logs as Array<Record<string, unknown>>;
+      const original = events.find(row => row.id === receipt?.id)!;
+      events.push({ ...original, id: crypto.randomUUID(), cause_ref: null });
+      expect(() => validateSnapshotPayload(mixed, userId)).toThrow(/finish-command/);
+      for (const cause of [
+        {},
+        { ...timingOnly, completionReason: null },
+        { ...timingOnly, activeDurationSeconds: 1801 },
+        { ...timingOnly, wallClockElapsedSeconds: -1 },
+        { ...timingOnly, activeDurationBasis: "interruption_unknown" },
+      ]) {
+        const invalid = structuredClone(captured);
+        const audits = invalid.tables.audit_logs as Array<Record<string, unknown>>;
+        audits.find(row => row.id === historical[0].id)!.cause_ref = cause;
+        expect(() => validateSnapshotPayload(invalid, userId)).toThrow(/finish-command/);
+      }
       const missingReceipt = structuredClone(captured);
       missingReceipt.tables.audit_logs = (
         missingReceipt.tables.audit_logs as Array<Record<string, unknown>>
@@ -1399,6 +1457,13 @@ describe("verified off-database snapshots", () => {
         { store, keyring, appVersion: "reporting-schema-35" },
       );
       expect(restored).toMatchObject({ ok: true, scope });
+      for (const audit of historical) {
+        expect(await db.query.auditLogs.findFirst({
+          where: eq(auditLogs.id, audit.id),
+        })).toEqual(audit);
+      }
+      const again = await captureUserSnapshot(db, userId, new Date(), "after-restore");
+      expect(() => validateSnapshotPayload(again, userId)).not.toThrow();
       expect(
         await db.query.auditLogs.findFirst({
           where: and(

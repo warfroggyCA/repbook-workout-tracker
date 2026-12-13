@@ -1,5 +1,11 @@
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
+import {
+  ACTIVE_WORKOUT_DURATION_BASES,
+  ACTIVE_WORKOUT_DURATION_SEMANTICS_VERSION,
+  ACTIVE_WORKOUT_REVIEW_THRESHOLD_SECONDS,
+  MAX_ACTIVE_WORKOUT_DURATION_SECONDS,
+} from "@/lib/workout-duration-quality";
 import { canonicalJson, sha256Hex } from "@/services/snapshot-crypto";
 
 type Row = Record<string, unknown>;
@@ -12,6 +18,56 @@ export class SnapshotReceiptConflict extends Error {
   constructor() {
     super("This copy conflicts with saved workout details. Choose a backup made after the workout was finished or corrected.");
   }
+}
+
+// Older Finish events are immutable audit history, not replayable commands.
+// Timing is the observation at Finish and can predate later corrections.
+const historicalTiming = z.strictObject({
+  activeDurationSemanticsVersion: z.literal(ACTIVE_WORKOUT_DURATION_SEMANTICS_VERSION),
+  activeDurationBasis: z.enum(ACTIVE_WORKOUT_DURATION_BASES),
+  activeDurationSeconds: z.number().int().min(0).max(MAX_ACTIVE_WORKOUT_DURATION_SECONDS).nullable(),
+  wallClockElapsedSeconds: z.number().int().min(0).max(2_147_483_647),
+}).refine(({ activeDurationBasis: basis, activeDurationSeconds: active, wallClockElapsedSeconds: wall }) => {
+  if (basis === "interruption_unknown") return active === null;
+  if (basis === "owner_reported") return active !== null && active <= wall;
+  return active === wall && wall <= ACTIVE_WORKOUT_REVIEW_THRESHOLD_SECONDS;
+});
+
+const completionId = uuid.lowercase();
+const auditTime = z.iso.datetime({ offset: true });
+
+export function hasCompletionAuditIdentity(
+  audit: Row, owner: string,
+): audit is Row & { id: string; entity_id: string } {
+  return audit.action === "session.complete" && audit.actor_type === "user" &&
+    audit.entity_type === "workout_session" && audit.user_id === owner &&
+    completionId.safeParse(audit.id).success && completionId.safeParse(audit.entity_id).success;
+}
+
+export function isHistoricalCompletionAudit(
+  audit: Row, owner: string,
+): audit is Row & { id: string; entity_id: string; created_at: string } {
+  return hasCompletionAuditIdentity(audit, owner) &&
+    auditTime.safeParse(audit.created_at).success && typeof audit.summary === "string" &&
+    audit.idempotency_key === null &&
+    (audit.cause_ref === null || historicalTiming.safeParse(audit.cause_ref).success);
+}
+
+// PostgreSQL can render one instant in different connection time zones.
+function historicalAuditIdentity(row: Row & { created_at: string }) {
+  const fraction = row.created_at.match(/\.(\d+)/)?.[1] ?? "";
+  const instant = Date.parse(row.created_at);
+  if (!Number.isFinite(instant)) throw new SnapshotReceiptConflict();
+  return canonicalJson({
+    ...row,
+    created_at: [instant, fraction.slice(3).replace(/0+$/, "")],
+  });
+}
+
+export function isUnversionedCompletion(workout: Row, owner: string) {
+  return workout.user_id === owner && workout.status === "completed" &&
+    workout.completion_semantics_version === null &&
+    workout.completion_state === null && workout.completion_reason === null;
 }
 
 const deletion = z.object({
@@ -155,6 +211,7 @@ export function retainedWorkoutCheck(
 export function retainedHashesForRestore(input: {
   owner: string;
   currentAudits: Row[];
+  sourceAudits: Row[];
   currentVersionIds: Set<string>;
   currentWorkoutIds: Set<string>;
   desiredWorkouts: Row[];
@@ -162,7 +219,22 @@ export function retainedHashesForRestore(input: {
   versionId: (audit: Row) => string | null;
   timingActions: ReadonlySet<string>;
 }) {
-  const desiredWorkouts = new Set(input.desiredWorkouts.map(row => row.id));
+  // Migration 0084 only merges versioned Finish receipts. An unversioned
+  // event must already exist unchanged at the destination. Do not import one,
+  // use it to justify deletion, or attach it to a different workout state.
+  const existing = new Map(input.currentAudits.map(row => [row.id, row]));
+  const preserved = new Set<string>();
+  for (const row of input.sourceAudits) {
+    if (!isHistoricalCompletionAudit(row, input.owner)) continue;
+    const original = existing.get(row.id);
+    if (!original || !isHistoricalCompletionAudit(original, input.owner) ||
+        historicalAuditIdentity(original) !== historicalAuditIdentity(row) ||
+        preserved.has(row.id)) {
+      throw new SnapshotReceiptConflict();
+    }
+    preserved.add(row.id);
+  }
+  const desiredWorkouts = new Map(input.desiredWorkouts.map(row => [row.id, row]));
   const desiredAudits = new Set(input.desiredAudits.map(row => row.id));
   const previous = restoreProofs(input.currentAudits, input.owner);
   const hashes: string[] = [];
@@ -170,6 +242,16 @@ export function retainedHashesForRestore(input: {
     const timing = input.timingActions.has(String(audit.action));
     if (audit.entity_type !== "workout_session" ||
         (!timing && audit.action !== "session.complete")) continue;
+    if (isHistoricalCompletionAudit(audit, input.owner)) {
+      const desired = desiredWorkouts.get(audit.entity_id);
+      const reattaching = desired && !input.currentWorkoutIds.has(audit.entity_id);
+      if (desiredAudits.has(audit.id) ||
+          (desired && !isUnversionedCompletion(desired, input.owner)) ||
+          (reattaching && !preserved.has(audit.id))) {
+        throw new SnapshotReceiptConflict();
+      }
+      continue;
+    }
     const version = timing ? input.versionId(audit) : null;
     const versionPresent = version !== null && input.currentVersionIds.has(version);
     if (desiredWorkouts.has(audit.entity_id)) {

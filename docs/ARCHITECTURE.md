@@ -2174,6 +2174,14 @@ and do not manufacture an active-Finish receipt. The migration does not add a
 new table or reinterpret an older workout that has no versioned completion
 tuple.
 
+Earlier Finish events may have a null cause or only the four original duration
+fields. A restore can keep such an event only when the same owner already has
+the identical audit entry. The corresponding workout must be absent or
+completed with an explicitly unversioned outcome. A detached event can only
+rejoin a workout when the source contains the matching event. Neither form
+is replayable or serves as proof of a versioned Finish, deletion or correction.
+Missing, duplicated or conflicting versioned receipts still block recovery.
+
 The prescribed-counting writer is deliberately conservative. It freezes
 `not_applicable` only when a current Program Start or accepted compiler proposal
 proves a non-unilateral loaded or assisted repetition prescription. Older rows,

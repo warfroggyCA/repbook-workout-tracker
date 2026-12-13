@@ -4,6 +4,9 @@ import type { Db } from "@/db";
 import { assertSnapshotWorkoutCalendars } from "@/services/workout-calendar-guard";
 import {
   SnapshotReceiptConflict,
+  hasCompletionAuditIdentity,
+  isHistoricalCompletionAudit,
+  isUnversionedCompletion,
   retainedWorkoutCheck,
   retainedHashesForRestore,
   restoreWithRetainedWorkouts,
@@ -859,15 +862,15 @@ function validateFinishCommandReceipts(
       session,
     ]),
   );
+  const owner = String(rows(payload, "users")[0]?.id);
+  const finishIds = new Set<string>();
   const completionAuditsBySessionId = new Map<string, SnapshotRow[]>();
   for (const audit of rows(payload, "audit_logs")) {
-    if (
-      audit.action !== "session.complete" ||
-      audit.entity_type !== "workout_session" ||
-      typeof audit.entity_id !== "string"
-    ) {
-      continue;
+    if (audit.action !== "session.complete") continue;
+    if (!hasCompletionAuditIdentity(audit, owner) || finishIds.has(audit.id)) {
+      throw new Error("Snapshot finish-command audit identity is invalid or duplicated.");
     }
+    finishIds.add(audit.id);
     completionAuditsBySessionId.set(audit.entity_id, [
       ...(completionAuditsBySessionId.get(audit.entity_id) ?? []),
       audit,
@@ -890,6 +893,10 @@ function validateFinishCommandReceipts(
   for (const [sessionId, receipts] of completionAuditsBySessionId) {
     const session = sessionsById.get(sessionId);
     const receipt = receipts[0];
+    // Count all events first. A second, hashless event must never shadow a
+    // versioned receipt. Unattached old events cannot authorize any action.
+    if (receipts.length === 1 && isHistoricalCompletionAudit(receipt, owner) &&
+        (!session || isUnversionedCompletion(session, owner))) continue;
     const cause =
       receipt?.cause_ref &&
       typeof receipt.cause_ref === "object" &&
@@ -4169,6 +4176,7 @@ function buildPlan(
   const retainedAuditHashes = retainedHashesForRestore({
     owner: userId,
     currentAudits: rows(currentPayload, "audit_logs"),
+    sourceAudits: rows(sourcePayload, "audit_logs"),
     currentVersionIds: idSet(currentPayload, "record_versions"),
     currentWorkoutIds: idSet(currentPayload, "workout_sessions"),
     desiredWorkouts: desired.workout_sessions,
