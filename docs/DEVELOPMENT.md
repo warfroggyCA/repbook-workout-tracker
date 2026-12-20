@@ -1257,6 +1257,21 @@ pending save. This uses the smoke suite's disposable server on port 3101.
 Run it separately from the baseline smoke suite. Auto-Lock and Low Power
 Mode still need a physical iPhone.
 
+### Check exercise grouping in practice mode
+
+Run `npm run test:e2e:workout-rehearsal` after building. The last case
+uses only the disposable practice Program. It checks the three-to-four
+exercise threshold, changes the selection, groups seven of eight exercises,
+and verifies an unconfirmed publication fails before publishing the sample
+draft with confirmation. Each browser needs a fresh fixture.
+
+The editor asks for confirmation when grouping four or more exercises.
+The review shows ordered members, rounds and rest for changed groups.
+A changed group of four or more requires a fresh confirmation for the
+reviewed draft. Older reviews of large groups require a new check.
+Explicit standalone instructions in grouped exercise notes trigger an
+advisory in Edit and Review. The check never rewrites notes or membership.
+
 ### Preview a shorter workout
 
 Run `npx vitest run tests/unit/workout-rehearsal tests/unit/active-set-drafts`

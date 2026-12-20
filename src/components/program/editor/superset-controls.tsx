@@ -1,7 +1,8 @@
 "use client";
 
 import { Check, Plus } from "lucide-react";
-import { memo } from "react";
+import { LARGE_GROUP_SIZE } from "@/lib/program-group-review";
+import { memo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   addSupersetGroup,
@@ -12,6 +13,7 @@ import type { ProgramDocumentDayV3 } from "@/lib/program-document";
 
 export const SupersetControls = memo(function SupersetControls({
   day,
+  exerciseById,
   dayIndex,
   pairingDayId,
   pairingSlotIds,
@@ -20,6 +22,7 @@ export const SupersetControls = memo(function SupersetControls({
   updateDay,
 }: {
   day: ProgramDocumentDayV3;
+  exerciseById: ReadonlyMap<string, { name: string }>;
   dayIndex: number;
   pairingDayId: string | null;
   pairingSlotIds: string[];
@@ -30,6 +33,11 @@ export const SupersetControls = memo(function SupersetControls({
     updater: (day: ProgramDocumentDayV3) => ProgramDocumentDayV3,
   ) => void;
 }) {
+  const [approval, setApproval] = useState<{ day: ProgramDocumentDayV3; selection: string[] } | null>(null);
+  const members = day.exercises.filter(slot => !slot.supersetKey && pairingSlotIds.includes(slot.lineageId));
+  const large = members.length >= LARGE_GROUP_SIZE;
+  const approved = approval?.day === day && approval.selection === pairingSlotIds;
+  const canGroup = members.length >= 2 && members.length === pairingSlotIds.length && (!large || approved);
   return (
     <>
       {pairingDayId !== day.lineageId && (
@@ -55,11 +63,29 @@ export const SupersetControls = memo(function SupersetControls({
           <p className="mt-1 text-sm text-muted-foreground">
             {pairingSlotIds.length} selected
           </p>
+          {large && (
+            <div className="mt-3 space-y-2 text-sm [overflow-wrap:anywhere]">
+              <p className="font-semibold">Large group · {members.length} exercises</p>
+              <ol className="list-inside list-decimal">
+                {members.map(member => <li key={member.lineageId}>{exerciseById.get(member.exerciseId)?.name ?? "Unavailable exercise"}</li>)}
+              </ol>
+              <p>{members[0].sets} {members[0].sets === 1 ? "round" : "rounds"} · 0s between exercises · 90s after each round</p>
+              {members.some(member => member.sets !== members[0].sets) && (
+                <p>Set counts will change. Notes on removed sets will be lost from this draft.</p>
+              )}
+              <label className="flex min-h-11 items-center gap-3 font-medium">
+                <input type="checkbox" className="size-5 shrink-0" checked={approved}
+                  onChange={event => setApproval(event.target.checked ? { day, selection: pairingSlotIds } : null)} />
+                Group all {members.length} exercises together
+              </label>
+            </div>
+          )}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button
               type="button"
-              disabled={pairingSlotIds.length < 2}
+              disabled={!canGroup}
               onClick={() => {
+                if (!canGroup) return;
                 const key = crypto.randomUUID();
                 updateDay(dayIndex, (current) => {
                   const plannedRounds = current.exercises.find((slot) =>

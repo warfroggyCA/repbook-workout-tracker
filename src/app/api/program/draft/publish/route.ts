@@ -15,6 +15,7 @@ import { createAutomaticSafetySnapshot } from "@/services/snapshots";
 const schema = z.object({
   draftId: z.string().uuid(),
   expectedRevision: z.number().int().min(1),
+  confirmedLargeGroups: z.boolean().optional(),
   reviewHash: z.string().regex(/^[0-9a-f]{64}$/),
 });
 

@@ -10,6 +10,7 @@ import {
   resizeProgramSlotSets,
   updateProgramDayWarmupOverview,
 } from "@/lib/program-editor-client";
+import { hasStandaloneInstruction } from "@/lib/program-group-review";
 import { reviewProgramDocuments } from "@/services/program-documents";
 
 const ids = {
@@ -411,6 +412,11 @@ describe("Program review trust contract", () => {
     next.days[0].exercises[2].supersetKey = ids.firstGroup;
 
     const review = reviewProgramDocuments(base, next, 7, exerciseContext);
+    const groupChanges = review.changes.filter(change => change.kind === "grouping");
+    expect(groupChanges).toHaveLength(2);
+    expect(groupChanges[0].before).toContain("1. Synthetic Press");
+    expect(groupChanges[0].after).toContain("1. Synthetic Row");
+    expect(groupChanges[0].largeGroup).toBe(false);
     const pressDetails = review.changes.find(
       (change) => change.path === `slots.${ids.slot}.details`,
     );
@@ -435,6 +441,47 @@ describe("Program review trust contract", () => {
     expect(formatProgramReviewValue(pressDetails?.after)).not.toContain(
       ids.secondGroup,
     );
+  });
+
+  it("discloses an entire group, changes in timing and removal without rewriting notes", () => {
+    const base = prepareProgramDocumentForEditing(legacyProgram(), () => "Synthetic Press");
+    const next = structuredClone(base);
+    const day = next.days[0];
+    day.supersets = [{
+      key: ids.firstGroup, name: "Circuit", structureStatus: "canonical", plannedRounds: 3,
+      restBetweenMembersSec: 15, restBetweenRoundsSec: 70, restAfterRoundSec: 70,
+    }];
+    day.exercises = [ids.slot, ids.rowSlot, ids.replacementSlot, ids.fourthSlot].map((lineageId, i) => ({
+      ...day.exercises[0], lineageId, exerciseId: Object.keys(exerciseContext.exercises)[i],
+      groupMemberOrderIdx: i, supersetKey: ids.firstGroup,
+      notes: i === 1 ? "Use straight sets only." : null,
+    }));
+    const initial = reviewProgramDocuments(base, next, 2, exerciseContext);
+    const change = initial.changes.find(item => item.kind === "grouping")!;
+    expect(change.largeGroup).toBe(true);
+    expect(change.after).toContain("4 exercises · 3 rounds");
+    expect(change.after).toContain("15s between exercises · 70s after each round");
+    expect(change.after).toContain("4. Synthetic Curl");
+    expect(initial.cautions.join(" ")).toContain("Synthetic Row is grouped");
+    expect(day.exercises[1].notes).toBe("Use straight sets only.");
+    const edited = structuredClone(next);
+    edited.days[0].supersets[0].restBetweenMembersSec = 25;
+    const timing = reviewProgramDocuments(next, edited, 3, exerciseContext);
+    expect(timing.changes.find(item => item.kind === "grouping")?.after).toContain("25s between exercises");
+    const removed = reviewProgramDocuments(next, base, 4, exerciseContext);
+    expect(removed.changes.find(item => item.kind === "grouping")).toMatchObject({
+      before: change.after, after: "Group removed", largeGroup: false,
+    });
+    expect(removed.cautions.join(" ")).not.toContain("is grouped");
+    expect(reviewProgramDocuments(next, next, 5, exerciseContext).changes).toEqual([]);
+  });
+
+  it("keeps the note check limited to explicit separate work", () => {
+    expect(hasStandaloneInstruction("Stand-alone set.")).toBe(true);
+    expect(hasStandaloneInstruction("Do not superset this.")).toBe(true);
+    expect(hasStandaloneInstruction("Not a standalone exercise.")).toBe(false);
+    expect(hasStandaloneInstruction("Pair with the row.")).toBe(false);
+    expect(hasStandaloneInstruction(null)).toBe(false);
   });
 
   it("does not call automatic preparation a deliberate change", () => {

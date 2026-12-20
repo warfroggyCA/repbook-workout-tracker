@@ -1,5 +1,6 @@
 "use client";
 
+import { hasStandaloneInstruction } from "@/lib/program-group-review";
 import { ArrowDown, ArrowUp, Check, CircleAlert, LoaderCircle, Trash2 } from "lucide-react";
 import { memo, useState } from "react";
 import { ExercisePicker } from "@/components/exercises/exercise-picker";
@@ -594,6 +595,7 @@ export const DayEditor = memo(function DayEditor({ editor, canReview = false }: 
                         </p>
                       </div>
                       <SupersetControls
+                        exerciseById={exerciseById}
                         day={day}
                         dayIndex={dayIndex}
                         pairingDayId={pairingDayId}
@@ -815,6 +817,11 @@ export const DayEditor = memo(function DayEditor({ editor, canReview = false }: 
                               </Button>
                             </div>
                           </details>
+                        )}
+                        {pairing && hasStandaloneInstruction(slot.notes) && (
+                          <p className="rounded-lg border p-3 text-sm font-medium [overflow-wrap:anywhere]" role="status">
+                            {exerciseById.get(slot.exerciseId)?.name ?? "This exercise"} is grouped but its notes suggest doing it separately. Check the notes or remove the pairing.
+                          </p>
                         )}
                         {pairingDayId === day.lineageId &&
                           slot.supersetKey == null && (
