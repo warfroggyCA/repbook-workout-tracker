@@ -185,3 +185,25 @@ describe("active workout starting weights after equipment changes", () => {
     })).toEqual({ status: "unavailable" });
   });
 });
+
+it("requires the actual same-workout handheld measurement and no pending setup", () => {
+  const slot = { ...exercise, metricType: "weight_reps" as const, loadType: "dumbbell", loadSemantics: "per_implement" };
+  const set = {
+    ...first, metricType: slot.metricType, performedExerciseId: slot.exerciseId,
+    performedSemanticsVersion: 1, performedLoadType: slot.loadType, performedLoadSemantics: slot.loadSemantics,
+    equipmentSnapshotId: null, loadEntryMeaning: "legacy_unknown",
+  };
+  function matches(patch: Partial<typeof set>, waiting = false) {
+    return mergeSessionOutboxSets([{ ...slot, sets: [{ ...set, ...patch }] }], [], {}, {
+      equipmentSetups: {}, loadMeanings: {}, comparisonUnavailable: { [slot.id]: waiting },
+    })[0].sets[0].matchesCurrentSetup;
+  }
+  expect(matches({})).toBe(true);
+  expect(matches({}, true)).toBe(false);
+  expect(matches({ performedExerciseId: "substitute" })).toBe(false);
+  expect(matches({ performedLoadType: "kettlebell" })).toBe(false);
+  expect(matches({ performedLoadSemantics: "total" })).toBe(false);
+  expect(matches({ performedSemanticsVersion: undefined })).toBe(false);
+  expect(matches({ loadEntryMeaning: "total_system" })).toBe(false);
+  expect(matches({ saveState: "failed" })).toBe(false);
+});

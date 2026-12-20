@@ -4,6 +4,7 @@ import type {
   SessionOccurrenceData,
 } from "@/components/session/types";
 import {
+  confirmableHandheldWeight,
   resolvePreviousSetComparison,
   resolveSetStartingLoad,
   resolveSetStartingReps,
@@ -230,6 +231,60 @@ describe("set starting load preview", () => {
     expect(resolveSetStartingLoad({ ...input, exercise: {
       ...comparable, targetLoad: 100, targetLoadUnit: null,
     }, occurrence: occurrence() })).toEqual({ status: "unavailable" });
+  });
+
+  it("uses per-implement evidence only with a unique position and an unchanged convention", () => {
+    const { comparable, previous, first } = previousWorkout();
+    const handheld = {
+      ...previous,
+      semantics: { ...previous.semantics, loadEntryMeaning: null, snapshotFreeHandheld: true },
+    };
+    const input = {
+      exercise: { ...comparable, previousComparable: handheld },
+      setNumber: 1, unit: "lb" as const, loadEntryMeaning: null,
+    };
+    expect(resolveSetStartingLoad(input)).toMatchObject({ source: "Previous comparable set", weight: 20 });
+    expect(resolveSetStartingLoad({ ...input, comparisonTemporarilyUnavailable: true })).toEqual({ status: "loading" });
+    expect(resolveSetStartingLoad({ ...input, loadEntryMeaning: "total_system" })).toEqual({ status: "unavailable" });
+    for (const sets of [
+      [first, { ...first, setId: "other" }], [{ ...first, setNo: 2 }],
+      [{ ...first, hasPainOrLimitation: true }], [{ ...first, hasPainOrLimitation: undefined }],
+    ]) {
+      expect(resolveSetStartingLoad({ ...input, exercise: {
+        ...comparable, previousComparable: { ...handheld, sets },
+      } })).toEqual({ status: "unavailable" });
+    }
+    expect(resolveSetStartingLoad({
+      ...input, exercise: { ...input.exercise, targetLoad: 15, targetLoadUnit: "lb" },
+    })).toMatchObject({ source: "Program target", weight: 15 });
+  });
+
+  it("limits confirmed reuse to an eligible, valid, same-unit reference and never auto-fills it", () => {
+    const { comparable, previous } = previousWorkout();
+    const recorded = {
+      ...previous.source, setNo: 2, weight: 20, weightUnit: "lb" as const, reps: 8, canConfirmPerImplement: true,
+    };
+    const prior = {
+      status: "unavailable", reason: "no_comparable_history", currentSessionExerciseId: comparable.id,
+      message: "Previous comparable set unavailable.", previousRecorded: recorded,
+    } as const;
+    const input = {
+      exercise: { ...comparable, previousComparable: prior },
+      setNumber: 1, unit: "lb" as const, loadEntryMeaning: null,
+    };
+    expect(resolveSetStartingLoad(input)).toEqual({ status: "unavailable" });
+    const comparison = resolvePreviousSetComparison(input);
+    expect(confirmableHandheldWeight(comparison, "lb")).toBe(20);
+    expect(confirmableHandheldWeight(comparison, "kg")).toBeNull();
+    for (const patch of [
+      { weight: NaN }, { weight: 0 }, { weight: 3000 }, { weightUnit: null },
+      { reps: null }, { canConfirmPerImplement: false },
+    ]) {
+      const changed = resolvePreviousSetComparison({ ...input, exercise: {
+        ...comparable, previousComparable: { ...prior, previousRecorded: { ...recorded, ...patch } },
+      } });
+      expect(confirmableHandheldWeight(changed, "lb")).toBeNull();
+    }
   });
 
   it("drops the earlier in-workout weight after a setup change", () => {

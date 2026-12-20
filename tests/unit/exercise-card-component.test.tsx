@@ -1084,8 +1084,27 @@ describe("ExerciseCard", () => {
     expect(inline).toContain("45 kg × 7 reps");
     expect(html).toContain("Why this weight?");
     expect(html).toContain("From set 1 last time");
+    expect(html).toContain("Suggested ");
+    expect(html).toContain("8 reps · top of plan range");
     expect(html.match(/data-testid="active-set-commit-form"/g)).toHaveLength(1);
     expect(html).not.toContain('data-testid="inline-log-set"');
+  });
+
+  it("shows the actual group pause and does not claim membership from a stray key", () => {
+    const { current, card } = comparableCard();
+    const member = { ...current, supersetKey: "training", restSec: 90 };
+    const stale = renderToStaticMarkup(cloneElement(card, { exercise: member }));
+    expect(stale).toContain("Pairing details unavailable");
+    expect(stale).not.toContain("Part of a superset");
+    const grouped = renderToStaticMarkup(cloneElement(card, {
+      exercise: member, groupContext: { name: "Practice group", memberOrder: 1, memberCount: 3 },
+      activeOccurrence: workingOccurrenceFor(member, 0, {
+        groupSnapshotId: "practice", groupRound: 1, groupMemberOrderIdx: 0, plannedRestSec: 0,
+      }),
+    }));
+    expect(grouped).toContain("Part of a superset");
+    expect(grouped).toContain("No rest after this set");
+    expect(grouped).not.toContain("1 min 30 sec rest");
   });
 
   it("keeps a limited effort visible without copying its load into a blank set", () => {

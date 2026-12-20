@@ -1234,6 +1234,23 @@ attempts in the stale document, and one saved set with the original key, load,
 unit and reps after reloading. Check the database separately. This rehearsal
 does not establish installed-device acceptance.
 
+### Practice with disposable workouts
+
+Run `npm run build` and then `npm run workout:practice` from this checkout.
+Open [the local sign-in screen](http://127.0.0.1:4397/sign-in) in a fresh
+private browser window. Choose **Dev login** with the prefilled example
+address. Check the **Practice mode** banner and select **Resume workout**.
+Use sample entries only. This runs the actual logger on loopback with a
+fresh PGlite database, temporary snapshots and AI disabled. Stop with
+Ctrl+C to discard the server data. Close the private window to discard
+device queues and timers before another run.
+
+The fixture includes a known weight per dumbbell and an older weight with
+no recorded convention. Verify the first fills a blank target, the second
+requires confirmation and neither changes the Program. The browser suite
+also logs a later exercise offline and checks its next set through save,
+rest, reload and continuation.
+
 ### Preview a shorter workout
 
 Run `npx vitest run tests/unit/workout-rehearsal tests/unit/active-set-drafts`
@@ -1242,7 +1259,8 @@ Each browser uses a fresh, local workout with reviewed priorities and enough
 plates for the sample loads. Today labels the plan separately from the
 editable weight that Resume can recall from the same set. The test
 compares canonical snapshot digests and browser storage, exercises offline
-drafts and verifies that a second tab changing rest invalidates the preview.
+drafts and verifies that a pending save settles with the preview open.
+A second tab changing rest requires a refresh that keeps the time budget.
 The digest is available only to an authenticated user in the guarded disposable
 fixture. The workout demo uses a fixed synthetic email. The prefill also
 requires the exact local test database, the single example account and the

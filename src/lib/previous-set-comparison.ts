@@ -72,6 +72,11 @@ function completeSemantics(
   );
 }
 
+export function isHandheldPerImplement(loadType: string | null, loadSemantics: string | null, metric: string | null) {
+  return metric === "weight_reps" && loadSemantics === "per_implement" &&
+    (loadType === "dumbbell" || loadType === "kettlebell");
+}
+
 function metricUsesNumericLoad(metricType: PerformedMetricType) {
   return metricType === "weight_reps" || metricType === "assisted_reps";
 }
@@ -104,6 +109,8 @@ export function areComparableLoadUnits(
  * not use display names, Program slots, or mutable catalog metadata.
  */
 export function comparePreviousPerformedSet(input: {
+  /** Only the session reader can verify both rows lack an equipment snapshot. */
+  snapshotFreeHandheld?: boolean;
   target: ComparableSetSemantics;
   candidate: ComparableSetSemantics & ComparableSetMeasurement;
   targetLoadUnit?: LoadUnit | null;
@@ -168,7 +175,13 @@ export function comparePreviousPerformedSet(input: {
       };
     }
   }
-  if (metricUsesNumericLoad(target.metricType)) {
+  // For handhelds the v1 performed tuple itself says “per implement”.
+  // The separate machine/plate entry field intentionally stays unknown.
+  const perImplement = input.snapshotFreeHandheld === true &&
+    isHandheldPerImplement(target.performedLoadType, target.performedLoadSemantics, target.metricType) &&
+    target.equipmentProfileKind == null && candidate.equipmentProfileKind == null &&
+    target.loadEntryMeaning === null && candidate.loadEntryMeaning === "legacy_unknown";
+  if (metricUsesNumericLoad(target.metricType) && !perImplement) {
     if (
       target.loadEntryMeaning == null ||
       target.loadEntryMeaning === "legacy_unknown" ||

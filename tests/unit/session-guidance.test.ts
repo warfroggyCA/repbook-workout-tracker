@@ -207,6 +207,50 @@ describe("session action labels", () => {
     expect(running.completion.pendingActions).toBe(1);
   });
 
+  it("keeps the next independent set in focus through rest and returns to earlier unfinished work", () => {
+    const early = exercise("early");
+    const later = exercise("later", { sets: [set("saved")] });
+    const rows = [
+      occurrence("early-2", early.id, 0, { kindOrdinal: 1 }),
+      occurrence("later-1", later.id, 1, { kindOrdinal: 0, outcome: "completed", completedSetId: "saved" }),
+      occurrence("later-2", later.id, 2, { kindOrdinal: 1 }),
+    ];
+    const base = { exercises: [early, later], exerciseGroups: noGroups, equipmentSetups: {}, occurrences: rows };
+    const timer = {
+      version: 1 as const, generationId: "later-rest", revision: 1, ownerId: "owner", sessionId: "session",
+      startedAt: 100_000, sourceSessionExerciseId: later.id, sourceOccurrenceId: "later-1",
+      sourceClientKey: null, sourceCompletedSetId: "saved", phase: "running" as const,
+      endsAt: 160_000, totalSec: 60, readyAt: null, completionContext: null, completionCueOutcome: null,
+      attemptedMilestones: [],
+    };
+    const rest = projectSessionGuidance({ ...base, restTimer: timer });
+    expect(rest.currentAction).toMatchObject({ kind: "rest", destination: { occurrenceId: "later-2" } });
+    expect(rest.current?.occurrenceId).toBe("later-2");
+    const continued = { ...timer, phase: "continued" as const, readyAt: 160_000 };
+    const after = projectSessionGuidance({ ...base, restTimer: continued });
+    expect(after.currentAction).toMatchObject({ occurrenceId: "later-2" });
+    expect(after.nextAction).toMatchObject({ occurrenceId: "early-2" });
+    expect(after.actions.map((action) => action.occurrenceId)).toEqual(rows.map((row) => row.id));
+    expect(projectSessionGuidance({ ...base, restTimer: { ...continued, sourceCompletedSetId: "other" } })
+      .current?.occurrenceId).toBe("early-2");
+    expect(projectSessionGuidance({ ...base, restTimer: continued, occurrences: rows.slice(0, 2) })
+      .current?.occurrenceId).toBe("early-2");
+    const third = exercise("third");
+    expect(projectSessionGuidance({
+      ...base, restTimer: timer, exercises: [early, later, third],
+      occurrences: [rows[0], rows[1], occurrence("third-1", third.id, 2)],
+    }).currentAction).toMatchObject({ kind: "rest", destination: { occurrenceId: "early-2" } });
+    const queued = projectSessionGuidance({
+      ...base, restTimer: { ...timer, sourceCompletedSetId: null, sourceClientKey: "device" },
+      exercises: [early, exercise("later", { sets: [set("queued", {
+        clientKey: "device", occurrenceId: "later-1", saveState: "saving",
+      })] })],
+      occurrences: [rows[0], occurrence("later-1", later.id, 1, { kindOrdinal: 0 }), rows[2]],
+    });
+    expect(queued.current?.occurrenceId).toBe("later-2");
+    expect(queued.currentAction).toMatchObject({ kind: "rest", destination: { occurrenceId: "later-2" } });
+  });
+
   it("keeps a later exercise preparation visible as the exact rest destination", () => {
     const press = exercise("press", {
       name: "Barbell Overhead Press",

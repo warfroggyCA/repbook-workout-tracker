@@ -166,9 +166,10 @@ import {
   type AthleteInsightCandidate,
 } from "@/lib/athlete-insights";
 import {
+  confirmableHandheldWeight,
   resolvePreviousSetComparison,
   resolveSetStartingLoad,
-  resolveSetStartingReps,
+  resolveRepDefault,
   setStartingLoadPreviewText,
 } from "@/lib/set-starting-load";
 import type { OccurrenceMutationOutboxEntry } from "@/lib/occurrence-mutation-outbox";
@@ -856,6 +857,7 @@ export function ExerciseCard({
     : exercise.previousComparable;
   const comparableSemanticsMatch =
     comparableProjection?.status === "available" &&
+    !comparableProjection.semantics.snapshotFreeHandheld &&
     comparableProjection.exerciseId === exercise.exerciseId &&
     (comparableProjection.semantics.metricType !== "weight_reps" &&
     comparableProjection.semantics.metricType !== "assisted_reps"
@@ -924,7 +926,8 @@ export function ExerciseCard({
   const defaultWeight = startingLoad.status === "available"
     ? startingLoad.weight
     : null;
-  const defaultReps = resolveSetStartingReps(exercise, nextSetNo, performedMetricType, activeOccurrence);
+  const { reps: defaultReps, source: defaultRepSource } =
+    resolveRepDefault(exercise, nextSetNo, performedMetricType, activeOccurrence);
   const appendedStartingLoad = appendedOccurrence == null
     ? null
     : resolveSetStartingLoad({
@@ -1577,6 +1580,13 @@ export function ExerciseCard({
       : exercise.loadType === "kettlebell" ? " per kettlebell" : " per implement"
     : exercise.loadSemantics === "added_weight" ? " added" : "";
 
+  const groupedOccurrence = activeOccurrence ?? workingOccurrences.find((row) => row.outcome === "pending");
+  const restLabel = groupContext
+    ? groupedOccurrence?.plannedRestSec == null ? null
+      : groupedOccurrence.plannedRestSec === 0 ? "No rest after this set"
+      : `${formatRestTime(groupedOccurrence.plannedRestSec)} rest after this set`
+    : `${formatRestTime(exercise.restSec)} rest`;
+
   function renderEditableLedgerRow(
     row: Extract<
       ActiveSetRow,
@@ -1648,6 +1658,15 @@ export function ExerciseCard({
     const setup = [comparison.set?.equipmentLabel, comparison.set?.attachmentLabel]
       .filter((label) => label?.trim()).join(" · ");
     const recorded = comparison.previousRecorded;
+    const confirmWeight = weightSetup === "ready" && !editedWeight && rowDraft.weight == null &&
+      rowDraft.earlierWeight == null && !rowLoggingBlocked && !occurrenceChangesBlocked &&
+      !rowDraft.pain && !rowDraft.limitationCause && !rowDraft.techniqueIssue
+      ? confirmableHandheldWeight(comparison, unit) : null;
+    const repDefault = rowIsAppended ? appendedReps ?? defaultReps : defaultReps;
+    const repSource = rowDraft.reps == null || repDefault !== rowDraft.reps ||
+      Object.hasOwn(rowDraft.entryText ?? {}, "reps") ? null
+      : rowIsAppended && appendedReps != null ? "extra set"
+      : defaultRepSource;
     const priorWorkout = comparison.source ?? recorded;
     const historyLabel = comparison.status === "available" ? "View source workout" : "View recorded workout";
 
@@ -1677,7 +1696,8 @@ export function ExerciseCard({
             className="border-t text-muted-foreground [overflow-wrap:anywhere]"
           >
             <summary className="min-h-11 cursor-pointer content-center font-medium text-primary">
-              {comparison.set?.hasPainOrLimitation
+              {confirmWeight != null ? "Check last recorded weight"
+                : comparison.set?.hasPainOrLimitation
                 ? "Pain or limitation recorded"
                 : recordsNumericLoad && !editedWeight &&
                     (initialSource === "Same set last workout" || initialSource === "Previous comparable set")
@@ -1704,7 +1724,19 @@ export function ExerciseCard({
                       : "Load not recorded"}
                     {recorded.reps != null && ` · ${recorded.reps} ${recorded.reps === 1 ? "rep" : "reps"}`}
                   </p>
-                  <p>This result wasn’t used to fill in your weight.</p>
+                  {confirmWeight != null ? (
+                    <>
+                      <p>Only use this if the recorded weight was for one {exercise.loadType}. You can edit it before logging.</p>
+                      <Button type="button" variant="outline" className="h-auto min-h-11 max-w-full whitespace-normal"
+                        onClick={() => updateRowDraft((current) =>
+                          current.weight != null || current.earlierWeight != null || Object.hasOwn(current.entryText ?? {}, "weight")
+                            ? current
+                            : { ...editMeasure(current, "weight", String(confirmWeight)), weightUnit: unit }
+                        )}>
+                        Confirm and use {confirmWeight} {unit}{weightSuffix}
+                      </Button>
+                    </>
+                  ) : <p>This weight isn’t filled in automatically.</p>}
                 </div>
               ) : comparison.status !== "available" && comparison.source && (
                 <p>Earlier workout · {comparison.source.localDate}</p>
@@ -1731,10 +1763,17 @@ export function ExerciseCard({
               aria-label={!editedWeight && initialSource ? `Starting load: ${initialSource}` : undefined}
               className="active-set-prefill-source min-w-0 text-sm text-muted-foreground"
             >
+              {!editedWeight && rowStartingLoad?.status === "available" &&
+                `Suggested ${rowStartingLoad.weight} ${unit} · `}
               {sourceLabel}
             </span>
           )}
         </p>
+        {repSource && (
+          <p data-testid="rep-default-source" className="mb-1 text-xs text-muted-foreground">
+            {rowDraft.reps} {rowDraft.reps === 1 ? "rep" : "reps"} · {repSource}
+          </p>
+        )}
         {recordsNumericLoad && weightSetup === "checking" && (
           <p role="status" className="mb-2 text-sm">
             {rowDraft.earlierWeight && <>Earlier entry {rowDraft.earlierWeight} {unit}. </>}
@@ -1867,7 +1906,7 @@ export function ExerciseCard({
       data-ui-surface={isCurrentExercise ? "selected" : "primary"}
       className={cn(
         "ui-surface scroll-mt-32 [&_button]:min-h-11 [&_button]:min-w-11 [&_input]:min-h-11",
-        exercise.supersetKey &&
+        groupContext &&
           "border-l-4 border-l-violet-500/60",
         isSkipped && "border-dashed bg-muted/20"
       )}
@@ -1986,8 +2025,8 @@ export function ExerciseCard({
               : exercise.modificationType === "added"
                 ? `${progress.workoutOnlyPerformed}/${progress.workoutOnly || "–"} done${progress.extraPerformed > 0 ? ` · ${progress.extraPerformed} extra` : ""}${deviceSaveSummary ? ` · ${deviceSaveSummary}` : ""} · Workout only`
                 : isCurrentExercise
-                  ? `${progress.plannedPerformed} of ${progress.planned || "–"} sets${progress.extraPerformed > 0 ? ` · ${progress.extraPerformed} extra` : ""}${deviceSaveSummary ? ` · ${deviceSaveSummary}` : ""} · ${formatRestTime(exercise.restSec)} rest`
-                  : `${progress.plannedPerformed}/${progress.planned || "–"} planned performed${progress.extraPerformed > 0 ? ` · ${progress.extraPerformed} extra` : ""}${deviceSaveSummary ? ` · ${deviceSaveSummary}` : ""} · ${targetText} · ${formatRestTime(exercise.restSec)} rest`}
+                  ? `${progress.plannedPerformed} of ${progress.planned || "–"} sets${progress.extraPerformed > 0 ? ` · ${progress.extraPerformed} extra` : ""}${deviceSaveSummary ? ` · ${deviceSaveSummary}` : ""}${restLabel ? ` · ${restLabel}` : ""}`
+                  : `${progress.plannedPerformed}/${progress.planned || "–"} planned performed${progress.extraPerformed > 0 ? ` · ${progress.extraPerformed} extra` : ""}${deviceSaveSummary ? ` · ${deviceSaveSummary}` : ""} · ${targetText}${restLabel ? ` · ${restLabel}` : ""}`}
             {exercise.modificationType === "substituted" &&
               ` · instead of ${exercise.plannedExerciseName ?? "planned exercise"}`}
           </p>
@@ -2005,10 +2044,10 @@ export function ExerciseCard({
               {exercise.supersetKey && !groupContext && (
                 <Badge
                   variant="outline"
-                  aria-label="Part of a superset"
+                  aria-label="Pairing details unavailable"
                   className="border-violet-500 font-semibold text-violet-900 dark:text-violet-100"
                 >
-                  Superset
+                  Pairing details unavailable
                 </Badge>
               )}
             </div>

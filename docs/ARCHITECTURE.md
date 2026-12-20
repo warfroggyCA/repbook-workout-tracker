@@ -452,7 +452,11 @@ A failed or stale read leaves the logger available without the preview.
 Without reviewed priorities, only the remaining order and estimated timing
 are available. The estimate counts preparation, prescribed rest and current
 rest. It preserves minimums and complete rounds. Unresolved saves or limitations
-block a shorter option. Changes to the presented evidence invalidate the preview.
+block a shorter option. Opening during a save waits for the acknowledgement
+before capturing the first stable comparison. A ticking or expiring timer
+updates the estimate. Changes to the presented evidence, a new timer or an
+adjusted deadline require an in-place refresh that keeps the entered minutes
+and busy equipment choices.
 It has no apply action, device writes, proposal, provider call or Program effect.
 
 Rest alerts remain device-local. The ready state is compact and visually
@@ -860,6 +864,11 @@ Planned working occurrences keep their immutable sequence and ordinal. A later
 planned set for the same exercise, group member, or group round cannot be
 completed or skipped while its earlier planned predecessor is pending.
 Unrelated ungrouped exercise work remains independently actionable.
+After logging a later independent exercise, a rest timer bound to that set
+keeps the next eligible straight set of that exercise in focus through rest
+and continuation. When the lift ends the logger returns to unfinished work.
+This changes the suggested next action only. It preserves preparation,
+group order, extra-set identity and the original sequence.
 An explicit whole-exercise skip may resolve that exercise's remaining
 occurrences atomically, but it fails closed when doing so would cross a pending
 group predecessor belonging to another exercise.
@@ -1579,6 +1588,15 @@ set provenance remain attached to the projection. The same query retains at
 most 24 non-null recorded-rest samples from the newest eight compatible
 workouts for the pure usual-rest threshold; unsafe rows never enter that sample.
 
+For an as-planned dumbbell or kettlebell lift, the active logger can match
+a tracker set when both frozen v1 measurements specify weight and reps
+per dumbbell or kettlebell and neither side has an equipment snapshot.
+The equipment entry field can remain unknown in this case. A configured
+pair supplies increments only. This match can supply a missing starting
+weight for a unique set position. It cannot override a numeric Program
+target or generate a coaching insight. Earlier sets in the open workout
+also require matching recorded measurement details.
+
 When comparability is unavailable, the same owner-scoped query can also return
 the latest recorded working set for that exact exercise. Both paths omit
 archived sets and sets excluded from analytics. The source workout must have
@@ -1589,6 +1607,11 @@ shows its original load, unit, repetitions, date, and History link separately
 from comparable evidence. This reference never supplies an automatic starting
 load, progression evidence, or rest statistics. It makes a retained legacy or
 incompatible record visible without inventing its missing measurement meaning.
+For an otherwise eligible earlier tracker set with no recorded weight
+convention, the owner can confirm the same-unit weight per dumbbell or
+kettlebell in an untouched blank field. This edits only the current draft.
+Conflicting measurements, pain, technique issues or limitations preclude
+this shortcut. Confirmation leaves the original record unchanged.
 
 Current set and Full workout share one editable row. Plan shows the frozen
 prescription. Last comparable shows the original units and measurement for
@@ -1631,7 +1654,10 @@ load as a target. The editor may still start from the preceding result
 when the setup matches. This does not change the Program or the stored
 occurrence.
 
-The editor identifies the starting load's source. A change of equipment
+The editor labels the suggested weight and its source. It also labels the
+rep default from the preceding set here or the planned count, including the
+top of a range. Previous workout reps stay in the comparison. Editing a
+field removes its default label. A change of equipment
 rechecks an automatic load even when another field has been edited.
 Typing, clearing or stepping the weight protects it from a delayed comparison.
 Editing reps, effort or a note leaves an automatic weight eligible to update.
@@ -1741,7 +1767,10 @@ this creation rule never reorders them. **Skip due to time** is the direct warm-
 action and the detailed reason flow remains secondary. Once a later working set is recorded, an earlier
 warm-up cannot be restored into the live order; retained device blockers route
 back to the exact warm-up identity rather than constructing a working-set
-target. Superset membership is explicit on every member card. All members in
+target. Superset membership comes from the group frozen at Start. Notes
+cannot create a group. A key without a matching group leaves pairing details
+unavailable. Member cards show the upcoming occurrence's rest, including
+zero rest between members. All members in
 the active superset start expanded so the complete round can be read by
 scrolling, while an owner collapse or reopen remains respected.
 An exercise-skip confirmation also retains the exact reason in a session-scoped

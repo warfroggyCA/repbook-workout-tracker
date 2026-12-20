@@ -30,6 +30,7 @@ type Props = {
   triggerRef: RefObject<HTMLButtonElement | null>;
   input: PreviewInput;
   stale: boolean;
+  onRefresh?: () => void;
 };
 
 const headings = {
@@ -171,11 +172,20 @@ export function previewWorkoutChoices(input: PreviewInput, minutesText: string, 
   return { equipment, minutes, result };
 }
 
-function PreviewControls({ input }: { input: PreviewInput }) {
+function PreviewControls({ input, stale, onRefresh }: Pick<Props, "input" | "stale" | "onRefresh">) {
   const minutesId = useId();
   const errorId = useId();
   const [minutesText, setMinutesText] = useState("15");
   const [busy, setBusy] = useState<string[]>([]);
+  if (stale) return (
+    <div role="alert" data-testid="rehearsal-result" data-status="stale"
+      className="ui-surface space-y-2 p-3" data-ui-surface="attention">
+      <h3 className="font-semibold">Workout changed</h3>
+      {onRefresh ? (
+        <Button type="button" size="touch" onClick={onRefresh}>Update preview</Button>
+      ) : <p>Return to the workout to check the latest details.</p>}
+    </div>
+  );
   const { equipment, minutes, result } = previewWorkoutChoices(input, minutesText, busy);
   const valid = result !== null;
 
@@ -243,7 +253,7 @@ function PreviewControls({ input }: { input: PreviewInput }) {
   );
 }
 
-export function WorkoutRehearsal({ open, onOpenChange, triggerRef, input, stale }: Props) {
+export function WorkoutRehearsal({ open, onOpenChange, triggerRef, input, stale, onRefresh }: Props) {
   const popup = useRef<HTMLDivElement>(null);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -259,13 +269,7 @@ export function WorkoutRehearsal({ open, onOpenChange, triggerRef, input, stale 
               Your workout stays the same. Any rest timer keeps running.
             </DialogDescription>
           </DialogHeader>
-          {stale ? (
-            <div role="alert" data-testid="rehearsal-result" data-status="stale"
-              className="ui-surface p-3" data-ui-surface="attention">
-              <h3 className="font-semibold">Workout changed</h3>
-              <p>Return to the workout and reopen this preview to check what fits now.</p>
-            </div>
-          ) : <PreviewControls input={input} />}
+          <PreviewControls input={input} stale={stale} onRefresh={onRefresh} />
         </div>
         <div className="border-t p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <DialogClose render={<Button type="button" size="touch" className="w-full" />}>
