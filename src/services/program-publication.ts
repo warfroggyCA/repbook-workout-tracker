@@ -1,4 +1,5 @@
 import "server-only";
+import { hasLargeGroup } from "@/lib/program-group-review";
 import { equipmentItemProvidesTypeSql } from "@/lib/equipment-capability-sql";
 
 import { randomUUID } from "node:crypto";
@@ -72,10 +73,17 @@ type PublishableDraft = {
   review: PublishableProgramReview;
 };
 
+type DraftPublicationRequest = {
+  draftId: string;
+  expectedRevision: number;
+  reviewHash: string;
+  confirmedLargeGroups?: boolean;
+};
+
 async function loadPublishableProgramDraft(
   db: Db,
   userId: string,
-  input: { draftId: string; expectedRevision: number; reviewHash: string },
+  input: DraftPublicationRequest,
 ): Promise<
   | { ok: true; value: PublishableDraft }
   | { ok: false; reason: "stale" | "invalid" | "conflict" }
@@ -101,6 +109,8 @@ async function loadPublishableProgramDraft(
     review.data.reviewedRevision !== input.expectedRevision ||
     review.data.hash !== input.reviewHash ||
     review.data.changes.length === 0 ||
+    (review.data.changes.some(change => change.largeGroup) && !input.confirmedLargeGroups) ||
+    (!review.data.groupReviewVersion && hasLargeGroup(document.data)) ||
     document.data.programId !== draft.programId ||
     document.data.baseVersionId !== draft.baseVersionId ||
     hashProgramDocument(document.data) !== draft.contentHash
@@ -131,7 +141,7 @@ async function loadPublishableProgramDraft(
 export async function validateProgramDraftPublication(
   db: Db,
   userId: string,
-  input: { draftId: string; expectedRevision: number; reviewHash: string },
+  input: DraftPublicationRequest,
 ): Promise<{ ok: true } | { ok: false; reason: "stale" | "invalid" | "conflict" }> {
   const result = await loadPublishableProgramDraft(db, userId, input);
   return result.ok ? { ok: true } : result;
@@ -930,7 +940,7 @@ async function publishDocumentAtomically(
 export async function publishProgramDraft(
   db: Db,
   userId: string,
-  input: { draftId: string; expectedRevision: number; reviewHash: string; failureAt?: string }
+  input: DraftPublicationRequest & { failureAt?: string }
 ): Promise<ProgramPublicationResult> {
   const replay = await getPublishedProgramDraftReplay(db, userId, input);
   if (replay) return replay;

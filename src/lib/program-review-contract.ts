@@ -10,9 +10,11 @@ const reviewChangeSchema = z.object({
   label: z.string().min(1),
   before: z.unknown(),
   after: z.unknown(),
+  largeGroup: z.boolean().optional(),
 });
 
 const reviewFieldsSchema = z.object({
+  groupReviewVersion: z.literal(1).optional(),
   reviewedRevision: z.number().int().min(0),
   changes: z.array(reviewChangeSchema),
   programUpdates: z.array(reviewChangeSchema).default([]),

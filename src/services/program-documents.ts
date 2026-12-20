@@ -1,5 +1,6 @@
 import "server-only";
 
+import { hasStandaloneInstruction, reviewGroupChanges } from "@/lib/program-group-review";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@/db";
 import {
@@ -487,7 +488,7 @@ export function reviewProgramDocuments(
         nextPublicationPreflight: undefined,
       }).changes
     : [];
-  const changes: ProgramReviewChange[] = [];
+  const changes = reviewGroupChanges(comparisonBase, next, exerciseName);
   const cautions: string[] = [];
   if (base.programId !== next.programId || base.baseVersionId !== next.baseVersionId) {
     return {
@@ -559,15 +560,6 @@ export function reviewProgramDocuments(
         label: `${current.day.name} warm-up`,
         before: previousWarmup,
         after: currentWarmup,
-      });
-    }
-    if (canonicalJson(day.supersets) !== canonicalJson(current.day.supersets)) {
-      changes.push({
-        kind: "grouping",
-        path: `days.${lineageId}.groups`,
-        label: `${current.day.name} exercise groups`,
-        before: day.supersets,
-        after: current.day.supersets,
       });
     }
     const previousDayIntent = "intent" in day ? day.intent : null;
@@ -748,6 +740,10 @@ export function reviewProgramDocuments(
   }
   for (const day of next.days) {
     for (const slot of day.exercises) {
+      if (slot.supersetKey && hasStandaloneInstruction(slot.notes)) {
+        cautions.push(day.name + " · " + exerciseName(slot.exerciseId) +
+          " is grouped but its notes suggest doing it separately. Check the notes or remove the pairing.");
+      }
       if (slot.restSec < 30) cautions.push(`${day.name} has an exercise with less than 30 seconds of rest.`);
       if (slot.targetLoad != null && slot.targetLoad === 0) cautions.push(`${day.name} contains a zero target load.`);
     }
@@ -795,6 +791,7 @@ export function reviewProgramDocuments(
     preflight,
   }), "utf8"));
   const shared = {
+    groupReviewVersion: 1 as const,
     reviewedRevision: revision,
     changes,
     programUpdates,

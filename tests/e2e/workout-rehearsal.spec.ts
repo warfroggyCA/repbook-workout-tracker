@@ -587,3 +587,82 @@ test("practice keeps an independent handheld set through save, rest and reload",
   await expect(page.getByTestId("sticky-current-exercise")).toHaveText("Dumbbell Lateral Raise");
   await expect(oldWeight).toHaveValue("15");
 });
+
+test("practice confirms large groups, reviews every member and flags conflicting notes", async ({ page }, info) => {
+  await page.goto("/sign-in");
+  const login = page.getByRole("button", { name: "Dev login", exact: true });
+  await waitForHydratedServerAction(login);
+  await login.click();
+  await expect(page).toHaveURL(/\/today$/);
+  await page.goto("/program/edit");
+  await expect(page.getByText(/Practice mode · Local sample workouts only/)).toBeVisible();
+  const saved = page.getByText("All changes saved", { exact: true }).first();
+  await expect(saved).toBeVisible();
+  const first = page.locator("[data-program-slot-index='0']");
+  if (!await first.locator("article").count()) await first.getByRole("button", { name: /^Exercise 1 / }).click();
+  await first.getByLabel("Exercise notes").fill("Standalone exercise. Use a slow tempo.");
+  await expect(saved).toBeVisible();
+  for (const name of ["Push-Up", "Glute Bridge", "Dead Bug", "Bird Dog", "Bodyweight Squat"]) {
+    await page.getByRole("button", { name: "Add exercise", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: /Add exercise to/ });
+    await picker.getByLabel("Search exercise library").fill(name);
+    await picker.getByRole("button", { name: "View details for " + name, exact: true }).click();
+    await picker.getByRole("button", { name: "Add exercise", exact: true }).click();
+    await expect(saved).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Group exercises" }).click();
+  const select = page.getByRole("checkbox", { name: /^Select / });
+  const make = page.getByRole("button", { name: "Make superset" });
+  for (let i = 0; i < 3; i++) await select.nth(i).check();
+  await expect(make).toBeEnabled();
+  await select.nth(3).check();
+  await expect(make).toBeDisabled();
+  const approve = page.getByRole("checkbox", { name: "Group all 4 exercises together" });
+  await approve.check();
+  await select.nth(2).uncheck();
+  await select.nth(2).check();
+  await expect(approve).not.toBeChecked();
+  await expect(make).toBeDisabled();
+  await approve.check();
+  for (let i = 4; i < 7; i++) await select.nth(i).check();
+  await expect(make).toBeDisabled();
+  await page.getByRole("checkbox", { name: "Group all 7 exercises together" }).check();
+  await make.click();
+  const conflict = page.getByText(/Wide-Grip Lat Pulldown is grouped but its notes suggest/);
+  await expect(conflict).toBeVisible();
+  await expect(saved).toBeVisible();
+  await page.reload();
+  await expect(conflict).toBeVisible();
+  await page.getByRole("tab", { name: "Review", exact: true }).click();
+  await page.getByRole("button", { name: "Check Program", exact: true }).first().click();
+  await expect(page.getByRole("heading", { name: "Check large groups before publishing" })).toBeVisible();
+  const group = page.getByTestId("group-change");
+  await expect(group).toContainText("7 exercises · 3 rounds");
+  await expect(group).toContainText("0s between exercises · 90s after each round");
+  await expect(group).toContainText(/1\. Wide-Grip Lat Pulldown.*2\. Dumbbell Curl.*3\. Dumbbell Lateral Raise.*4\. Push-Up.*5\. Glute Bridge.*6\. Dead Bug.*7\. Bird Dog/s);
+  await expect(group).not.toContainText("Bodyweight Squat");
+  await expect(conflict).toBeVisible();
+  const publish = page.getByRole("button", { name: "Publish future Program" });
+  await expect(publish).toBeDisabled();
+  const { draft } = await (await page.request.get("/api/program/draft")).json();
+  expect(draft.document.days[0].exercises[7].supersetKey).toBeNull();
+  expect(draft.document.days[0].exercises[0].notes).toBe("Standalone exercise. Use a slow tempo.");
+  const denied = await page.request.post("/api/program/draft/publish", {
+    headers: { origin: new URL(page.url()).origin },
+    data: { draftId: draft.id, expectedRevision: draft.revision, reviewHash: draft.reviewHash },
+  });
+  expect(denied.status()).toBe(409);
+  const confirm = page.getByRole("checkbox", { name: /I checked the changed groups/ });
+  await confirm.check();
+  await expect(publish).toBeEnabled();
+  await expect(page.getByRole("heading", { name: "Ready to publish" })).toBeVisible();
+  await group.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("group-review.png") });
+  await page.reload();
+  await page.getByRole("tab", { name: "Review", exact: true }).click();
+  await expect(confirm).not.toBeChecked();
+  await expect(publish).toBeDisabled();
+  await confirm.check();
+  await publish.click();
+  await expect(page.getByText("Future Program published", { exact: true })).toBeVisible();
+});

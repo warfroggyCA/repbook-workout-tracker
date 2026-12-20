@@ -586,10 +586,11 @@ export function useProgramEditorController({
     }
   }
 
-  async function publish() {
+  async function publish(confirmedLargeGroups = false) {
     if (
       !draft || reviewAction.current || !isCurrentSavedDraft() ||
       !review || review.changes.length === 0 ||
+      (review.changes.some(change => change.largeGroup) && !confirmedLargeGroups) ||
       review.status !== "publishable" ||
       review.reviewedRevision !== revisionRef.current
     )
@@ -606,6 +607,7 @@ export function useProgramEditorController({
           draftId: draft.id,
           expectedRevision: revisionRef.current,
           reviewHash: review.hash,
+          confirmedLargeGroups,
         }),
       });
       const version = parseProgramPublication(await responseJson(response));

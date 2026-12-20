@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { Check, CircleAlert, LoaderCircle, PencilLine, RefreshCw } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -140,6 +141,10 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
     dayHeadingRefs,
     slotHeadingRefs,
   } = editor;
+  const [confirmedReview, setConfirmedReview] = useState<ProgramReview | null>(null);
+  const needsConfirmation = currentReview?.changes.some(change => change.largeGroup);
+  const confirmed = currentReview != null && confirmedReview === currentReview;
+  const waitingForConfirmation = needsConfirmation && !confirmed;
   const preflightFindings = currentReview?.preflight?.findings ?? [];
   const groupedFindings = groupFindings(preflightFindings);
   const preflightReasons = new Set(
@@ -198,7 +203,7 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                         {currentReview.changes.length === 0
                           ? "No Program changes yet"
                           : currentReview.status === "publishable"
-                            ? "Ready to publish"
+                            ? waitingForConfirmation ? "Check large groups before publishing" : "Ready to publish"
                             : "Needs attention before publishing"}
                       </h2>
                     </CardTitle>
@@ -206,7 +211,9 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                       {currentReview.changes.length === 0
                         ? "Make a change in Edit before publishing a new version."
                         : currentReview.status === "publishable"
-                          ? "Your changes are saved and Repbook found nothing that blocks publication."
+                          ? waitingForConfirmation
+                            ? "Review the exercise order and rest times below. Confirm the large groups at the end of the review."
+                            : "Your changes are saved and Repbook found nothing that blocks publication."
                           : "Your changes are saved. Fix the items below before publishing."}
                     </CardDescription>
                   </CardHeader>
@@ -425,6 +432,16 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                         {currentReview.changes.map((change) => {
                           return (
                             <li key={`${change.kind}:${change.path}`}>
+                              {change.kind === "grouping" && typeof change.after === "string" ? (
+                                <article className={cn("space-y-2 rounded-lg border p-3 [overflow-wrap:anywhere]", change.largeGroup && "border-amber-500/60")} data-testid="group-change">
+                                  <h3 className="font-semibold">{change.label}</h3>
+                                  {change.largeGroup && <p className="font-medium">Large group · Check every exercise before publishing.</p>}
+                                  <div className="grid gap-3 text-sm sm:grid-cols-2">
+                                    <div><strong>Current Program</strong><p className="whitespace-pre-wrap">{String(change.before)}</p></div>
+                                    <div><strong>Future Program</strong><p className="whitespace-pre-wrap">{change.after}</p></div>
+                                  </div>
+                                </article>
+                              ) : (
                               <details className="rounded-lg border bg-background p-3">
                                 <summary className="min-h-10 cursor-pointer font-medium [overflow-wrap:anywhere]">
                                   {describeProgramReviewChange(change)}
@@ -444,6 +461,7 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                                   </div>
                                 </dl>
                               </details>
+                              )}
                             </li>
                           );
                         })}
@@ -480,6 +498,13 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                     </CardContent>
                   </Card>
                 )}
+                {needsConfirmation && currentReview.status === "publishable" && (
+                  <label className="flex min-h-11 items-center gap-3 rounded-xl border p-4">
+                    <input type="checkbox" className="size-5 shrink-0" checked={confirmed} disabled={publishing}
+                      onChange={event => setConfirmedReview(event.target.checked ? currentReview : null)} />
+                    I checked the changed groups of four or more exercises and want to publish them.
+                  </label>
+                )}
                 <div className="flex flex-col gap-2 rounded-xl border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
                   <p className="text-sm text-muted-foreground">
                     Publication creates a new immutable version for workouts
@@ -505,10 +530,11 @@ export function ReviewDialog({ editor, currentReview, canReview }: { editor: Pro
                       className="min-h-11"
                       disabled={
                         !canReview || reviewing || publishing ||
+                        waitingForConfirmation ||
                         currentReview.status !== "publishable" ||
                         currentReview.changes.length === 0
                       }
-                      onClick={() => void publish()}
+                      onClick={() => void publish(confirmed)}
                     >
                       {publishing ? (
                         <LoaderCircle className="animate-spin motion-reduce:animate-none" />

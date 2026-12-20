@@ -1,4 +1,5 @@
 import "server-only";
+import { hasLargeGroup } from "@/lib/program-group-review";
 
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -66,6 +67,7 @@ function asDraftView(
   const reviewIsCurrent =
     parsedReview.success &&
     parsedReview.data.status === "publishable" &&
+    (parsedReview.data.groupReviewVersion === 1 || !hasLargeGroup(document)) &&
     parsedReview.data.reviewedRevision === row.revision &&
     row.reviewedRevision === parsedReview.data.reviewedRevision &&
     row.reviewHash === parsedReview.data.hash;
