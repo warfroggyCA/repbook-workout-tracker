@@ -97,8 +97,11 @@ export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
             </p>
           )}
         </div>
-        {guidance.nextAction && !viewedExerciseName && !deferNextActionToCurrentCard && (
+        {guidance.nextAction && !deferNextActionToCurrentCard && (
           <p className="break-words text-xs text-muted-foreground max-[639px]:sr-only">
+            {viewedExerciseName && guidance.currentAction?.kind === "working_set" && (
+              <span>In progress · {formatSessionGuidanceAction(guidance.currentAction)} · </span>
+            )}
             <span className="font-medium text-foreground">Next:</span>{" "}
             {formatSessionGuidanceAction(guidance.nextAction)}
           </p>
