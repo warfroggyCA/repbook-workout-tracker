@@ -14,11 +14,13 @@ function equipmentDetails(cue: EquipmentPreparationCue) {
 export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
   guidance,
   compact = false,
+  viewedExerciseName,
   deferNextActionToCurrentCard = false,
   deferCurrentActionToCockpit = false,
 }: {
   guidance: SessionGuidanceProjection;
   compact?: boolean;
+  viewedExerciseName?: string;
   deferNextActionToCurrentCard?: boolean;
   deferCurrentActionToCockpit?: boolean;
 }) {
@@ -36,6 +38,8 @@ export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
     guidance.currentEquipment.message === guidance.upcomingEquipment.message;
 
   if (compact) {
+    const heading = viewedExerciseName ?? (guidance.currentAction?.kind === "working_set"
+      ? guidance.currentAction.actualExerciseName : null);
     const nextIsCurrentWorkingSet =
       guidance.nextAction?.kind === "working_set" &&
       guidance.nextAction.occurrenceId === guidance.current?.occurrenceId;
@@ -66,13 +70,13 @@ export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
         className="ui-surface min-w-0 px-3 py-2"
       >
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
-          {deferCurrentActionToCockpit && guidance.currentAction?.kind === "working_set" && (
+          {deferCurrentActionToCockpit && heading && (
             <span
               className="min-w-0 flex-1 truncate font-semibold"
-              title={guidance.currentAction.actualExerciseName}
-              data-testid="sticky-current-exercise"
+              title={heading}
+              data-testid={viewedExerciseName ? "sticky-viewed-exercise" : "sticky-current-exercise"}
             >
-              {guidance.currentAction.actualExerciseName}
+              {heading}
             </span>
           )}
           <span className="min-w-0 max-w-full font-semibold tabular-nums">
@@ -93,7 +97,7 @@ export const WorkoutGuidanceSummary = memo(function WorkoutGuidanceSummary({
             </p>
           )}
         </div>
-        {guidance.nextAction && !deferNextActionToCurrentCard && (
+        {guidance.nextAction && !viewedExerciseName && !deferNextActionToCurrentCard && (
           <p className="break-words text-xs text-muted-foreground max-[639px]:sr-only">
             <span className="font-medium text-foreground">Next:</span>{" "}
             {formatSessionGuidanceAction(guidance.nextAction)}

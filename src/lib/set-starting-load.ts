@@ -38,6 +38,7 @@ export type SetStartingLoadPreview =
     }
   | {
       status: "unavailable";
+      canConfirmRecordedWeight?: true;
     };
 
 type Available = Extract<PreviousComparableSetResult, { status: "available" }>;
@@ -301,6 +302,9 @@ export function resolveSetStartingLoad(
     const previous = startingLoad(last.weight, last.weightUnit, unit, "Previous comparable set");
     if (previous) return previous;
   }
+  if (confirmableHandheldWeight(comparison, unit) != null) {
+    return { status: "unavailable", canConfirmRecordedWeight: true };
+  }
   return { status: "unavailable" };
 }
 
@@ -310,5 +314,6 @@ export function setStartingLoadPreviewText(preview: SetStartingLoadPreview) {
   }
   if (preview.status === "loading") return "Checking previous comparable load…";
   if (preview.status === "not_applicable") return "No weight entry for this exercise";
+  if (preview.canConfirmRecordedWeight) return "Check the last recorded weight before logging";
   return "No starting load available";
 }

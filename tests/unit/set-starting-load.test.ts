@@ -8,6 +8,7 @@ import {
   resolvePreviousSetComparison,
   resolveSetStartingLoad,
   resolveSetStartingReps,
+  setStartingLoadPreviewText,
 } from "@/lib/set-starting-load";
 import { KG_TO_LB } from "@/lib/units";
 import { ADDED_WORKOUT_SET_NOTE } from "@/lib/session-occurrences";
@@ -272,7 +273,11 @@ describe("set starting load preview", () => {
       exercise: { ...comparable, previousComparable: prior },
       setNumber: 1, unit: "lb" as const, loadEntryMeaning: null,
     };
-    expect(resolveSetStartingLoad(input)).toEqual({ status: "unavailable" });
+    const preview = resolveSetStartingLoad(input);
+    expect(preview.status).toBe("unavailable");
+    expect(setStartingLoadPreviewText(preview)).toBe("Check the last recorded weight before logging");
+    expect(setStartingLoadPreviewText(resolveSetStartingLoad({ ...input, unit: "kg" })))
+      .toBe("No starting load available");
     const comparison = resolvePreviousSetComparison(input);
     expect(confirmableHandheldWeight(comparison, "lb")).toBe(20);
     expect(confirmableHandheldWeight(comparison, "kg")).toBeNull();

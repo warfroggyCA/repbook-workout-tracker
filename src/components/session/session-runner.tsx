@@ -864,6 +864,10 @@ export function SessionRunner(server: SessionRunnerProps) {
   const [explicitSetRecoveryOccurrenceId, setExplicitSetRecoveryOccurrenceId] =
     useState<string | null>(null);
   const [timer, setTimer] = useState<DurableRestTimer | null>(null);
+  const [manualRestChoice, setManualRestChoice] = useState<{
+    generationId: string;
+    destinationId: string;
+  } | null>(null);
   const rehearsalTrigger = useRef<HTMLButtonElement>(null);
   const [rehearsal, setRehearsal] = useState<{ key: string | null; draftLimits: string[] } | null>(null);
   const rehearsalOpen = rehearsal != null;
@@ -1616,6 +1620,12 @@ export function SessionRunner(server: SessionRunnerProps) {
     : null;
   const currentActionId = actionIdentity(guidance.currentAction);
   const currentActionKind = guidance.currentAction?.kind ?? null;
+  // The timer confirmation disappears several seconds after End rest. If
+  // the owner opened another card during this rest, leave it in place.
+  // A different timer or a new workout action still gets its normal reveal.
+  const preserveManualCard = timer?.phase === "continued" &&
+    manualRestChoice?.generationId === timer.generationId &&
+    manualRestChoice.destinationId === currentActionId;
   const manuallyScrolledActionRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const ownScroll = () => {
@@ -1683,6 +1693,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     if (
       (currentActionKind !== "working_set" && currentActionKind !== "exercise_warmup") ||
       currentActionSessionExerciseId == null ||
+      preserveManualCard ||
       skipRecoveryExerciseId != null
     ) {
       return;
@@ -1700,6 +1711,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     extraRestExerciseId,
     currentActionKind,
     currentActionSessionExerciseId,
+    preserveManualCard,
     skipRecoveryExerciseId,
   ]);
   useEffect(() => {
@@ -1827,7 +1839,7 @@ export function SessionRunner(server: SessionRunnerProps) {
       (currentActionKind === "rest" || extraRestExerciseId != null) &&
       linkedExerciseTarget?.startsWith("exercise-") &&
       lastConsumedWorkoutHashRef.current === linkedExerciseTarget;
-    if (skipRecoveryExerciseId != null) {
+    if (skipRecoveryExerciseId != null || preserveManualCard) {
       previousCurrentActionIdRef.current = currentActionId;
       previousCurrentActionKindRef.current = currentActionKind;
       previousCurrentActionSessionExerciseIdRef.current =
@@ -1994,6 +2006,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     failedSetRecoverySignature,
     locallyRecordedOccurrenceIds,
     occurrences,
+    preserveManualCard,
     restTimerHydrated,
     restingWorkingSetTargetId,
     skipRecoveryExerciseId,
@@ -4171,6 +4184,11 @@ export function SessionRunner(server: SessionRunnerProps) {
       ? !collapsedActiveGroupMemberIds.has(currentWorkingExercise.id)
       : expandedId === currentWorkingExercise.id);
   const currentCardOwnsNextAction = currentWorkingSetRevealed;
+  // On a phone the open card's heading can scroll out of sight. Keep the
+  // fields labelled with that exercise. The dock still owns the next action.
+  const viewedExerciseName = currentWorkingExercise && !currentWorkingSetRevealed &&
+    !guidance.activeGroup && !skipRecoveryExerciseId && expandedId
+    ? shownExercises.find((exercise) => exercise.id === expandedId)?.name : undefined;
   const activeGroupProjection = guidance.activeGroup;
   const activeGroupUpNextAction = activeGroupProjection
     ? guidance.actions.find((action) => {
@@ -4546,6 +4564,7 @@ export function SessionRunner(server: SessionRunnerProps) {
   );
 
   function renderWarmupItems(items: SessionOccurrenceData[], inline: boolean) {
+    const firstPending = items.find((item) => item.outcome === "pending");
     return items.map((occurrence) => {
       const occurrenceExercise = occurrence.sessionExerciseId
         ? shownExercises.find(
@@ -4574,8 +4593,10 @@ export function SessionRunner(server: SessionRunnerProps) {
           : "Un-skip the exercise to restore this action.";
       const prescription = formatOccurrencePrescription(occurrence);
       const equipmentChangePending = equipmentConfirmationBlocks(occurrence);
-      const restingBeforeWarmup = timer?.phase === "running" &&
-        actionOccurrenceId(activeRestAction?.destination ?? null) === occurrence.id;
+      const restDestination = actionOccurrenceId(activeRestAction?.destination ?? null) === occurrence.id;
+      const waitingForRest = timer?.phase === "running" && occurrence.outcome === "pending" &&
+        (restDestination || (inline && expandedId === occurrence.sessionExerciseId));
+      const restingBeforeWarmup = waitingForRest && (restDestination || firstPending === occurrence);
       const occurrenceMutation =
         sessionOccurrenceEntries.find(
           (entry) => entry.occurrenceId === occurrence.id,
@@ -4726,7 +4747,7 @@ export function SessionRunner(server: SessionRunnerProps) {
                 aria-checked="false"
                 aria-label={`Mark ${occurrence.label ?? "warm-up item"} complete`}
                 disabled={
-                  restingBeforeWarmup || equipmentChangePending ||
+                  waitingForRest || equipmentChangePending ||
                   occurrenceMutation != null
                 }
                 onClick={() =>
@@ -4927,6 +4948,7 @@ export function SessionRunner(server: SessionRunnerProps) {
         <WorkoutGuidanceSummary
           guidance={guidance}
           compact
+          viewedExerciseName={viewedExerciseName}
           deferCurrentActionToCockpit={
             activeWorkoutViewModel.displayMode !== "finish"
           }
@@ -5364,6 +5386,13 @@ export function SessionRunner(server: SessionRunnerProps) {
               previousCurrentActionKindRef.current = currentActionKind;
               previousCurrentActionSessionExerciseIdRef.current =
                 currentActionSessionExerciseId;
+              if (activeRestAction && timer) {
+                const destinationId = actionIdentity(currentStatusAction);
+                setManualRestChoice(destinationId && expandedId !== exercise.id &&
+                  currentActionSessionExerciseId !== exercise.id
+                  ? { generationId: timer.generationId, destinationId }
+                  : null);
+              }
               setExpandedId(expandedId === exercise.id ? null : exercise.id);
             }}
             plateConfigs={safePlateConfigs}

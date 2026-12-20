@@ -517,6 +517,7 @@ test("practice keeps an independent handheld set through save, rest and reload",
   await expect(page.getByText("Practice mode · Local sample workouts only")).toBeVisible();
   const curl = page.locator('section[id^="exercise-"]').filter({ has: page.getByRole("heading", { name: "Dumbbell Curl", exact: true }) });
   await curl.getByTestId("exercise-swipe-surface").click();
+  await expect(page.getByTestId("sticky-viewed-exercise")).toHaveText("Dumbbell Curl");
   const field = curl.getByLabel("Weight per dumbbell", { exact: true });
   await expect(field).toHaveValue("20");
   await expect(curl.getByTestId("last-comparable")).toContainText("20 lb × 7 reps");
@@ -541,10 +542,22 @@ test("practice keeps an independent handheld set through save, rest and reload",
   await expect(curl).toHaveAttribute("data-current-set", "true");
   await expect(field).toHaveValue("30");
   await expect(curl.getByTestId("rep-default-source")).toContainText("9 reps · previous set here");
+  await expect(curl.getByText("Dumbbell Curl · set 3", { exact: true })).toBeVisible();
+  await page.getByTestId("active-log-set").click();
+  await expect(rest).toContainText(/Dumbbell Curl, set 3/i);
 
   const raise = page.locator('section[id^="exercise-"]').filter({ has: page.getByRole("heading", { name: "Dumbbell Lateral Raise", exact: true }) });
   await raise.getByTestId("exercise-swipe-surface").click();
-  await raise.getByRole("checkbox", { name: "Mark Easy preparation complete" }).click();
+  const warmup = raise.getByRole("checkbox", { name: "Mark Easy preparation complete" });
+  await expect(warmup).toBeDisabled();
+  await expect(raise).toContainText("Check the last recorded weight before logging");
+  await raise.getByRole("button", { name: "End rest to start warm-up" }).click();
+  // The delayed dismissal of the rest confirmation must not close the card.
+  await expect(rest).toHaveCount(0);
+  await expect(warmup).toBeVisible();
+  await expect(page.getByTestId("sticky-viewed-exercise")).toHaveText("Dumbbell Lateral Raise");
+  await expect(page.getByRole("button", { name: "Show Dumbbell Curl, Set 3" })).toBeVisible();
+  await warmup.click();
   const oldWeight = raise.getByLabel("Weight per dumbbell", { exact: true });
   await expect(oldWeight).toHaveValue("");
   await openNativeDetails(raise.getByTestId("previous-comparable-set"));
@@ -554,4 +567,23 @@ test("practice keeps an independent handheld set through save, rest and reload",
   expect(await storedWorkout(page)).toEqual(before);
   await oldWeight.fill("");
   await expect(raise.getByRole("button", { name: /Confirm and use/ })).toHaveCount(0);
+  await oldWeight.fill("15");
+  await raise.getByTestId("inline-log-set").click();
+  await expect(rest).toContainText(/Dumbbell Lateral Raise, set 2/i);
+  await expect(raise.locator('[data-set-row-state="saved"]')).toHaveCount(1);
+  await expect(oldWeight).toHaveValue("15");
+  const pulldown = page.locator('section[id^="exercise-"]').filter({
+    has: page.getByRole("heading", { name: "Wide-Grip Lat Pulldown", exact: true }),
+  });
+  await pulldown.getByTestId("exercise-swipe-surface").click();
+  const reps = pulldown.getByLabel("Reps", { exact: true });
+  await reps.fill("8");
+  await page.getByRole("button", { name: "End rest", exact: true }).click();
+  await expect(rest).toHaveCount(0);
+  await expect(page.getByTestId("sticky-viewed-exercise")).toHaveText("Wide-Grip Lat Pulldown");
+  await expect(reps).toBeVisible();
+  await expect(reps).toHaveValue("8");
+  await page.getByRole("button", { name: "Show Dumbbell Lateral Raise, Set 2" }).click();
+  await expect(page.getByTestId("sticky-current-exercise")).toHaveText("Dumbbell Lateral Raise");
+  await expect(oldWeight).toHaveValue("15");
 });
