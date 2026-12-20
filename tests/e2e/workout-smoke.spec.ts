@@ -3390,8 +3390,10 @@ test("a parked set pauses only its exercise while another exercise saves", async
   await secondExercise
     .getByRole("button", { name: "Log set", exact: true })
     .click();
+  // Logging out of order keeps the second exercise current during rest.
+  await expect(secondExercise).toHaveAttribute("data-testid", "current-exercise-card");
   await expect(secondExercise.getByTestId("exercise-swipe-surface")).toContainText(
-    "1/3 planned performed",
+    "1 of 3 sets",
   );
   await expect.poll(() => page.evaluate(() => {
     const raw = localStorage.getItem("workout-tracker:workout-set-outbox:v1");
