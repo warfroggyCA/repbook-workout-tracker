@@ -1251,6 +1251,12 @@ requires confirmation and neither changes the Program. The browser suite
 also logs a later exercise offline and checks its next set through save,
 rest, reload and continuation.
 
+After an optimized build, run `npm run test:e2e:live-workout-iphone` for
+touch WebKit checks of workout controls, extra sets and returning to a
+pending save. This uses the smoke suite's disposable server on port 3101.
+Run it separately from the baseline smoke suite. Auto-Lock and Low Power
+Mode still need a physical iPhone.
+
 ### Preview a shorter workout
 
 Run `npx vitest run tests/unit/workout-rehearsal tests/unit/active-set-drafts`

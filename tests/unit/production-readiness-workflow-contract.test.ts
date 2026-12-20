@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import playwrightConfig from "../../playwright.config";
 import editorConfig from "../../playwright.program-editor.config";
 import calendarConfig from "../../playwright.history-calendar.config";
+import iphoneConfig from "../../playwright.live-workout-iphone.config";
 import programConfig from "../../playwright.program-editor-cross-browser.config";
 import rehearsalConfig from "../../playwright.workout-rehearsal.config";
 import browserGroups from "../../scripts/production-browser-groups.json";
@@ -62,6 +63,16 @@ describe("production readiness workflow contract", () => {
       },
     });
     expect(editorConfig.use?.baseURL).toBe("http://127.0.0.1:3100");
+  });
+
+  it("keeps the touch WebKit workout check on its own disposable server", () => {
+    expect(iphoneConfig.webServer).toEqual(playwrightConfig.webServer);
+    expect(iphoneConfig.use).toMatchObject({
+      baseURL: playwrightConfig.use?.baseURL,
+      browserName: "webkit",
+      isMobile: true,
+      hasTouch: true,
+    });
   });
 
   it("runs branch pushes only for main while retaining the PR gate", async () => {
