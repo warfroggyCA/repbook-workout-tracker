@@ -230,6 +230,20 @@ describe("session action labels", () => {
     const after = projectSessionGuidance({ ...base, restTimer: continued });
     expect(after.currentAction).toMatchObject({ occurrenceId: "later-2" });
     expect(after.nextAction).toMatchObject({ occurrenceId: "early-2" });
+    const withThirdSet = projectSessionGuidance({
+      ...base, restTimer: continued,
+      exercises: [early, { ...later, targetSets: 3 }],
+      occurrences: [...rows, occurrence("later-3", later.id, 3, { kindOrdinal: 2 })],
+    });
+    expect(withThirdSet.currentAction).toMatchObject({ occurrenceId: "later-2" });
+    expect(withThirdSet.nextAction).toMatchObject({ occurrenceId: "later-3" });
+    expect(withThirdSet.upNext?.occurrenceId).toBe("later-3");
+    const beforeWarmup = projectSessionGuidance({
+      ...base, restTimer: continued,
+      occurrences: [...rows, occurrence("prep", later.id, 3, { kind: "exercise_warmup" }),
+        occurrence("later-3", later.id, 4, { kindOrdinal: 2 })],
+    });
+    expect(beforeWarmup.nextAction).toMatchObject({ kind: "working_set", occurrenceId: "early-2" });
     expect(after.actions.map((action) => action.occurrenceId)).toEqual(rows.map((row) => row.id));
     expect(projectSessionGuidance({ ...base, restTimer: { ...continued, sourceCompletedSetId: "other" } })
       .current?.occurrenceId).toBe("early-2");

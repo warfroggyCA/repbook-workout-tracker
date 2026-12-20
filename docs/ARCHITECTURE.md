@@ -866,7 +866,12 @@ completed or skipped while its earlier planned predecessor is pending.
 Unrelated ungrouped exercise work remains independently actionable.
 After logging a later independent exercise, a rest timer bound to that set
 keeps the next eligible straight set of that exercise in focus through rest
-and continuation. When the lift ends the logger returns to unfinished work.
+and continuation. The Next label follows consecutive sets of that lift.
+Opening another exercise during rest keeps that card open when the timer
+confirmation disappears. For an independent lift the pinned title names
+the open exercise while the bottom bar can return to the current set.
+Pending preparation in that card offers End rest
+before completion. When the lift ends the logger returns to unfinished work.
 This changes the suggested next action only. It preserves preparation,
 group order, extra-set identity and the original sequence.
 An explicit whole-exercise skip may resolve that exercise's remaining

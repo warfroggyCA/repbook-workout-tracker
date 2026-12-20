@@ -798,24 +798,28 @@ export function projectSessionGuidance(input: Input): SessionGuidanceProjection 
     ...pending,
   ].sort((left, right) => left.sequenceIdx - right.sequenceIdx);
   const source = restSource(input.restTimer, actions, input.occurrences, exerciseById);
+  function followingStraightSet(from: SessionGuidanceAction) {
+    if (from.restAfter.kind !== "straight_set" || from.role !== "planned") return null;
+    const next = pendingActions.find((row) => row.sequenceIdx > from.sequenceIdx);
+    return next?.kind === "working_set" && !next.group && next.role === "planned" &&
+      next.sessionExerciseId === from.sessionExerciseId &&
+      next.planned.setNumber === from.planned.setNumber + 1 ? next : null;
+  }
   // The rest destination and the first editable set after rest must agree.
   // Keep the next straight set in focus after an independent, out-of-order
   // log, including through timer continuation. Never move a group or extra,
   // bypass preparation, or change the saved order or remaining-work list.
   let current = pending[0] ?? null;
   let upNext = pending[1] ?? null;
-  if (source?.restAfter.kind === "straight_set" && source.role === "planned" &&
-      current && current.sequenceIdx < source.sequenceIdx && !current.group &&
+  if (source && current && current.sequenceIdx < source.sequenceIdx && !current.group &&
       current.sessionExerciseId !== source.sessionExerciseId) {
-    const next = pendingActions.find((row) => row.sequenceIdx > source.sequenceIdx);
-    if (next?.kind === "working_set" && !next.group && next.role === "planned" &&
-        next.sessionExerciseId === source.sessionExerciseId &&
-        next.planned.setNumber === source.planned.setNumber + 1) {
+    const next = followingStraightSet(source);
+    if (next) {
       const candidate = input.occurrences.find((row) => row.id === next.occurrenceId);
       const retained = new Set(actions.filter((row) => actionHasUnacknowledgedSet(row, exerciseById))
         .map((row) => row.occurrenceId));
       if (candidate && workingSetOccurrenceOrderIsEligible(candidate, input.occurrences, retained)) {
-        upNext = current;
+        upNext = followingStraightSet(next) ?? current;
         current = next;
       }
     }
@@ -823,11 +827,10 @@ export function projectSessionGuidance(input: Input): SessionGuidanceProjection 
   const canonicalAction = pendingActions[0] ?? null;
   const occurrenceCurrentAction =
     canonicalAction?.kind !== "working_set" ? canonicalAction : current;
-  const occurrenceNextAction = occurrenceCurrentAction
-    ? pendingActions.find(
-        (action) => action.occurrenceId !== occurrenceCurrentAction.occurrenceId,
-      ) ?? null
-    : null;
+  // When following an independent lift, the inline Next label must predict
+  // the same handoff as the next rest timer, including a third straight set.
+  const occurrenceNextAction = occurrenceCurrentAction?.kind === "working_set" && current !== pending[0]
+    ? upNext : pendingActions[1] ?? null;
   const activeRest = projectRestGuidance(
     input.restTimer,
     source,
