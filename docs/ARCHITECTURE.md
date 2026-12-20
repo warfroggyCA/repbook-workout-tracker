@@ -199,6 +199,21 @@ edits made during the autosave delay also invalidate late replies. A
 publication receipt must include a positive version number and valid ID.
 An unconfirmed reply preserves the review for a same-request retry.
 
+An exercise in the review may include `rirTargets`, one entry per planned
+work set. Each entry is blank (null), an integer from 0 to 10 entered as
+text, or an ascending range within those bounds. The server validates the
+count and values and saves them as work-set cues in `setNotes`. A missing
+array preserves the previous import behavior. The editor also accepts free
+text in these cues. Repbook never infers these targets from exercise notes
+or copies them into recorded effort.
+
+The saved day shows the reviewed planning note alongside any distinct
+ordinary note. The active workout reads both through the existing
+owner-scoped lookup of the started Program version and day. A missing or
+stale source cannot substitute guidance from a newer Program. Timing and
+first-rotation instructions remain manual guidance. Each planned work set
+shows its own frozen cue only for the originally prescribed exercise.
+
 Confirmation sends `program-input-review/1`. It must identify the exact staged
 digest and the active Program version seen when parsing began. The server
 revalidates owner scope, catalog identity, current equipment availability,
@@ -901,7 +916,9 @@ warm-up snapshots intact without creating performed, skipped, or pending
 warm-up facts. Internal compiler and retrospective producers keep their
 explicit source contract. When warm-ups are included, the active workout and
 History show each structured action once; they do not repeat the same item
-inside exercise guidance. Existing overview projections remain readable but
+inside exercise guidance. When no warm-up actions are included, the active
+workout shows programmed steps for reference, keeping lift-specific steps
+with their original lift. Existing overview projections remain readable but
 are not silently converted into performed or skipped evidence.
 Known pending projections retained by the conservative legacy backfill are
 excluded from active controls and rejected at the mutation boundary without

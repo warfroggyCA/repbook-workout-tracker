@@ -10,8 +10,10 @@ import { progressionConfig } from "@/engine/progression/config";
 import { classifyPainHold, type PainHoldEvidence } from "@/engine/progression/pain-hold";
 import { programDayIntentSchema, programSlotIntentSchema } from "@/lib/program-document";
 import type { WorkoutRehearsalIntent } from "@/lib/workout-rehearsal";
+import { distinctPlanningNote } from "@/lib/day-guidance";
 
 export type WorkoutRehearsalSource = {
+  dayGuidance?: string;
   intentBySessionExerciseId: Record<string, WorkoutRehearsalIntent>;
   equipmentItemBySessionExerciseId: Record<string, string>;
   restrictedSessionExerciseIds: string[];
@@ -76,7 +78,7 @@ export async function loadWorkoutRehearsalSource(
     sourceSlotLineageId: se.sourceSlotLineageId,
     movementPattern: exercises.movementPattern, evidence: recent.evidence,
     itemId: equipmentItems.id, selectedItemId: snapshot.equipmentItemId,
-    dayIntent: workoutTemplates.intent, slotIntent: slot.intent,
+    dayIntent: workoutTemplates.intent, dayNotes: workoutTemplates.notes, slotIntent: slot.intent,
   }).from(workoutSessions)
     .innerJoin(se, eq(se.sessionId, workoutSessions.id))
     .innerJoin(exercises, and(eq(exercises.id, se.exerciseId),
@@ -124,6 +126,10 @@ export async function loadWorkoutRehearsalSource(
   })) return null;
 
   const day = programDayIntentSchema.safeParse(rows[0].dayIntent).data;
+  // The joined day belongs to the exact version this workout started from.
+  const notes = rows[0].dayNotes?.trim();
+  const guidance = [distinctPlanningNote(notes, day?.note), notes].filter(Boolean).join("\n");
+  if (guidance) source.dayGuidance = guidance;
   const anchors = day?.identity.anchorSlotLineageIds ?? [];
   const lineages = rows.flatMap((row) => row.sourceSlotLineageId ?? []);
   const reviewedDay = day && new Set(lineages).size === lineages.length &&

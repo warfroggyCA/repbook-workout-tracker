@@ -32,6 +32,8 @@ import {
 } from "@/lib/server-log";
 import { Button } from "@/components/ui/button";
 import { actionableActiveSessionOccurrences } from "@/lib/warmup-occurrence-compatibility";
+import { formatWarmupSetLine } from "@/lib/warmup";
+import { hasGeneratedOverviewWarmupItems } from "@/lib/program-document";
 import {
   LIMITATION_CAUSES,
   PAIN_BODY_PARTS,
@@ -264,6 +266,17 @@ async function renderSessionPage(
     occurrences: session.occurrences,
   });
 
+  // Start can omit all warm-up actions. Keep the frozen instructions readable
+  // without inventing occurrences or repeating an included warm-up.
+  const referenceOnly = !actionableOccurrences.some((row) =>
+    row.kind === "day_warmup" || row.kind === "exercise_warmup");
+  const preparation = referenceOnly && !hasGeneratedOverviewWarmupItems({
+    lineageId: session.sourceDayLineageId ?? session.id,
+    warmupNotes: session.dayWarmupNotes,
+    warmupItems: session.dayWarmupItems,
+  }, [session.id, ...(session.templateId ? [session.templateId] : [])])
+    ? session.dayWarmupItems : [];
+
   const mediaByExercise = await getApprovedExerciseMedia(
     db,
     session.exercises.map((se) => ({
@@ -323,6 +336,10 @@ async function renderSessionPage(
       notes: se.notes,
       warmupNotes: se.warmupNotes,
       warmupSets: se.warmupSets,
+      preparationReference: referenceOnly
+        ? [...preparation.filter((item) => item.beforeSlotLineageId &&
+            item.beforeSlotLineageId === se.sourceSlotLineageId), ...se.warmupSets].map(formatWarmupSetLine)
+        : [],
       setNotes: se.setNotes,
       cautionBodyParts: usesPrescribedMeaning
         ? []
@@ -386,6 +403,8 @@ async function renderSessionPage(
     sourceProgramId: session.sourceProgramId,
     sourceDayLineageId: session.sourceDayLineageId,
     dayWarmupNotes: session.dayWarmupNotes,
+    dayPreparationReference: preparation.filter((item) => !item.beforeSlotLineageId)
+      .map(formatWarmupSetLine),
     occurrences: actionableOccurrences.map((occurrence) => {
       return {
         id: occurrence.id,

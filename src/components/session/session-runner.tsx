@@ -5067,6 +5067,21 @@ export function SessionRunner(server: SessionRunnerProps) {
         </section>
       )}
 
+      {props.rehearsalSource?.dayGuidance && (
+        <section aria-label="Day guidance" className="rounded-xl border bg-muted/30 px-3 py-2 text-sm">
+          <h2 className="font-semibold">Day guidance</h2>
+          <p className="whitespace-pre-line [overflow-wrap:anywhere]">{props.rehearsalSource.dayGuidance}</p>
+        </section>
+      )}
+
+      {!!props.dayPreparationReference?.length && (
+        <section className="rounded-xl border px-3 py-2 text-sm [overflow-wrap:anywhere]">
+          <h2 className="font-semibold">Day warm-up · reference only</h2>
+          <ol className="list-decimal pl-5">
+            {props.dayPreparationReference.map((line, index) => <li key={index}>{line}</li>)}
+          </ol>
+        </section>
+      )}
       {(dayWarmupOccurrences.length > 0 || Boolean(props.dayWarmupNotes?.trim())) && (
       <WarmupPanel
         completed={dayWarmupOccurrences.filter((item) => item.outcome === "completed").length}

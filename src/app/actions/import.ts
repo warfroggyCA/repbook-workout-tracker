@@ -82,6 +82,7 @@ import {
 import { canonicalJson } from "@/services/snapshot-crypto";
 import { runExpensiveOperation } from "@/services/expensive-operations";
 import { resultRows } from "@/db/result";
+import { formatRirTarget } from "@/lib/program-rir-target";
 import { isProgramTextImportEnabled } from "@/lib/program-text-import-feature";
 
 export type RoutineParseResponse =
@@ -645,10 +646,20 @@ const confirmExerciseSchema = z
     restSec: z.number().int().min(0).max(1800),
     supersetKey: z.string().trim().min(1).max(80).nullable(),
     notes: z.string().trim().min(1).max(2000).nullable(),
+    rirTargets: z.array(
+      z.string().trim().max(16).refine((value) => formatRirTarget(value) !== null).nullable(),
+    ).max(20).optional(),
     intent: programSlotIntentSchema,
   })
   .strict()
   .superRefine((exercise, context) => {
+    if (exercise.rirTargets && exercise.rirTargets.length !== exercise.sets) {
+      context.addIssue({
+        code: "custom",
+        path: ["rirTargets"],
+        message: "Review the RIR target for each planned work set.",
+      });
+    }
     if (exercise.repMax < exercise.repMin) {
       context.addIssue({
         code: "custom",
@@ -1094,6 +1105,7 @@ export async function confirmImport(
           restSec: exercise.restSec,
           supersetKey: exercise.supersetKey,
           notes: exercise.notes,
+          setNotes: exercise.rirTargets?.map((value) => value === null ? null : formatRirTarget(value)),
           intent: exercise.intent,
         })),
       };

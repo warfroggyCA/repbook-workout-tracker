@@ -18,31 +18,6 @@ export function LegacyWarmupEditor({ slot, onChange }: { slot: ProgramDocumentSl
   const renderedWarmupKeys = slot.warmupSets.map((_, index) => warmupKeys[index] ?? slot.lineageId + "-warmup-" + index);
   const prefix = "slot-" + slot.lineageId;
   return <>
-<details className="mt-4 rounded-lg border bg-muted/20 p-3">
-        <summary className="flex min-h-11 cursor-pointer items-center font-medium">
-          Work-set cues ({slot.setNotes.length})
-        </summary>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          {slot.setNotes.map((note, index) => (
-            <Field
-              key={index}
-              id={`${prefix}-set-note-${index}`}
-              label={`Set ${index + 1} cue`}
-            >
-              <Input
-                id={`${prefix}-set-note-${index}`}
-                value={note ?? ""}
-                onChange={(event) => {
-                  const next = [...slot.setNotes];
-                  next[index] = optionalText(event.target.value);
-                  onChange({ ...slot, setNotes: next });
-                }}
-              />
-            </Field>
-          ))}
-        </div>
-      </details>
-
       <details className="mt-3 rounded-lg border bg-muted/20 p-3">
         <summary className="flex min-h-11 cursor-pointer items-center font-medium">
           Warm-up sets ({slot.warmupSets.length})

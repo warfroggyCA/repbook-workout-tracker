@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests/e2e",
-  testMatch: "pii01-program-import.spec.ts",
+  testMatch: "pii01-*.spec.ts",
   outputDir: "./output/playwright/pii01-results",
   fullyParallel: false,
   workers: 1,

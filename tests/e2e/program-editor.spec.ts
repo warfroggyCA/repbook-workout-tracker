@@ -382,7 +382,9 @@ test("autosaves, resolves tab conflicts, publishes v2, and restores v1 as v3", a
     .fill("Pause briefly and keep the brace steady.");
   await expect(firstExercise.getByLabel("Move to another day")).toHaveCount(0);
   await expect(firstExercise.getByLabel("Warm-up notes")).toHaveCount(0);
-  await expect(firstExercise.getByText("Work-set cues", { exact: true })).toHaveCount(0);
+  await firstExercise.getByText(/Work-set cues and RIR targets/).click();
+  await firstExercise.getByLabel("Set 1 cue").fill("RIR 2–3");
+  await firstExercise.getByLabel("Set 2 cue").fill("Pause at the top.");
   await expectSaved(page);
   await page.reload();
   await dayAdvanced.locator("summary").click();
@@ -391,6 +393,9 @@ test("autosaves, resolves tab conflicts, publishes v2, and restores v1 as v3", a
   await expect(page.getByLabel("Usual time — maximum")).toHaveValue("60");
   await expect(page.getByLabel("Shortest useful session")).toHaveValue("30");
   await slotAdvanced.locator("summary").click();
+  await firstExercise.getByText(/Work-set cues and RIR targets/).click();
+  await expect(firstExercise.getByLabel("Set 1 cue")).toHaveValue("RIR 2–3");
+  await expect(firstExercise.getByLabel("Set 2 cue")).toHaveValue("Pause at the top.");
   await expect(firstExercise.getByLabel("Minimum useful sets")).toHaveValue("2");
   await expect(firstExercise.getByLabel("Preferred sets (saved context)")).toHaveValue("5");
 

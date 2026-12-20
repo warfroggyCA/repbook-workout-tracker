@@ -1635,6 +1635,12 @@ export function ExerciseCard({
       occurrenceForRow.id,
     );
     const rowSetNumber = occurrenceForRow.kindOrdinal + 1;
+    const setCue = exercise.modificationType === "as_planned" &&
+      occurrenceForRow.origin === "planned" &&
+      occurrenceForRow.kind === "working_set" &&
+      occurrenceForRow.plannedExerciseId === exercise.exerciseId
+      ? exercise.setNotes[occurrenceForRow.kindOrdinal]?.trim()
+      : null;
     const comparison = resolvePreviousSetComparison({
       exercise,
       setNumber: rowSetNumber,
@@ -1769,6 +1775,11 @@ export function ExerciseCard({
             </span>
           )}
         </p>
+        {setCue && (
+          <p className="mb-1 whitespace-pre-line text-sm [overflow-wrap:anywhere]">
+            <strong>Set {rowSetNumber} cue</strong> · {setCue}
+          </p>
+        )}
         {repSource && (
           <p data-testid="rep-default-source" className="mb-1 text-xs text-muted-foreground">
             {rowDraft.reps} {rowDraft.reps === 1 ? "rep" : "reps"} · {repSource}
@@ -2072,6 +2083,19 @@ export function ExerciseCard({
         </p>
       )}
       {expanded && warmupPending && warmupContent}
+      {expanded && exercise.modificationType === "as_planned" && !!exercise.preparationReference?.length && (
+        <div className="border-t px-3 py-2 text-sm [overflow-wrap:anywhere]">
+          <strong>Lift warm-up · reference only</strong>
+          <ol className="list-decimal pl-5">
+            {exercise.preparationReference.map((line, index) => <li key={index}>{line}</li>)}
+          </ol>
+        </div>
+      )}
+      {expanded && !isSkipped && exercise.notes?.trim() && (
+        <p className="whitespace-pre-line border-t px-3 py-2 text-sm [overflow-wrap:anywhere]">
+          <strong>Exercise note</strong> · {exercise.notes}
+        </p>
+      )}
 
       {expanded && !isSkipped && skipConfirmationPending && (
         <div

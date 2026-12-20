@@ -12,6 +12,7 @@ import { programMuscleWork } from "@/lib/muscle-coverage";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { distinctPlanningNote } from "@/lib/day-guidance";
 import type { ProgramPresentation } from "@/lib/program-presentation";
 import { formatRestTime } from "@/lib/rest-time";
 import { ContextualNoteScope } from "@/components/contextual-notes/contextual-note-scope";
@@ -116,6 +117,7 @@ export function ProgramViewer({
     presentation.days.findIndex((day) => day.lineageId === selectedId),
   );
   const selected = presentation.days[selectedIndex] ?? presentation.days[0];
+  const planningNote = distinctPlanningNote(selected.notes, selected.intent?.note);
   const contextualNoteScope = useMemo<ContextualNoteScopeValue>(() => {
     const programAttachment = {
       key: `program:${presentation.program.id}`,
@@ -257,6 +259,12 @@ export function ProgramViewer({
               {selected.notes}
             </p>
           )}
+          {planningNote && (
+            <div className="mt-2 text-sm leading-6">
+              <p className="font-medium">Day planning note</p>
+              <p className="whitespace-pre-wrap break-words">{planningNote}</p>
+            </div>
+          )}
         </header>
 
         {selected.warmupLines.length > 0 && (
@@ -344,6 +352,15 @@ export function ProgramViewer({
                       <p className="mt-2 whitespace-pre-line text-sm leading-6 text-muted-foreground">
                         {row.notes}
                       </p>
+                    )}
+                    {row.setNotes?.some((cue) => cue?.trim()) && (
+                      <ul aria-label="Work-set cues" className="mt-2 space-y-1 text-sm">
+                        {row.setNotes.map((cue, index) => cue?.trim() ? (
+                          <li key={index} className="whitespace-pre-wrap break-words">
+                            <span className="font-medium">Set {index + 1}</span> · {cue}
+                          </li>
+                        ) : null)}
+                      </ul>
                     )}
                   </div>
                   <FroggyFormDemoPanel />
