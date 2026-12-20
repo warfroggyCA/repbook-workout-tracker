@@ -1,3 +1,4 @@
+import { workoutRehearsalLoginHint } from "@/lib/acceptance-runtime";
 import { MainShell } from "@/components/nav/main-shell";
 import { FontSizeInitializer } from "@/components/settings/font-size-initializer";
 import { normalizeFontSize } from "@/lib/font-size";
@@ -46,6 +47,11 @@ export default async function MainLayout({
           </>
         }
       >
+        {workoutRehearsalLoginHint() && (
+          <p className="bg-amber-100 px-3 py-1 text-center text-sm font-medium text-amber-950">
+            Practice mode · Local sample workouts only
+          </p>
+        )}
         <DeploymentUpdateNotice />
         <ContextualNoteProvider ownerId={user.id}>
           <WorkoutCommandQueueSync ownerId={user.id} />

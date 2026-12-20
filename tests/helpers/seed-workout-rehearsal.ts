@@ -1,8 +1,9 @@
+import { logWorkoutSet } from "./log-workout-set";
 import { seedReviewedLoadComparison } from "./seed-reviewed-load-comparison";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { getDb } from "@/db";
-import { equipmentItems, exercises, plateInventory, plateLoadedMachineProfiles, users, userProfiles, workoutTemplates } from "@/db/schema";
+import { completedSets, sessionExercises, workoutSessions, equipmentItems, exercises, plateInventory, plateLoadedMachineProfiles, users, userProfiles, workoutTemplates } from "@/db/schema";
 import { createSuggestedDayIntent, createSuggestedSlotIntent } from "@/lib/program-document";
 import { activateProgramAtomically } from "@/services/program-activation";
 import { startWorkoutSession } from "@/services/session-lifecycle";
@@ -50,7 +51,7 @@ async function main() {
     if (!exercise) throw new Error("Missing rehearsal exercise.");
     return {
       lineageId: randomUUID(), exerciseId: exercise.id, sets: 3, repMin: 8, repMax: 12,
-      targetLoad: [100, 25, 15][index], targetLoadUnit: "lb" as const,
+      targetLoad: index === 0 ? 100 : null, targetLoadUnit: index === 0 ? "lb" as const : null,
       restSec: index === 0 ? 60 : 45, supersetKey: null, notes: null,
       warmupSets: index !== 2 ? [] : [{
         label: "Easy preparation", reps: 8, load: 5, loadUnit: "lb" as const,
@@ -73,6 +74,20 @@ async function main() {
     where: eq(workoutTemplates.programVersionId, activation.programVersionId),
   });
   if (!template) throw new Error("Missing activated template.");
+  // One known per-implement entry and one older entry without a convention.
+  const then = new Date(Date.now() - 7 * 86_400_000);
+  const previous = await startWorkoutSession(db, owner.id, template.id, 45, { now: () => then });
+  const prior = await db.select().from(sessionExercises)
+    .where(eq(sessionExercises.sessionId, previous.sessionId)).orderBy(sessionExercises.orderIdx);
+  const saved = await logWorkoutSet(db, owner.id, {
+    sessionExerciseId: prior[1].id, setNo: 1, weight: 20, weightUnit: "lb", reps: 7, clientKey: randomUUID(),
+  }, { now: () => new Date(then.getTime() + 60_000) });
+  if (saved.outcome !== "saved") throw new Error("Could not seed the practice set.");
+  await db.insert(completedSets).values({
+    sessionExerciseId: prior[2].id, setNo: 1, weight: 10, weightUnit: "lb", reps: 8, metricType: "weight_reps",
+  });
+  await db.update(workoutSessions).set({ status: "completed", finishedAt: new Date(then.getTime() + 1_800_000) })
+    .where(eq(workoutSessions.id, previous.sessionId));
   await startWorkoutSession(db, owner.id, template.id, 45, { includeWarmups: true });
   await (db as { $client?: { close?: () => Promise<void> } }).$client?.close?.();
 }

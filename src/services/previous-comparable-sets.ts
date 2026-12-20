@@ -84,6 +84,7 @@ export type PreviousComparableSetResult =
         loadType: string;
         loadSemantics: PerformedLoadSemantics;
         loadEntryMeaning: SetLoadEntryMeaning | null;
+        snapshotFreeHandheld?: boolean;
       };
       source: {
         workoutId: string;
@@ -103,6 +104,7 @@ export type PreviousComparableSetResult =
       previousRecorded?: {
         workoutId: string;
         setNo: number;
+        canConfirmPerImplement?: boolean;
         localDate: string;
         historyHref: string;
         weight: number | null;
@@ -123,6 +125,8 @@ type ComparisonRow = {
   current_load_type: string | null;
   current_load_semantics: string | null;
   requested_load_entry_meaning: string | null;
+  snapshot_free_handheld: boolean;
+  recorded_can_confirm: boolean | null;
   current_equipment_profile_kind: string | null;
   current_equipment_configuration_hash: string | null;
   source_workout_id: string | null;
@@ -253,6 +257,7 @@ function unavailable(
       previousRecorded: {
         workoutId: row.recorded_workout_id,
         setNo: row.recorded_set_no,
+        ...(row.snapshot_free_handheld ? { canConfirmPerImplement: row.recorded_can_confirm === true } : {}),
         localDate: row.recorded_local_date,
         historyHref: `/history/${row.recorded_workout_id}`,
         weight: row.recorded_weight,
@@ -270,7 +275,8 @@ function unavailable(
  * The display proof is intentionally independent of Program slots and names:
  * exact `exercise_id`, a complete v1 performed-semantics tuple, compatible
  * metric shape, and (for numeric load) the same acknowledged load-entry
- * meaning are all required. Ranking happens only after those checks, so a
+ * meaning or an explicit per-implement handheld measurement are required.
+ * Ranking happens only after those checks, so a
  * newer unsafe row cannot hide older safe evidence. Prefilling over a target
  * additionally requires matching frozen prescriptions in the latest workout.
  */
@@ -310,6 +316,16 @@ export async function getPreviousComparableSets(
         requested.session_exercise_id AS current_session_exercise_id,
         requested.load_entry_meaning AS requested_load_entry_meaning,
         requested.request_order,
+        (
+          requested.check_setup AND requested.expected_exercise IS NOT NULL
+          AND requested.load_entry_meaning IS NULL
+          AND current_exercise.current_equipment_snapshot_id IS NULL
+          AND current_exercise.prescribed_semantics_version = 1
+          AND current_exercise.modification_type = 'as_planned'
+          AND current_exercise.prescribed_metric_type = 'weight_reps'
+          AND current_exercise.prescribed_load_type IN ('dumbbell', 'kettlebell')
+          AND current_exercise.prescribed_load_semantics = 'per_implement'
+        ) AS snapshot_free_handheld,
         current_exercise.exercise_id,
         current_session.started_at AS current_started_at,
         CASE
@@ -536,6 +552,12 @@ export async function getPreviousComparableSets(
         AND (
           current.current_metric_type::text NOT IN ('weight_reps', 'assisted_reps')
           OR (
+            current.snapshot_free_handheld
+            AND historical_session.source = 'tracker'
+            AND historical_set.equipment_snapshot_id IS NULL
+            AND historical_set.load_entry_meaning = 'legacy_unknown'
+          )
+          OR (
             current.requested_load_entry_meaning IS NOT NULL
             AND current.requested_load_entry_meaning <> 'legacy_unknown'
             AND historical_set.load_entry_meaning::text =
@@ -620,6 +642,7 @@ export async function getPreviousComparableSets(
       current.current_load_type,
       current.current_load_semantics,
       current.requested_load_entry_meaning,
+      current.snapshot_free_handheld,
       current.current_equipment_profile_kind,
       current.current_equipment_configuration_hash,
       candidate.source_workout_id,
@@ -692,6 +715,18 @@ export async function getPreviousComparableSets(
       recorded.weight AS recorded_weight,
       recorded.weight_unit AS recorded_weight_unit,
       recorded.reps AS recorded_reps,
+      -- A missing historical convention can be confirmed for this entry only.
+      -- Never offer a conflicting convention or a limited set for reuse.
+      (current.snapshot_free_handheld AND recorded.missing_convention
+        AND recorded.workout_id = recorded.latest_workout_id
+        AND NOT EXISTS (
+          SELECT 1 FROM pain_logs pain
+          WHERE pain.user_id = ${userId}::uuid AND pain.session_id = recorded.workout_id
+            AND pain.archived_at IS NULL AND pain.severity > 0
+            AND (pain.completed_set_id = recorded.set_id OR pain.exercise_id = current.exercise_id
+              OR (pain.completed_set_id IS NULL AND pain.exercise_id IS NULL))
+        )
+      ) AS recorded_can_confirm,
       (
         SELECT coalesce(jsonb_agg(recent_rest.sample), '[]'::jsonb)
         FROM (
@@ -730,6 +765,15 @@ export async function getPreviousComparableSets(
         SELECT history.id AS workout_id, history.local_date, history.started_at,
           recorded_set.id AS set_id, recorded_set.set_no,
           recorded_set.weight, recorded_set.weight_unit, recorded_set.reps,
+          (history.source = 'tracker' AND recorded_set.metric_type = 'weight_reps'
+            AND recorded_set.performed_semantics_version IS NULL
+            AND recorded_set.performed_load_type IS NULL
+            AND recorded_set.performed_load_semantics IS NULL
+            AND recorded_set.equipment_snapshot_id IS NULL
+            AND recorded_set.load_entry_meaning = 'legacy_unknown'
+            AND recorded_set.technique_issue IS NULL AND recorded_set.limitation_cause IS NULL
+            AND recorded_set.distance_km IS NULL AND recorded_set.duration_seconds IS NULL
+          ) AS missing_convention,
           first_value(history.id) OVER (
             ORDER BY history.started_at DESC, history.id DESC
           ) AS latest_workout_id,
@@ -797,6 +841,7 @@ export async function getPreviousComparableSets(
     );
     if (
       (metricType === "weight_reps" || metricType === "assisted_reps") &&
+      !first.snapshot_free_handheld &&
       (currentMeaning == null || currentMeaning === "legacy_unknown")
     ) {
       output[request.sessionExerciseId] = unavailable(
@@ -822,6 +867,7 @@ export async function getPreviousComparableSets(
       if (sourceMetricType == null || row.source_set_id == null) return false;
       return comparePreviousPerformedSet({
         target,
+        snapshotFreeHandheld: first.snapshot_free_handheld === true,
         targetLoadUnit: requestById.get(request.sessionExerciseId)?.targetLoadUnit,
         candidate: {
           exerciseId: row.exercise_id,
@@ -868,6 +914,7 @@ export async function getPreviousComparableSets(
         loadType: first.current_load_type,
         loadSemantics: currentLoadSemantics,
         loadEntryMeaning: currentMeaning,
+        ...(first.snapshot_free_handheld ? { snapshotFreeHandheld: true } : {}),
       },
       source: {
         workoutId: sourceRow.source_workout_id,

@@ -14,6 +14,7 @@ import type {
   PreviousComparableSetResult,
 } from "@/services/previous-comparable-sets";
 import { isAppendedExtraSetOccurrence } from "@/lib/session-occurrences";
+import { isHandheldPerImplement } from "@/lib/previous-set-comparison";
 import { convertWeight, type LoadUnit } from "@/lib/units";
 
 export type SetStartingLoadSource =
@@ -51,6 +52,7 @@ type ComparisonInput = {
 };
 
 export type PreviousSetComparisonReason = Unavailable["reason"]
+  | "handheld_convention_unavailable"
   | "comparison_loading"
   | "incompatible_load_entry_meaning"
   | "incompatible_measurement"
@@ -79,6 +81,7 @@ export type PreviousSetComparison =
     };
 
 const unavailableReasons: Record<PreviousSetComparisonReason, string> = {
+  handheld_convention_unavailable: "We can’t confirm how the earlier weight was counted.",
   comparison_loading: "Checking previous comparable set…",
   current_exercise_unavailable: "Previous comparison unavailable.",
   unsupported_current_semantics: "This exercise uses a measurement we can’t compare yet.",
@@ -137,7 +140,11 @@ export function resolvePreviousSetComparison(input: ComparisonInput): PreviousSe
     return unavailable("current_exercise_unavailable");
   }
   if (previous.status === "unavailable") {
-    return unavailable(previous.reason, null, previous.previousRecorded ?? null);
+    const handheld = isHandheldPerImplement(exercise.loadType, exercise.loadSemantics, exercise.metricType ?? null);
+    const reason = handheld && loadEntryMeaning == null &&
+      (previous.reason === "load_entry_meaning_unavailable" || (previous.reason === "no_comparable_history" && previous.previousRecorded))
+      ? "handheld_convention_unavailable" : previous.reason;
+    return unavailable(reason, null, previous.previousRecorded ?? null);
   }
   const { semantics, source } = previous;
   if (previous.exerciseId !== exercise.exerciseId || semantics.version !== 1 ||
@@ -148,7 +155,12 @@ export function resolvePreviousSetComparison(input: ComparisonInput): PreviousSe
       !isSupportedSetWriterSemanticDefinition(semantics)) {
     return unavailable("incompatible_measurement");
   }
-  if (usesWeight(semantics.metricType)) {
+  if (semantics.snapshotFreeHandheld) {
+    if (loadEntryMeaning !== null || semantics.loadEntryMeaning !== null ||
+        !isHandheldPerImplement(semantics.loadType, semantics.loadSemantics, semantics.metricType)) {
+      return unavailable("incompatible_load_entry_meaning");
+    }
+  } else if (usesWeight(semantics.metricType)) {
     if (!loadEntryMeaning || loadEntryMeaning === "legacy_unknown") {
       return unavailable("load_entry_meaning_unavailable");
     }
@@ -165,7 +177,7 @@ export function resolvePreviousSetComparison(input: ComparisonInput): PreviousSe
       !buildPerformedSetMeasurement({ ...set, metricType: semantics.metricType, loadSemantics: semantics.loadSemantics }).ok) {
     return unavailable("invalid_measurement", source);
   }
-  const matchesCurrentPrescription = exact != null && set.hasPainOrLimitation === false &&
+  const matchesCurrentPrescription = !semantics.snapshotFreeHandheld && exact != null && set.hasPainOrLimitation === false &&
     usesWeight(semantics.metricType) && exercise.modificationType === "as_planned" &&
     occurrence?.kind === "working_set" && occurrence.origin === "planned" &&
     occurrence.outcome === "pending" && occurrence.sessionExerciseId === exercise.id &&
@@ -188,21 +200,44 @@ export function resolvePreviousSetComparison(input: ComparisonInput): PreviousSe
   };
 }
 
-export function resolveSetStartingReps(
+/** A deliberate draft edit only. No conversion or guessing how a pair was counted. */
+export function confirmableHandheldWeight(comparison: PreviousSetComparison, unit: LoadUnit) {
+  const prior = comparison.previousRecorded;
+  if (comparison.reason !== "handheld_convention_unavailable" || !prior?.canConfirmPerImplement ||
+      prior.weightUnit !== unit || !loadUnit(unit) || prior.weight == null || prior.weight <= 0 ||
+      !buildPerformedSetMeasurement({
+        metricType: "weight_reps", loadSemantics: "per_implement", weight: prior.weight,
+        weightUnit: unit, reps: prior.reps, distanceKm: null, durationSeconds: null,
+      }).ok) return null;
+  return prior.weight;
+}
+
+export function resolveRepDefault(
   exercise: SessionExerciseData,
   setNumber: number,
   metricType: PerformedMetricType,
   occurrence?: SessionOccurrenceData | null,
 ) {
   if (metricType !== "reps" && metricType !== "weight_reps" && metricType !== "assisted_reps") {
-    return null;
+    return { reps: null, source: null };
   }
   const prior = [...exercise.sets]
     .filter((set) => set.setNo < setNumber)
     .sort((left, right) => right.setNo - left.setNo)[0];
-  const planned = occurrence?.plannedExerciseId === exercise.exerciseId ? occurrence : null;
-  return prior?.reps ?? planned?.plannedRepsMax ?? planned?.plannedRepsMin ??
-    exercise.targetRepsMax ?? exercise.targetRepsMin ?? null;
+  if (prior?.reps != null) return { reps: prior.reps, source: "previous set here" };
+  const plan = occurrence?.plannedExerciseId === exercise.exerciseId &&
+    (occurrence.plannedRepsMin != null || occurrence.plannedRepsMax != null) ? occurrence : null;
+  const min = plan ? plan.plannedRepsMin : exercise.targetRepsMin;
+  const max = plan ? plan.plannedRepsMax : exercise.targetRepsMax;
+  const reps = max ?? min ?? null;
+  const source = reps == null ? null
+    : exercise.modificationType === "added" ? "workout target"
+    : min != null && max != null && min < max ? "top of plan range" : "plan";
+  return { reps, source };
+}
+
+export function resolveSetStartingReps(...args: Parameters<typeof resolveRepDefault>) {
+  return resolveRepDefault(...args).reps;
 }
 
 function startingLoad(

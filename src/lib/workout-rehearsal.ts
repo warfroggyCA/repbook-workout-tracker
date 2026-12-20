@@ -340,7 +340,7 @@ export function rehearseWorkout(input: WorkoutRehearsalInput): WorkoutRehearsalR
   }
   if (saveFailed || savePending) {
     if (saveFailed) warn("save_failed", "A change didn’t save. Check it in the workout before trying again.");
-    else warn("save_pending", "Wait for your changes to save before checking the time.");
+    else warn("save_pending", "Waiting for changes to save. This preview will update automatically.");
     return result("blocked");
   }
   if (incomplete) {

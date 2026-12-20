@@ -105,6 +105,9 @@ export function WorkoutGroupContext({
       data-testid="active-workout-group"
       tabIndex={0}
     >
+      <p className="text-xs text-muted-foreground">
+        These {group.memberCount} exercises were grouped when the workout started. Notes don’t change the order.
+      </p>
       <details className="sm:hidden" open>
         <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-1 py-1 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
           <span className="min-w-0 break-words">

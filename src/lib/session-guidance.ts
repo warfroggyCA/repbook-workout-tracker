@@ -9,6 +9,7 @@ import {
   type WorkingSetDisplayPosition,
   type WorkingSetSemanticRole,
   workingSetDisplayPosition,
+  workingSetOccurrenceOrderIsEligible,
   workingSetSemanticRole,
 } from "@/lib/session-occurrences";
 import type { DurableRestTimer } from "@/lib/rest-timer";
@@ -438,15 +439,13 @@ function actionHasUnacknowledgedSet(
   ) ?? false;
 }
 
-function projectRestGuidance(
+function restSource(
   timer: DurableRestTimer | null | undefined,
   actions: SessionGuidanceAction[],
   occurrences: SessionOccurrenceData[],
   exerciseById: Map<string, SessionExerciseData>,
-  pendingActions: SessionOccurrenceGuidanceAction[],
-  fallbackDestination: SessionOccurrenceGuidanceAction | null,
-): SessionRestGuidanceAction | null {
-  if (!timer || timer.phase === "continued") return null;
+) {
+  if (!timer) return null;
   const sourceOccurrence = timer.sourceOccurrenceId == null ||
       timer.sourceSessionExerciseId == null
     ? null
@@ -468,20 +467,32 @@ function projectRestGuidance(
         set.saveState != null &&
         set.saveState !== "saved",
     ) === true;
-  const source = sourceOccurrence
+  return sourceOccurrence
     ? actions.find(
         (action) =>
           action.occurrenceId === sourceOccurrence.id &&
           (action.truth === "performed" || optimisticSourceMatches),
       ) ?? null
     : null;
+}
+
+function projectRestGuidance(
+  timer: DurableRestTimer | null | undefined,
+  source: SessionGuidanceAction | null,
+  pendingActions: SessionOccurrenceGuidanceAction[],
+  fallbackDestination: SessionOccurrenceGuidanceAction | null,
+): SessionRestGuidanceAction | null {
+  if (!timer || timer.phase === "continued") return null;
   const restKind = source?.restAfter.kind === "none" || !source
     ? "unknown"
     : source.restAfter.kind;
-  // A source-bound rest may coexist with an older unresolved preparation item
-  // after recovery from a stale client. Never describe that rest as leading
-  // backwards to work that predates the set which started it.
-  const destination = source
+  // After the last independent set, return to the earlier unfinished lift.
+  // A stale preparation item must never become a backwards rest destination.
+  const returningToLift = source?.restAfter.kind === "straight_set" && source.role === "planned" &&
+    fallbackDestination?.kind === "working_set" && fallbackDestination.role === "planned" &&
+    !fallbackDestination.group && fallbackDestination.sequenceIdx < source.sequenceIdx &&
+    fallbackDestination.sessionExerciseId !== source.sessionExerciseId;
+  const destination = source && !returningToLift
     ? pendingActions.find((action) => action.sequenceIdx > source.sequenceIdx) ?? null
     : fallbackDestination;
   return {
@@ -760,8 +771,6 @@ export function projectSessionGuidance(input: Input): SessionGuidanceProjection 
       action.truth === "pending" &&
       !actionHasUnacknowledgedSet(action, exerciseById),
   );
-  const current = pending[0] ?? null;
-  const upNext = pending[1] ?? null;
   const pendingWarmups = input.occurrences
     .filter(
       (
@@ -788,6 +797,29 @@ export function projectSessionGuidance(input: Input): SessionGuidanceProjection 
     ...pendingWarmups,
     ...pending,
   ].sort((left, right) => left.sequenceIdx - right.sequenceIdx);
+  const source = restSource(input.restTimer, actions, input.occurrences, exerciseById);
+  // The rest destination and the first editable set after rest must agree.
+  // Keep the next straight set in focus after an independent, out-of-order
+  // log, including through timer continuation. Never move a group or extra,
+  // bypass preparation, or change the saved order or remaining-work list.
+  let current = pending[0] ?? null;
+  let upNext = pending[1] ?? null;
+  if (source?.restAfter.kind === "straight_set" && source.role === "planned" &&
+      current && current.sequenceIdx < source.sequenceIdx && !current.group &&
+      current.sessionExerciseId !== source.sessionExerciseId) {
+    const next = pendingActions.find((row) => row.sequenceIdx > source.sequenceIdx);
+    if (next?.kind === "working_set" && !next.group && next.role === "planned" &&
+        next.sessionExerciseId === source.sessionExerciseId &&
+        next.planned.setNumber === source.planned.setNumber + 1) {
+      const candidate = input.occurrences.find((row) => row.id === next.occurrenceId);
+      const retained = new Set(actions.filter((row) => actionHasUnacknowledgedSet(row, exerciseById))
+        .map((row) => row.occurrenceId));
+      if (candidate && workingSetOccurrenceOrderIsEligible(candidate, input.occurrences, retained)) {
+        upNext = current;
+        current = next;
+      }
+    }
+  }
   const canonicalAction = pendingActions[0] ?? null;
   const occurrenceCurrentAction =
     canonicalAction?.kind !== "working_set" ? canonicalAction : current;
@@ -798,9 +830,7 @@ export function projectSessionGuidance(input: Input): SessionGuidanceProjection 
     : null;
   const activeRest = projectRestGuidance(
     input.restTimer,
-    actions,
-    input.occurrences,
-    exerciseById,
+    source,
     pendingActions,
     occurrenceCurrentAction,
   );

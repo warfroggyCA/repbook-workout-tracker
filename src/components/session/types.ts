@@ -26,6 +26,10 @@ export type LoggedSet = {
   occurrenceId?: string | null;
   setNo: number;
   /** Performed setup, never inferred from the currently selected equipment. */
+  performedSemanticsVersion?: number | null;
+  performedLoadType?: string | null;
+  performedLoadSemantics?: string | null;
+  performedExerciseId?: string;
   equipmentSnapshotId?: string | null;
   loadEntryMeaning?: string | null;
   /** Derived for this render only. Never written to the set or its outbox. */

@@ -1,3 +1,4 @@
+import { isHandheldPerImplement } from "@/lib/previous-set-comparison";
 import type {
   SessionEquipmentSetup,
   SessionExerciseData,
@@ -332,6 +333,10 @@ export function queuedSetEquipment(entry: WorkoutSetOutboxEntry) {
       ? entry.equipmentSnapshotId
       : null,
     loadEntryMeaning: entry.loadEntryMeaning,
+    performedExerciseId: entry.performedExerciseId,
+    performedSemanticsVersion: entry.performedSemanticsVersion,
+    performedLoadType: entry.performedLoadType,
+    performedLoadSemantics: entry.performedLoadSemantics,
   };
 }
 
@@ -386,6 +391,8 @@ export function mergeSessionOutboxSets(
     sets.sort((left, right) => left.setNo - right.setNo);
     const setup = current.equipmentSetups[exercise.id];
     const meaning = current.loadMeanings[exercise.id] ?? setup?.loadEntryMeaning;
+    const handheld = current.comparisonUnavailable[exercise.id] === false && setup == null &&
+      meaning == null && isHandheldPerImplement(exercise.loadType, exercise.loadSemantics, exercise.metricType ?? null);
     const comparable =
       current.comparisonUnavailable[exercise.id] === false &&
       setup?.decisionState === "ready" &&
@@ -397,7 +404,12 @@ export function mergeSessionOutboxSets(
       ...exercise,
       sets: sets.map((set) => ({
         ...set,
-        matchesCurrentSetup: comparable &&
+        matchesCurrentSetup: handheld
+          ? set.performedSemanticsVersion === 1 && set.performedExerciseId === exercise.exerciseId &&
+            set.performedLoadType === exercise.loadType && set.performedLoadSemantics === exercise.loadSemantics &&
+            set.metricType === exercise.metricType && set.equipmentSnapshotId === null &&
+            set.loadEntryMeaning === "legacy_unknown" && set.saveState !== "failed"
+          : comparable &&
           set.equipmentSnapshotId === setup.currentSnapshotId &&
           set.loadEntryMeaning === meaning,
       })),

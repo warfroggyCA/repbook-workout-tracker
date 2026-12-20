@@ -865,7 +865,7 @@ export function SessionRunner(server: SessionRunnerProps) {
     useState<string | null>(null);
   const [timer, setTimer] = useState<DurableRestTimer | null>(null);
   const rehearsalTrigger = useRef<HTMLButtonElement>(null);
-  const [rehearsal, setRehearsal] = useState<{ key: string; draftLimits: string[] } | null>(null);
+  const [rehearsal, setRehearsal] = useState<{ key: string | null; draftLimits: string[] } | null>(null);
   const rehearsalOpen = rehearsal != null;
   const [restTimerInvalid, setRestTimerInvalid] = useState(false);
   const [restTimerHydrated, setRestTimerHydrated] = useState(false);
@@ -4480,11 +4480,20 @@ export function SessionRunner(server: SessionRunnerProps) {
       sessionEquipmentEntries.some((entry) => entry.status === "needs_attention") ||
       equipmentSelectionOutbox.quarantined.length > 0 || equipmentSelectionOutbox.error != null,
   };
+  // A blocked preview has no shorter plan to invalidate. Establish its
+  // baseline only once the pending command and its acknowledgement settle.
   function currentRehearsalKey() {
+    if (rehearsalInput.pendingSave || rehearsalInput.failedSave || !restTimerHydrated ||
+        props.rehearsalSource == null || shownExercises.some((exercise) =>
+          exercise.sets.some((set) => set.saveState && set.saveState !== "saved"))) return null;
     return JSON.stringify([
       props.sessionId, props.historyRevision, timer?.generationId, timer?.endsAt,
-      timer?.phase, restTimerInvalid, restTimerHydrated, workoutRehearsalEvidenceKey(rehearsalInput),
+      restTimerInvalid, workoutRehearsalEvidenceKey(rehearsalInput),
     ]);
+  }
+  const previewKey = rehearsalOpen ? currentRehearsalKey() : null;
+  if (rehearsal?.key === null && previewKey != null) {
+    setRehearsal({ ...rehearsal, key: previewKey });
   }
   const explicitSetRecoveryOccurrence =
     explicitSetRecoveryOccurrenceId == null
@@ -4961,7 +4970,11 @@ export function SessionRunner(server: SessionRunnerProps) {
             ...rehearsalInput,
             holdExerciseIds: [...rehearsalInput.holdExerciseIds, ...rehearsal.draftLimits],
           }}
-          stale={props.rehearsalSource == null || rehearsal.key !== currentRehearsalKey()}
+          stale={props.rehearsalSource == null ||
+            (rehearsal.key != null && previewKey != null && rehearsal.key !== previewKey)}
+          onRefresh={props.rehearsalSource == null ? undefined : () => setRehearsal({
+            ...rehearsal, key: previewKey,
+          })}
         />
       )}
       <div className="one-next-view-switch" role="group" aria-label="Workout view">
