@@ -649,6 +649,32 @@ Lat Pulldown 3x8, rest 90 sec`,
     }
   }, 30_000);
 
+  it("binds reviewed RIR to work sets and preserves notes and preparation", async () => {
+    const staged = await stageReview();
+    const row = staged.input.days[0]!.exercises[0]!;
+    row.notes = "Keep a steady tempo.";
+    for (const invalid of [["2"], ["3-1", null, "0"], ["11", "2", null]]) {
+      row.rirTargets = invalid;
+      expect((await confirmImport(staged.input)).ok).toBe(false);
+    }
+    expect(await db.query.programVersions.findMany()).toHaveLength(0);
+    row.rirTargets = ["2 - 3", null, "0"];
+    const result = await confirmImport(staged.input);
+    expect(result.ok).toBe(true);
+    expect(await db.query.workoutTemplateExercises.findFirst()).toMatchObject({
+      notes: row.notes,
+      setNotes: ["RIR 2–3", null, "RIR 0"],
+      warmupSets: [],
+      restSec: row.restSec,
+    });
+    expect(await db.query.workoutTemplates.findFirst()).toMatchObject({
+      warmupItems: staged.day.warmupItems,
+    });
+    expect(await confirmImport(staged.input)).toEqual(result);
+    row.rirTargets = ["1", null, "0"];
+    expect((await confirmImport(staged.input)).ok).toBe(false);
+  });
+
   it("publishes schema-3 warm-ups and exact reviewed intent once under retry", async () => {
     const staged = await stageReview();
     const first = await confirmImport(staged.input);

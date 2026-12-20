@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { distinctPlanningNote } from "@/lib/day-guidance";
 import {
   deriveProgramDayWarmupLines,
   formatCompactProgramDayLabel,
@@ -9,6 +10,14 @@ import {
 import { formatWarmupSetLine } from "@/lib/warmup";
 
 describe("saved Program presentation", () => {
+  it("retains separate planning guidance without repeating an identical day note", () => {
+    expect(distinctPlanningNote(null, "Keep two reps in reserve")).toBe("Keep two reps in reserve");
+    expect(distinctPlanningNote("Go slowly", "Go slowly\nThen pause")).toBe("Go slowly\nThen pause");
+    expect(distinctPlanningNote("Go slowly", " Go slowly ")).toBeNull();
+    expect(distinctPlanningNote("Go slowly", "  ")).toBeNull();
+    expect(distinctPlanningNote("Go slowly", undefined)).toBeNull();
+  });
+
   it.each([
     ["Day 1 — Strength", 0, "Day 1 — Strength"],
     ["day 2: Hinge", 1, "Day 2 — Hinge"],

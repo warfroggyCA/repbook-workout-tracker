@@ -506,6 +506,36 @@ export const SlotEditor = memo(function SlotEditor({
         </Field>}
       </div>
 
+      <details className="mt-4 rounded-lg border bg-muted/20 p-3">
+        <summary className="flex min-h-11 cursor-pointer items-center font-medium">
+          Work-set cues and RIR targets ({slot.setNotes.filter(Boolean).length} of {slot.sets} set)
+        </summary>
+        <p className="text-xs leading-5 text-muted-foreground">
+          Enter a cue for each work set, such as “RIR 2–3” for two to three reps in reserve.
+        </p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          {slot.setNotes.map((note, index) => (
+            <Field
+              key={index}
+              id={`${prefix}-set-note-${index}`}
+              label={`Set ${index + 1} cue`}
+            >
+              <Textarea
+                rows={2}
+                maxLength={500}
+                id={`${prefix}-set-note-${index}`}
+                value={note ?? ""}
+                onChange={(event) => {
+                  const next = [...slot.setNotes];
+                  next[index] = event.target.value || null;
+                  onChange({ ...slot, setNotes: next });
+                }}
+              />
+            </Field>
+          ))}
+        </div>
+      </details>
+
       {showLegacyFields && <LegacyWarmupEditor slot={slot} onChange={onChange} />}
 
       <div className="mt-4 max-w-sm">

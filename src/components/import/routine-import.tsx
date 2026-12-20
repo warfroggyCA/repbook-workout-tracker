@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState, useTransition } from "react";
+import { formatRirTarget } from "@/lib/program-rir-target";
 import { useRouter } from "next/navigation";
 import {
   checkImportPublication,
@@ -81,6 +82,7 @@ type Row = {
   restSec: number | null;
   supersetKey: string | null;
   notes: string | null;
+  rirTargets: string[];
   intent: ProgramSlotIntent;
   discarded: boolean;
 };
@@ -94,8 +96,9 @@ type DayState = {
   intentReviewed: boolean;
 };
 
-function optionalText(value: string) {
-  return value.trim() ? value.trim() : null;
+// Keep whitespace in controlled inputs until review submission.
+function optionalText(value: string | null) {
+  return value?.trim() || null;
 }
 
 function nullableNumber(value: string) {
@@ -218,6 +221,7 @@ function initialDays(parsed: ParseOk): DayState[] {
         restSec: exercise.restSec,
         supersetKey: exercise.supersetKey,
         notes: exercise.notes,
+        rirTargets: [],
         intent: suggestedSlotIntent(sets, index),
         discarded: false,
       };
@@ -304,7 +308,7 @@ function stripWarmupReviewState(item: ReviewWarmupItem): ProgramDayWarmupItem {
   const { included, loadingMode: _loadingMode, ...warmup } = item;
   void included;
   void _loadingMode;
-  return warmup;
+  return { ...warmup, loadText: optionalText(warmup.loadText), notes: optionalText(warmup.notes) };
 }
 
 function comparableInstruction(value: string) {
@@ -514,6 +518,9 @@ export function RoutineImport({
     if (row.sets == null || row.sets < 1 || row.sets > 20) {
       blockers.push("enter 1–20 sets");
     }
+    if (row.rirTargets.slice(0, row.sets ?? 0).some((value) => value.trim() && !formatRirTarget(value))) {
+      blockers.push("enter RIR as a number from 0 to 10 or a range like 2–3");
+    }
     if (row.unsupportedPerSetReps) {
       blockers.push("discard and rewrite different per-set rep targets as one exact target or range");
     }
@@ -573,10 +580,11 @@ export function RoutineImport({
     }
     const pairedRows = new Map<string, Row[]>();
     for (const row of keptRows) {
-      if (!row.supersetKey) continue;
-      const rows = pairedRows.get(row.supersetKey) ?? [];
+      const key = row.supersetKey?.trim();
+      if (!key) continue;
+      const rows = pairedRows.get(key) ?? [];
       rows.push(row);
-      pairedRows.set(row.supersetKey, rows);
+      pairedRows.set(key, rows);
     }
     for (const [group, rows] of pairedRows) {
       if (rows.length < 2) {
@@ -605,7 +613,7 @@ export function RoutineImport({
       if (item.loadingMode === "percentage" && item.loadPercent == null) {
         blockers.push(`enter the load percentage for: ${item.label || "unnamed step"}`);
       }
-      if (item.loadingMode === "written" && item.loadText == null) {
+      if (item.loadingMode === "written" && !item.loadText?.trim()) {
         blockers.push(`enter the loading instruction for: ${item.label || "unnamed step"}`);
       }
     }
@@ -789,7 +797,7 @@ export function RoutineImport({
           warmupItems: day.warmupItems
             .filter((item) => item.included)
             .map(stripWarmupReviewState),
-          intent: day.intent,
+          intent: { ...day.intent, note: optionalText(day.intent.note) },
           exercises: day.rows
             .filter((row) => !row.discarded)
             .map((row) => ({
@@ -802,8 +810,11 @@ export function RoutineImport({
               loadUnit: row.loadUnit,
               restSec: row.restSec!,
               supersetKey: row.supersetKey?.trim() || null,
-              notes: optionalText(row.notes ?? ""),
-              intent: row.intent,
+              notes: optionalText(row.notes),
+              ...(row.rirTargets.slice(0, row.sets!).some((value) => value.trim()) ? {
+                rirTargets: Array.from({ length: row.sets! }, (_, index) => row.rirTargets[index]?.trim() || null),
+              } : {}),
+              intent: { ...row.intent, note: optionalText(row.intent.note) },
             })),
         }))
         .filter((day) => day.exercises.length > 0),
@@ -1032,9 +1043,9 @@ export function RoutineImport({
                         <label className="mt-3 block text-xs font-medium">Percentage of working load<Input aria-label={`${itemContext}, percentage of working load`} className="mt-1 min-h-11" type="number" inputMode="decimal" min={0} max={500} value={item.loadPercent ?? ""} disabled={!item.included} onChange={(event) => updateWarmup(dayIndex, itemIndex, { loadPercent: nullableNumber(event.target.value) })} /></label>
                       )}
                       {item.loadingMode === "written" && (
-                        <label className="mt-3 block text-xs font-medium">Written loading instruction<Input aria-label={`${itemContext}, written loading instruction`} className="mt-1 min-h-11" value={item.loadText ?? ""} maxLength={160} disabled={!item.included} onChange={(event) => updateWarmup(dayIndex, itemIndex, { loadText: optionalText(event.target.value) })} /></label>
+                        <label className="mt-3 block text-xs font-medium">Written loading instruction<Input aria-label={`${itemContext}, written loading instruction`} className="mt-1 min-h-11" value={item.loadText ?? ""} maxLength={160} disabled={!item.included} onChange={(event) => updateWarmup(dayIndex, itemIndex, { loadText: event.target.value || null })} /></label>
                       )}
-                      <label className="mt-3 block text-xs font-medium">Notes (optional)<Textarea aria-label={`${itemContext}, notes`} className="mt-1" rows={2} value={item.notes ?? ""} maxLength={500} disabled={!item.included} onChange={(event) => updateWarmup(dayIndex, itemIndex, { notes: optionalText(event.target.value) })} /></label>
+                      <label className="mt-3 block text-xs font-medium">Notes (optional)<Textarea aria-label={`${itemContext}, notes`} className="mt-1" rows={2} value={item.notes ?? ""} maxLength={500} disabled={!item.included} onChange={(event) => updateWarmup(dayIndex, itemIndex, { notes: event.target.value || null })} /></label>
                       {item.included && item.beforeSlotLineageId && !keptLineages.has(item.beforeSlotLineageId) && <p role="alert" className="mt-2 text-xs text-destructive">The exercise for this warm-up ramp was removed. Choose another exercise or remove the ramp.</p>}
                     </li>
                     );
@@ -1081,7 +1092,7 @@ export function RoutineImport({
                   </div>
                 </fieldset>
               )}
-              <label className="mt-3 block text-xs font-medium">Planning note (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, planning note`} className="mt-1" rows={2} value={day.intent.note ?? ""} maxLength={1000} onChange={(event) => updateDay(dayIndex, (current) => ({ ...current, intentReviewed: false, intent: { ...current.intent, note: optionalText(event.target.value) } }))} /></label>
+              <label className="mt-3 block text-xs font-medium">Planning note (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, planning note`} className="mt-1" rows={2} value={day.intent.note ?? ""} maxLength={1000} onChange={(event) => updateDay(dayIndex, (current) => ({ ...current, intentReviewed: false, intent: { ...current.intent, note: event.target.value || null } }))} /></label>
               <p className="mt-3 rounded-lg bg-muted p-3 text-xs leading-5 text-muted-foreground">Current behavior always preserves exercise order and existing pairings. Automatic replacement and omission are off.</p>
             </details>
 
@@ -1102,7 +1113,7 @@ export function RoutineImport({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <h4 id={`import-row-${row.lineageId}`} className="break-words font-medium">{row.rawName}</h4>
-                        <div className="mt-1 flex flex-wrap gap-2"><Badge variant="outline" className={badge.className}>{badge.label}</Badge>{row.supersetKey && <Badge variant="outline">Paired group {row.supersetKey}</Badge>}</div>
+                        <div className="mt-1 flex flex-wrap gap-2"><Badge variant="outline" className={badge.className}>{badge.label}</Badge>{row.supersetKey?.trim() && <Badge variant="outline">Paired group {row.supersetKey}</Badge>}</div>
                       </div>
                       <Button type="button" variant="ghost" size="icon" className="size-11 shrink-0" aria-label={row.discarded ? `${day.name || `Day ${dayIndex + 1}`}, restore ${row.rawName}` : `${day.name || `Day ${dayIndex + 1}`}, remove ${row.rawName}`} onClick={() => updateRow(dayIndex, rowIndex, { discarded: !row.discarded })}><X /></Button>
                     </div>
@@ -1121,10 +1132,39 @@ export function RoutineImport({
                           <label className="text-xs font-medium">{restMeaning.label}<Input aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, ${restMeaning.aria}`} className="mt-1 min-h-11" type="number" inputMode="numeric" min={0} max={1800} value={row.restSec ?? ""} onChange={(event) => updateRow(dayIndex, rowIndex, { restSec: nullableNumber(event.target.value) })} /></label>
                         </div>
                         <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                          <label className="block text-xs font-medium">Pairing group (optional)<Input aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, pairing group`} className="mt-1 min-h-11" value={row.supersetKey ?? ""} maxLength={80} placeholder="Leave blank for no pairing" onChange={(event) => updateRow(dayIndex, rowIndex, { supersetKey: optionalText(event.target.value) })} /></label>
-                          <label className="block text-xs font-medium">Exercise notes (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, exercise notes`} className="mt-1" rows={2} value={row.notes ?? ""} maxLength={2000} onChange={(event) => updateRow(dayIndex, rowIndex, { notes: optionalText(event.target.value) })} /></label>
+                          <label className="block text-xs font-medium">Pairing group (optional)<Input aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, pairing group`} className="mt-1 min-h-11" value={row.supersetKey ?? ""} maxLength={80} placeholder="Leave blank for no pairing" onChange={(event) => updateRow(dayIndex, rowIndex, { supersetKey: event.target.value || null })} /></label>
+                          <label className="block text-xs font-medium">Exercise notes (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, exercise notes`} className="mt-1" rows={2} value={row.notes ?? ""} maxLength={2000} onChange={(event) => updateRow(dayIndex, rowIndex, { notes: event.target.value || null })} /></label>
                         </div>
-                        {row.supersetKey && <p className="mt-2 text-xs leading-5 text-muted-foreground">Paired timing follows exercise order: non-final members rest before the next paired exercise; the final member rests after the full round. Every non-final member in a group must use the same rest time.</p>}
+                        {row.sets && Number.isInteger(row.sets) && row.sets > 0 && row.sets <= 20 ? (
+                          <fieldset className="mt-3">
+                            <legend className="text-sm font-medium">Work-set RIR targets (optional)</legend>
+                            <p className="text-xs leading-5 text-muted-foreground">Enter reps in reserve from 0 to 10 or a range like 2–3. These appear as cues during the workout.</p>
+                            <div className="mt-1 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                              {Array.from({ length: row.sets }, (_, index) => {
+                                const value = row.rirTargets[index] ?? "";
+                                const invalid = Boolean(value.trim() && !formatRirTarget(value));
+                                return (
+                                  <label key={index} className="text-xs font-medium">
+                                    Set {index + 1}
+                                    <Input
+                                      aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, set ${index + 1} RIR target`}
+                                      className="mt-1 min-h-11"
+                                      aria-invalid={invalid}
+                                      value={value}
+                                      maxLength={16}
+                                      onChange={(event) => {
+                                        const rirTargets = row.rirTargets.slice();
+                                        rirTargets[index] = event.target.value;
+                                        updateRow(dayIndex, rowIndex, { rirTargets });
+                                      }}
+                                    />
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </fieldset>
+                        ) : null}
+                        {row.supersetKey?.trim() && <p className="mt-2 text-xs leading-5 text-muted-foreground">Paired timing follows exercise order: non-final members rest before the next paired exercise; the final member rests after the full round. Every non-final member in a group must use the same rest time.</p>}
                         <p className="mt-3 rounded-lg border bg-background p-3 text-sm leading-6">
                           <span className="font-medium">Shorter-session choice to review:</span>{" "}
                           {PRIORITY_LABEL[row.intent.priority]}; minimum {row.intent.minimumDose.value} of {row.sets ?? "?"} planned sets;
@@ -1140,7 +1180,7 @@ export function RoutineImport({
                             <div className="rounded-lg border bg-background p-3 text-xs leading-5"><span className="font-medium">Full session:</span> {row.sets ?? "?"} planned sets. Repbook never adds sets above this number.</div>
                           </div>
                           <label className="mt-3 flex min-h-11 items-center gap-2 rounded-lg border bg-background px-3 text-sm"><input aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, keep all planned sets in shorter sessions`} type="checkbox" className="size-5" checked={row.intent.protectedOrder} onChange={(event) => updateRow(dayIndex, rowIndex, { intent: { ...row.intent, protectedOrder: event.target.checked } })} />Keep all planned sets in shorter sessions</label>
-                          <label className="mt-3 block text-xs font-medium">Planning note (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, planning note`} className="mt-1" rows={2} value={row.intent.note ?? ""} maxLength={1000} onChange={(event) => updateRow(dayIndex, rowIndex, { intent: { ...row.intent, note: optionalText(event.target.value) } })} /></label>
+                          <label className="mt-3 block text-xs font-medium">Planning note (optional)<Textarea aria-label={`${day.name || `Day ${dayIndex + 1}`}, ${row.rawName}, planning note`} className="mt-1" rows={2} value={row.intent.note ?? ""} maxLength={1000} onChange={(event) => updateRow(dayIndex, rowIndex, { intent: { ...row.intent, note: event.target.value || null } })} /></label>
                           <p className="mt-3 text-xs leading-5 text-muted-foreground">Automatic replacement: off. Automatic omission: off. Repbook keeps these choices until you review and publish a changed Program.</p>
                         </details>
                         {blockers.length > 0 && <p role="alert" className="mt-2 text-xs text-destructive">Fix: {blockers.join("; ")}.</p>}

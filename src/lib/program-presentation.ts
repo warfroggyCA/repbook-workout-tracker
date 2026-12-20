@@ -42,6 +42,7 @@ export type ProgramPresentationSource = {
       supersetGroupId: string | null;
       restSec: number;
       notes: string | null;
+      setNotes?: Array<string | null>;
       warmupNotes: string | null;
       warmupSets: WarmupSetDisplayInput[];
       prescription: {

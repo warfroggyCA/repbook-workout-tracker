@@ -88,6 +88,7 @@ export type SessionExerciseData = {
   notes: string | null;
   warmupNotes: string | null;
   warmupSets: RoutineWarmupSet[];
+  preparationReference?: string[];
   setNotes: Array<string | null>;
   cautionBodyParts: string[];
   media: ExerciseMediaPreview | null;
@@ -201,6 +202,7 @@ export type SessionRunnerProps = {
   sourceProgramId?: string | null;
   sourceDayLineageId?: string | null;
   dayWarmupNotes: string | null;
+  dayPreparationReference?: string[];
   occurrences: SessionOccurrenceData[];
   exerciseGroups: SessionExerciseGroupData[];
   startedAtISO: string;

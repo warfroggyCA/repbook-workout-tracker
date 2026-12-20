@@ -59,7 +59,10 @@ describe("started workout rehearsal evidence", () => {
         structuredIntentReviewed: schema !== 1,
         days: [schema === 3 ? {
           ...day, lineageId: dayLineage, warmupItems: [], exercises: slots,
-          intent: createSuggestedDayIntent([slots[reverse ? 0 : 1]]),
+          intent: {
+            ...createSuggestedDayIntent([slots[reverse ? 0 : 1]]),
+            note: reverse ? "Later revision" : "Keep two reps in reserve.",
+          },
         } : day],
       });
       if (!result.ok) throw new Error(result.reason);
@@ -86,6 +89,7 @@ describe("started workout rehearsal evidence", () => {
     const before = await session();
     const [a, b] = before.exercises;
     const result = await read();
+    expect(result.dayGuidance).toBe("Keep two reps in reserve.");
     expect(result.intentBySessionExerciseId).toEqual({
       [a.id]: { anchor: false, priority: "should", minimumSets: 1, protectedOrder: false, omissionPolicy: "if_minimum_met" },
       [b.id]: { anchor: true, priority: "must", minimumSets: 2, protectedOrder: true, omissionPolicy: "never" },

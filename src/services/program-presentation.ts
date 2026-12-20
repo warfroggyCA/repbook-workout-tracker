@@ -88,6 +88,7 @@ export function templatePresentationSource({
       supersetGroupId: slot.supersetGroupId,
       restSec: slot.restSec,
       notes: slot.notes,
+      setNotes: slot.setNotes?.slice(0, prescription?.sets ?? 0),
       warmupNotes: slot.warmupNotes,
       warmupSets: slot.warmupSets,
       prescription: prescription

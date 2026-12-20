@@ -74,6 +74,16 @@ describe("saved Program presentation loader", () => {
     ]);
   });
 
+  it("keeps work-set cue positions and hides cues beyond the active targets", async () => {
+    const day = template("cues", null, 0);
+    Object.assign(day.slots[0], { prescription: { sets: 2 } });
+    Object.assign(day.slots[0].slot, { setNotes: [null, "RIR 3", "Older cue"] });
+    programMocks.getTemplatesWithSlots.mockResolvedValue([day]);
+    const db = { query: { supersetGroups: { findMany: vi.fn() } } };
+    const result = await getActiveProgramPresentation(db as never, "owner");
+    expect(result?.days[0].slots[0].setNotes).toEqual([null, "RIR 3"]);
+  });
+
   it("carries the exact exercise muscle roles without family or name inference", async () => {
     const day = template("mapped", null, 0);
     Object.assign(day.slots[0].exercise, {

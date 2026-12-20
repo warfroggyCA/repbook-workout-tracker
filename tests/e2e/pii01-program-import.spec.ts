@@ -150,6 +150,12 @@ test("reviews and publishes a multi-day Program into an ordered active workout",
   await expect(page.getByLabel(/Squat, Barbell Back Squat, planned sets$/)).toHaveValue("3");
   await expect(page.getByLabel(/Push, Barbell Bench Press, planned sets$/)).toHaveValue("3");
 
+  const guidance = "Keep two reps in reserve. Review pace after the last lift.";
+  await page.locator("summary").filter({ hasText: "Review day planning choices" }).first().click();
+  const planningNote = page.getByRole("textbox", { name: /Squat, planning note$/ });
+  await planningNote.pressSequentially(guidance);
+  await expect(planningNote).toHaveValue(guidance);
+
   await page.getByRole("checkbox", {
     name: /Squat: I reviewed this day’s goal, time range, exercise priorities, and minimum sets/,
   }).check();
@@ -203,6 +209,8 @@ test("reviews and publishes a multi-day Program into an ordered active workout",
     expect(actions[1]).not.toBe(actions[0]);
   }
   await expect(page.getByRole("heading", { name: "Two-day integrity plan", exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(guidance, { exact: true })).toBeVisible();
 
   await page.goto("/today");
   const start = page.getByRole("button", { name: "Train as planned", exact: true });
@@ -288,6 +296,7 @@ test("reviews and publishes a multi-day Program into an ordered active workout",
   expect(exported.ok()).toBe(true);
   const exportText = await exported.text();
   expect(exportText).toContain("Two-day integrity plan");
+  expect(exportText).toContain(guidance);
   expect(exportText).toContain("Easy bike warm-up");
   expect(exportText).toContain("beforeSlotLineageId");
   await prefetches.settle();
