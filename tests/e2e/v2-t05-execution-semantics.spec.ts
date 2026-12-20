@@ -326,6 +326,8 @@ test("keeps one ledger-driven current/next/group/rest state through retry, inter
 
   const otherExercise = page.getByRole("region", { name: "Dumbbell Bench Press" });
   await otherExercise.getByTestId("exercise-swipe-surface").click();
+  await expect(guidance.getByTestId("sticky-viewed-exercise")).toHaveText("Dumbbell Bench Press");
+  await expect(guidance).toContainText("In progress · Barbell Back Squat, set 1");
   await expect(guidance).not.toContainText("Now:");
   await expect(guidance).toContainText("Next: Barbell Back Squat, set 2");
   const showCurrent = status.getByRole("button", {
